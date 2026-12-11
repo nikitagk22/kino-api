@@ -1,0 +1,131 @@
+name: Reusable Docker Build
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: "Image name without registry, e.g. kino-api or kinoapi-dev"
+        required: true
+        type: string
+      version:
+        description: "Release version without v prefix"
+        required: true
+        type: string
+      checkout_ref:
+        description: "Git ref to build (usually refs/tags/vX.Y.Z)"
+        required: false
+        type: string
+        default: ""
+      public_base_url:
+        description: "PUBLIC_BASE_URL build arg"
+        required: false
+        type: string
+        default: "https://kinoapi.lampac.dev"
+      platforms:
+        description: "Target platforms"
+        required: false
+        type: string
+        default: "linux/amd64,linux/arm64"
+      tag_latest:
+        description: "Also push the latest tag"
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      tags:
+        value: ${{ jobs.build.outputs.tags }}
+      digest:
+        value: ${{ jobs.build.outputs.digest }}
+
+jobs:
+  build:
+    name: Build and push
+    if: github.repository_owner == 'nikitagk22'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      REGISTRY: ghcr.io
+      IMAGE: ${{ github.repository_owner }}/${{ inputs.image }}
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref != '' && inputs.checkout_ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Verify bundled migrations
+        run: |
+          set -euo pipefail
+          count=$(find migrations -maxdepth 1 -type f -name '*.sql' 2>/dev/null | wc -l | tr -d ' ')
+          if [ "$count" -eq 0 ]; then
+            echo "::error::Release image has no migrations/*.sql. The app can only migrate automatically when migrations are included in the build context."
+            exit 1
+          fi
+          echo "Bundled migrations: $count"
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4.4.0
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
+          tags: |
+            type=raw,value=${{ inputs.version }}
+            type=raw,value=v${{ inputs.version }}
+            type=raw,value=latest,enable=${{ inputs.tag_latest }}
+          labels: |
+            org.opencontainers.image.title=${{ inputs.image }}
+            org.opencontainers.image.description=Kino API catalog service
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ inputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          annotations: |
+            org.opencontainers.image.title=${{ inputs.image }}
+            org.opencontainers.image.description=Kino API catalog service
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ inputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: ${{ inputs.platforms }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          build-args: |
+            PUBLIC_BASE_URL=${{ inputs.public_base_url }}
+          cache-from: type=gha,scope=${{ inputs.image }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.image }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Summary
+        run: |
+          echo "Image: ${{ env.REGISTRY }}/${{ env.IMAGE }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tags: ${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Digest: ${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Note: the application applies bundled database migrations at startup." >> "$GITHUB_STEP_SUMMARY"

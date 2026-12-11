@@ -1,0 +1,330 @@
+import { spawn } from "node:child_process";
+import { mkdir, readdir, stat, unlink } from "node:fs/promises";
+import { join } from "node:path";
+import pg from "pg";
+import { exportMetrics } from "./export-metrics.mjs";
+
+const connectionString = process.env.DATABASE_URL;
+if (!connectionString) throw new Error("DATABASE_URL is required");
+
+const METRICS_PATH = process.env.METRICS_PATH;
+
+const JOB_NAME = "database-maintenance";
+const TIME_ZONE = process.env.MAINTENANCE_TIMEZONE;
+const RUN_AT = process.env.MAINTENANCE_RUN_AT;
+const BACKUP_DIR = process.env.BACKUP_DIR;
+const RETENTION_DAYS = boundedInteger(process.env.BACKUP_RETENTION_DAYS, 1, 3650);
+const RETENTION_COUNT = boundedInteger(process.env.BACKUP_RETENTION_COUNT, 1, 30);
+const BACKUP_INTERVAL_DAYS = boundedInteger(process.env.BACKUP_INTERVAL_DAYS, 1, 30);
+// Derived caches are rebuilt on demand after a restore and dominate the dump size.
+const BACKUP_EXCLUDED_TABLE_DATA = [
+  "recommendation_cache",
+  "recommendation_person_cache",
+  "api_response_cache",
+  "enrichment_cache",
+];
+const [RUN_HOUR, RUN_MINUTE] = parseTime(RUN_AT);
+
+function boundedInteger(value, min, max) {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed)) throw new Error(`Expected an integer environment value, got ${value ?? "undefined"}`);
+  return Math.min(max, Math.max(min, parsed));
+}
+
+function parseTime(value) {
+  const match = /^(\d{2}):(\d{2})$/.exec(value);
+  const hour = Number(match?.[1]);
+  const minute = Number(match?.[2]);
+  if (!match || hour > 23 || minute > 59) throw new Error("MAINTENANCE_RUN_AT must use 24-hour HH:MM format");
+  return [hour, minute];
+}
+
+function localClock() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date());
+  const value = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return {
+    date: `${value.year}-${value.month}-${value.day}`,
+    hour: Number(value.hour),
+    minute: Number(value.minute),
+  };
+}
+
+async function pgDump(target) {
+  const database = new URL(connectionString);
+  const environment = {
+    ...process.env,
+    PGHOST: database.hostname,
+    PGPORT: database.port || "5432",
+    PGUSER: decodeURIComponent(database.username),
+    PGPASSWORD: decodeURIComponent(database.password),
+    PGDATABASE: decodeURIComponent(database.pathname.replace(/^\//, "")),
+  };
+  await new Promise((resolve, reject) => {
+    const child = spawn("pg_dump", [
+      "--format=custom",
+      "--compress=9",
+      "--no-owner",
+      ...BACKUP_EXCLUDED_TABLE_DATA.map((table) => `--exclude-table-data=public.${table}`),
+      `--file=${target}`,
+    ], { env: environment, stdio: "inherit" });
+    child.once("error", reject);
+    child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`pg_dump exited with code ${code}`)));
+  });
+}
+
+async function pruneBackups() {
+  const cutoff = Date.now() - RETENTION_DAYS * 86_400_000;
+  const backups = [];
+  for (const name of await readdir(BACKUP_DIR)) {
+    if (!/^kino-api-\d{8}T\d{6}Z\.dump$/.test(name)) continue;
+    const path = join(BACKUP_DIR, name);
+    const details = await stat(path);
+    backups.push({ name, path, mtimeMs: details.mtimeMs });
+  }
+  backups.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const [index, backup] of backups.entries()) {
+    if (index >= RETENTION_COUNT || backup.mtimeMs < cutoff) await unlink(backup.path);
+  }
+}
+
+async function latestBackupMtime() {
+  try {
+    let latest = 0;
+    for (const name of await readdir(BACKUP_DIR)) {
+      if (!/^kino-api-\d{8}T\d{6}Z\.dump$/.test(name)) continue;
+      const details = await stat(join(BACKUP_DIR, name));
+      latest = Math.max(latest, details.mtimeMs);
+    }
+    return latest || null;
+  } catch (cause) {
+    if (cause?.code === "ENOENT") return null;
+    throw cause;
+  }
+}
+
+function backupIsDue(lastMtimeMs, now = Date.now()) {
+  return !lastMtimeMs || now - lastMtimeMs >= BACKUP_INTERVAL_DAYS * 86_400_000;
+}
+
+async function resetExpiredIntroDb(client) {
+  // 1. Reset recent titles checked > 3 days ago (both movies and series)
+  const recentMovies = await client.query(`
+    UPDATE titles
+    SET introdb_status = 'pending', introdb_updated_at = NOW()
+    WHERE introdb_status = 'not_found'
+      AND introdb_updated_at < NOW() - INTERVAL '3 days'
+      AND (
+        (release_date IS NOT NULL AND release_date >= (CURRENT_DATE - INTERVAL '60 days')::text)
+        OR (year >= EXTRACT(YEAR FROM CURRENT_DATE)::int)
+      );
+  `);
+
+  const recentEpisodes = await client.query(`
+    UPDATE episodes
+    SET introdb_status = 'pending', introdb_updated_at = NOW()
+    WHERE introdb_status = 'not_found'
+      AND introdb_updated_at < NOW() - INTERVAL '3 days'
+      AND (air_date IS NOT NULL AND air_date >= (CURRENT_DATE - INTERVAL '60 days')::text);
+  `);
+
+  // 2. Rolling monthly reset: older titles checked > 30 days ago
+  // Reset in batches ordered by rating/popularity so that the worker gets fresh high-value items
+  const oldMovies = await client.query(`
+    WITH targets AS (
+      SELECT id FROM titles
+      WHERE introdb_status = 'not_found'
+        AND media_type = 'movie'
+        AND introdb_updated_at < NOW() - INTERVAL '30 days'
+      ORDER BY GREATEST(COALESCE(rating_kp, 0), COALESCE(rating_imdb, 0), COALESCE(rating_tmdb, 0)) DESC,
+               popularity DESC NULLS LAST
+      LIMIT 25000
+    )
+    UPDATE titles m
+    SET introdb_status = 'pending', introdb_updated_at = NOW()
+    FROM targets t
+    WHERE m.id = t.id AND m.media_type = 'movie';
+  `);
+
+  const oldTvShows = await client.query(`
+    WITH targets AS (
+      SELECT id FROM titles
+      WHERE introdb_status = 'not_found'
+        AND media_type = 'tv'
+        AND introdb_updated_at < NOW() - INTERVAL '30 days'
+      ORDER BY GREATEST(COALESCE(rating_kp, 0), COALESCE(rating_imdb, 0), COALESCE(rating_tmdb, 0)) DESC,
+               popularity DESC NULLS LAST
+      LIMIT 10000
+    )
+    UPDATE titles m
+    SET introdb_status = 'pending', introdb_updated_at = NOW()
+    FROM targets t
+    WHERE m.id = t.id AND m.media_type = 'tv';
+  `);
+
+  const oldEpisodes = await client.query(`
+    WITH targets AS (
+      SELECT id FROM episodes
+      WHERE introdb_status = 'not_found'
+        AND introdb_updated_at < NOW() - INTERVAL '30 days'
+      LIMIT 50000
+    )
+    UPDATE episodes e
+    SET introdb_status = 'pending', introdb_updated_at = NOW()
+    FROM targets t
+    WHERE e.id = t.id;
+  `);
+
+  // 3. Mark TV shows back to 'pending' if any of their episodes were reset to pending
+  const resetTvShows = await client.query(`
+    UPDATE titles im
+    SET introdb_status = 'pending', introdb_updated_at = NOW()
+    WHERE im.media_type = 'tv'
+      AND im.introdb_status != 'pending'
+      AND EXISTS (
+        SELECT 1 FROM seasons s
+        JOIN episodes e ON e.season_id = s.id
+        WHERE s.tmdb_id = im.id AND s.media_type = 'tv' AND e.introdb_status = 'pending'
+      );
+  `);
+
+  console.log(JSON.stringify({
+    event: "introdb_expired_reset",
+    recentMovies: recentMovies.rowCount,
+    recentEpisodes: recentEpisodes.rowCount,
+    oldMovies: oldMovies.rowCount,
+    oldTvShows: oldTvShows.rowCount,
+    oldEpisodes: oldEpisodes.rowCount,
+    resetTvShows: resetTvShows.rowCount,
+  }));
+}
+
+async function resetOmdbRateLimited(client) {
+  // OMDb's lazy cache marks a title terminal after the provider quota is hit.
+  // Retry it after a full day so a temporary quota exhaustion does not hide
+  // ratings forever.  The API also has a per-request cooldown; this cleanup
+  // covers rows that are never requested again.
+  const result = await client.query(`
+    UPDATE titles
+    SET omdb_status = NULL, updated_at = NOW()
+    WHERE omdb_status = 'rate_limited'
+      AND updated_at < NOW() - INTERVAL '24 hours';
+  `);
+  console.log(JSON.stringify({ event: "omdb_rate_limited_reset", rows: result.rowCount }));
+}
+
+async function runMaintenance(runDate = localClock().date) {
+  const client = new pg.Client({ connectionString, application_name: "kino-api-maintenance" });
+  await client.connect();
+  const locked = (await client.query("SELECT pg_try_advisory_lock(hashtext($1)) AS locked", [JOB_NAME])).rows[0]?.locked;
+  if (!locked) {
+    await client.end();
+    console.log(JSON.stringify({ event: "maintenance_skipped", reason: "already_running" }));
+    return false;
+  }
+
+  try {
+    await client.query(
+      `INSERT INTO scheduled_job_runs (job_name,run_date,status,started_at)
+       VALUES ($1,$2,'running',NOW())
+       ON CONFLICT (job_name,run_date) DO UPDATE SET
+         status='running',started_at=NOW(),finished_at=NULL,error_message=NULL`,
+      [JOB_NAME, runDate],
+    );
+    const statements = [
+      "DELETE FROM user_sessions WHERE expires_at < NOW()",
+      "DELETE FROM telegram_login_challenges WHERE expires_at < NOW() - INTERVAL '1 day' OR used_at < NOW() - INTERVAL '1 day'",
+      "DELETE FROM auth_rate_limits WHERE window_started_at < NOW() - INTERVAL '1 day'",
+      "DELETE FROM api_key_rate_limits WHERE updated_at < NOW() - INTERVAL '1 day'",
+      "DELETE FROM ip_rate_limits WHERE last_seen_at < NOW() - INTERVAL '30 days' AND (banned_until IS NULL OR banned_until < NOW())",
+      "DELETE FROM enrichment_cache WHERE expires_at < NOW() - INTERVAL '7 days'",
+      "DELETE FROM recommendation_cache WHERE expires_at < NOW() - INTERVAL '7 days'",
+      "DELETE FROM provider_rate_limits WHERE updated_at < NOW() - INTERVAL '1 day'",
+      "DELETE FROM provider_usage_media WHERE day < CURRENT_DATE - INTERVAL '2 days'",
+      "DELETE FROM provider_usage WHERE day < CURRENT_DATE - INTERVAL '30 days'",
+      "DELETE FROM api_response_cache WHERE expires_at <= NOW()",
+      "DELETE FROM recommendation_person_cache WHERE expires_at <= NOW()",
+      "DELETE FROM api_metrics_hourly WHERE bucket_hour < NOW() - INTERVAL '30 days'",
+    ];
+    for (const statement of statements) {
+      const result = await client.query(statement);
+      console.log(JSON.stringify({ event: "cleanup", rows: result.rowCount }));
+    }
+
+    await resetExpiredIntroDb(client);
+    await resetOmdbRateLimited(client);
+
+    const lastBackup = await latestBackupMtime();
+    if (backupIsDue(lastBackup)) {
+      await mkdir(BACKUP_DIR, { recursive: true });
+      const timestamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+      const target = join(BACKUP_DIR, `kino-api-${timestamp}.dump`);
+      await pgDump(target);
+      await pruneBackups();
+      console.log(JSON.stringify({ event: "backup_created", target, excludedTableData: BACKUP_EXCLUDED_TABLE_DATA }));
+    } else {
+      const nextDue = new Date(lastBackup + BACKUP_INTERVAL_DAYS * 86_400_000).toISOString();
+      console.log(JSON.stringify({ event: "backup_skipped", lastBackup: new Date(lastBackup).toISOString(), nextDue }));
+    }
+    await client.query(
+      "UPDATE scheduled_job_runs SET status='succeeded',finished_at=NOW() WHERE job_name=$1 AND run_date=$2",
+      [JOB_NAME, runDate],
+    );
+    return true;
+  } catch (cause) {
+    await client.query(
+      "UPDATE scheduled_job_runs SET status='failed',finished_at=NOW(),error_message=$3 WHERE job_name=$1 AND run_date=$2",
+      [JOB_NAME, runDate, String(cause).slice(0, 2000)],
+    ).catch(() => undefined);
+    throw cause;
+  } finally {
+    await client.query("SELECT pg_advisory_unlock(hashtext($1))", [JOB_NAME]).catch(() => undefined);
+    await client.end();
+  }
+}
+
+async function succeeded(runDate) {
+  const client = new pg.Client({ connectionString, application_name: "kino-api-maintenance-scheduler" });
+  await client.connect();
+  try {
+    const result = await client.query(
+      "SELECT EXISTS (SELECT 1 FROM scheduled_job_runs WHERE job_name=$1 AND run_date=$2 AND status='succeeded') AS done",
+      [JOB_NAME, runDate],
+    );
+    return result.rows[0]?.done === true;
+  } finally {
+    await client.end();
+  }
+}
+
+async function daemon() {
+  console.log(JSON.stringify({ event: "maintenance_scheduler_started", runAt: RUN_AT, timeZone: TIME_ZONE }));
+  while (true) {
+    try {
+      await exportMetrics(METRICS_PATH);
+    } catch (err) {
+      console.warn("[maintenance] metrics export failed", err?.message);
+    }
+
+    const clock = localClock();
+    const scheduled = clock.hour > RUN_HOUR || (clock.hour === RUN_HOUR && clock.minute >= RUN_MINUTE);
+    if (scheduled && !(await succeeded(clock.date))) {
+      try {
+        await runMaintenance(clock.date);
+      } catch (cause) {
+        console.error(cause);
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 60_000));
+  }
+}
+
+const daemonMode = process.argv.includes("--daemon");
+await (daemonMode ? daemon() : runMaintenance());

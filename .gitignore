@@ -1,0 +1,50 @@
+# Dependencies
+node_modules/
+
+# Next.js & Build outputs
+.next/
+out/
+build/
+dist/
+*.tsbuildinfo
+
+# Environment files
+.env
+.env*.local
+.env.production
+.env.staging
+
+# Databases, Dumps & Temp Data
+postgres_data/
+tmdb_data/
+backups/
+data/*.json
+data/imdb/
+*.dump
+*.sql.gz
+untranslated_titles.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# System & OS
+.DS_Store
+Thumbs.db
+
+# Logs, Scratch & Temporary
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.gemini/
+scratch/
+temp/
+deploy.sh
+catalog-sync-exports/
+public-dumps/
+.env.test
+
+# Local production-only files
+docker-compose.yml

@@ -1,0 +1,27 @@
+FROM python:3.12-slim
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/app/scripts
+RUN pip install --no-cache-dir asyncpg==0.30.0 aiohttp==3.12.15 tzdata==2025.2
+COPY scripts/daily_updater.py ./scripts/daily_updater.py
+COPY scripts/mapping_validation.py ./scripts/mapping_validation.py
+COPY scripts/image_validation.py ./scripts/image_validation.py
+COPY scripts/omdb_season.py ./scripts/omdb_season.py
+COPY scripts/metadata_enrichment.py ./scripts/metadata_enrichment.py
+COPY scripts/metadata_worker.py ./scripts/metadata_worker.py
+COPY scripts/imdb_dataset.py ./scripts/imdb_dataset.py
+COPY scripts/imdb_dataset_worker.py ./scripts/imdb_dataset_worker.py
+COPY scripts/kp_description_worker.py ./scripts/kp_description_worker.py
+COPY scripts/kp_audit_worker.py ./scripts/kp_audit_worker.py
+COPY scripts/text_validation.py ./scripts/text_validation.py
+COPY scripts/skip_marker_utils.py ./scripts/skip_marker_utils.py
+COPY scripts/provider_quota.py ./scripts/provider_quota.py
+COPY scripts/cache_invalidation.py ./scripts/cache_invalidation.py
+COPY scripts/skip_sync.py ./scripts/skip_sync.py
+COPY scripts/resolve_imdb_ids.py ./scripts/resolve_imdb_ids.py
+COPY scripts/imdb_graphql_audit.py ./scripts/imdb_graphql_audit.py
+COPY scripts/reconcile_tmdb_ids.py ./scripts/reconcile_tmdb_ids.py
+COPY scripts/catalog_sync_worker.py ./scripts/catalog_sync_worker.py
+COPY scripts/tmdb_reconcile.py ./scripts/tmdb_reconcile.py
+COPY scripts/provider_budget.py ./scripts/provider_budget.py
+ENTRYPOINT ["python", "scripts/daily_updater.py"]
+CMD ["--daemon"]

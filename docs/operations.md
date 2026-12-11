@@ -1,0 +1,337 @@
+# Эксплуатация
+
+## Проверка состояния
+
+| Проверка | Команда или адрес |
+| --- | --- |
+| Приложение | `GET /openapi.json` |
+| Страница статуса | `GET /status` |
+| nginx | `GET /nginx-health` |
+| Контейнеры | `docker compose ps` |
+| Ресурсы | `docker stats --no-stream` |
+| База | `docker compose exec -T db sh -c 'pg_isready -U "$POSTGRES_USER"'` |
+
+Пример:
+
+```bash
+curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo API_OK
+curl -fsS http://127.0.0.1:3000/status >/dev/null && echo STATUS_OK
+curl -fsS http://127.0.0.1:3000/nginx-health
+```
+
+`/status` проверяет доступность базы и состояние квот провайдеров. Страница не заменяет внешний мониторинг.
+
+## Логи
+
+```bash
+docker compose logs -f app
+docker compose logs -f nginx
+docker compose logs -f db
+docker compose --profile updater logs -f updater metadata-worker
+docker compose --profile maintenance logs -f maintenance
+docker compose --profile sync-import logs -f catalog-sync-import
+```
+
+В `docker-compose.example.yml` блоки `logging` с `max-size` и `max-file` заданы не для всех сервисов. У `db`, `telegram-bot`, `updater`, `maintenance` и `introdb-worker` их нет. Проверьте `docker-compose.yml` и добавьте ограничения или внешний logging driver для остальных контейнеров.
+
+`updater` дополнительно пишет файл по `UPDATER_LOG_PATH` во временную файловую систему контейнера; после перезапуска он не сохраняется.
+
+Для постоянного хранения логов настройте внешний сборщик или измените Docker logging driver.
+
+## Метрики
+
+`maintenance` периодически экспортирует метрики в `METRICS_PATH`:
+
+```dotenv
+METRICS_PATH=/data/metrics.json
+```
+
+В Compose каталог `./data` подключён к контейнеру. Файл содержит:
+
+- количество пользователей и активных ключей;
+- запросы за 24 часа;
+- распределение по статусам;
+- среднюю и максимальную задержку;
+- количество `429` и `5xx`;
+- состояние пула подключений;
+- активность по ключам и методам.
+
+Файл может содержать префиксы ключей и имена пользователей. Ограничьте доступ к каталогу `./data`.
+
+Административные методы:
+
+```bash
+curl -s "$API_BASE/api/admin/provider-usage" \
+  -H "Authorization: Bearer $MASTER_KEY"
+
+curl -s "$API_BASE/api/admin/ips" \
+  -H "Authorization: Bearer $MASTER_KEY"
+```
+
+`/api/admin/provider-usage` требует мастер-ключ. `/api/admin/ips` доступен по мастер-ключу или административной сессии. Веб-панель: `/account` (ключи) и `/admin/ips` (IP); доступ дают только `ADMIN_TELEGRAM_IDS`/`ADMIN_USERNAMES`.
+
+## Состояние базы
+
+Размер базы:
+
+```bash
+docker compose exec -T db sh -c \
+  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT pg_size_pretty(pg_database_size(current_database()));"'
+```
+
+Размер таблиц (выполните в `psql`):
+
+```bash
+docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+```sql
+SELECT relname,
+       pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public'
+  AND c.relkind IN ('r', 'p')
+ORDER BY pg_total_relation_size(c.oid) DESC
+LIMIT 20;
+```
+
+Для выполнения SQL с параметрами удобнее открыть `psql`:
+
+```bash
+docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+Проверка активных запросов:
+
+```sql
+SELECT pid, state, wait_event_type, wait_event, now() - query_start AS duration, query
+FROM pg_stat_activity
+WHERE datname = current_database()
+ORDER BY duration DESC;
+```
+
+Долгие транзакции и блокировки:
+
+```sql
+SELECT pid, state, wait_event_type, wait_event, query
+FROM pg_stat_activity
+WHERE datname = current_database() AND state <> 'idle';
+```
+
+## Обслуживание
+
+`maintenance` запускается по расписанию и:
+
+- удаляет просроченные сессии и запросы авторизации;
+- очищает старые кеши;
+- сбрасывает устаревшие статусы IntroDB и OMDb;
+- создаёт резервную копию;
+- экспортирует метрики.
+
+Ручной запуск:
+
+```bash
+docker compose --profile maintenance run --rm \
+  --entrypoint node maintenance scripts/maintenance.mjs
+```
+
+Ручной `VACUUM (ANALYZE)` в часы низкой нагрузки:
+
+```bash
+docker compose exec -T db sh -c \
+  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "VACUUM (ANALYZE);"'
+```
+
+Не выполняйте `VACUUM FULL` на большой базе без окна обслуживания: он блокирует таблицы и требует дополнительное место на диске.
+
+## Резервные копии
+
+Параметры:
+
+```dotenv
+BACKUP_DIR=/backups
+BACKUP_INTERVAL_DAYS=2
+BACKUP_RETENTION_DAYS=14
+BACKUP_RETENTION_COUNT=3
+```
+
+Файлы:
+
+```
+backups/kino-api-YYYYMMDDTHHMMSSZ.dump
+```
+
+Проверка:
+
+```bash
+ls -lh backups/
+docker compose exec -T db sh -c \
+  'pg_restore --list' < backups/kino-api-YYYYMMDDTHHMMSSZ.dump | head
+```
+
+Восстановление:
+
+```bash
+docker compose ps --services --status running \
+  | grep -v '^db$' \
+  | xargs -r -n1 docker compose stop
+
+docker compose exec -T db sh -c \
+  'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' \
+  < backups/kino-api-YYYYMMDDTHHMMSSZ.dump
+docker compose start app nginx
+```
+
+Перед восстановлением обязательно сделайте копию текущего состояния. Кешевые таблицы в копию не входят и восстанавливаются по мере запросов.
+
+## Обновление и откат
+
+Порядок:
+
+1. Создайте резервную копию.
+2. Получите новую версию кода.
+3. Проверьте `.env.example` на новые переменные.
+4. Если обновление требует изменения схемы, используйте релизный образ: он применит недостающие миграции при старте. Если вы собираете образ вручную без каталога `migrations`, пересоздайте базу из свежего публичного дампа. catalog-sync меняет только данные.
+5. Соберите образы.
+6. Перезапустите сервисы.
+7. Проверьте `/openapi.json`, `/status` и основные методы.
+
+Пример:
+
+```bash
+docker tag kino-api:current kino-api:rollback
+git pull
+docker compose build app
+docker compose --profile updater build
+docker compose up -d --remove-orphans
+docker compose --profile updater up -d
+```
+
+Если используется готовый образ приложения:
+
+```bash
+docker compose pull app
+docker compose up -d app
+```
+
+Откат приложения:
+
+```bash
+docker tag kino-api:rollback kino-api:current
+docker compose up -d --no-build app
+```
+
+Откат схемы выполняется из резервной копии. Подробнее: [Развертывание](deployment.md).
+
+## Синхронизация каталога
+
+Источник:
+
+```bash
+docker compose --profile sync-export run --rm catalog-sync-export \
+  --role export --status
+```
+
+Цель:
+
+```bash
+docker compose --profile sync-import run --rm catalog-sync-import \
+  --role import --status
+```
+
+Проверки источника:
+
+```sql
+SELECT count(*) FROM catalog_sync_outbox;
+SELECT source_id, last_export_seq, updated_at FROM catalog_sync_state;
+```
+
+Проверки цели:
+
+```sql
+SELECT count(*), max(export_seq) FROM catalog_sync_applied;
+```
+
+Файлы:
+
+```bash
+ls -lh catalog-sync-exports/
+cat catalog-sync-exports/manifest.json
+```
+
+Признаки проблемы:
+
+- `catalog_sync_outbox` растёт и не уменьшается — экспорт не запускается или падает;
+- `latest_seq` не меняется — нет изменений или экспорт заблокирован;
+- цель не применяет файлы — неверный ключ, `schema_hash`, `source_id` или `prev_seq`;
+- цель отстала больше retention — нужен новый полный дамп;
+- после удаления на источнике строка осталась на цели — проверьте политику таблицы.
+
+Подробнее: [Данные и обновления](data.md).
+
+## Публичный дамп
+
+По умолчанию `PUBLIC_DUMP_KEEP_LOCAL=false`: воркер загружает файлы на узел публикации и удаляет рабочий каталог. Локальный `./public-dumps` на источнике в этом режиме пуст. `PUBLIC_DUMP_RETENTION_COUNT=1` оставляет на узле публикации только актуальный дамп; манифест всегда указывает на него.
+
+Проверка на узле публикации (значения из `PUBLIC_DUMP_REMOTE_*`):
+
+```bash
+ssh deploy@public.example.com 'ls -lh /srv/public-dumps'
+ssh deploy@public.example.com 'cat /srv/public-dumps/manifest.json'
+ssh deploy@public.example.com 'sha256sum /srv/public-dumps/latest.sql.gz'
+ssh deploy@public.example.com 'readlink /srv/public-dumps/latest.sql.gz'
+```
+
+Сравните сумму с манифестом и убедитесь, что `latest.sql.gz` указывает на актуальный файл.
+
+Если включён `PUBLIC_DUMP_KEEP_LOCAL=true`, в `./public-dumps` остаётся только версионный `.sql.gz`. Манифест и символическая ссылка `latest.sql.gz` при этом локально не создаются.
+
+Если дамп не публикуется:
+
+- проверьте `PUBLIC_DUMP_ENABLED`;
+- проверьте SSH-ключ и `known_hosts`;
+- проверьте права на удалённые каталоги;
+- проверьте свободное место;
+- посмотрите `docker compose --profile public-dump logs -f public-dump`.
+
+## Плановые задания
+
+Результаты некоторых заданий хранятся в `scheduled_job_runs`:
+
+```sql
+SELECT job_name, run_date, status, started_at, finished_at, error_message
+FROM scheduled_job_runs
+ORDER BY run_date DESC, started_at DESC
+LIMIT 20;
+```
+
+Записи создают `maintenance`, `public-dump`, `daily_updater`, `metadata_worker`, `kp_description_worker`, `kp_audit_worker`, `people_enrichment` и `imdb_dataset_worker`. Остальные воркеры пишут результаты в свои таблицы и логи.
+
+## Мониторинг
+
+Минимальный набор:
+
+- доступность `/openapi.json` и `/status`;
+- `5xx` и `429` в логах;
+- свободное место на диске;
+- размер `catalog_sync_outbox`;
+- задержка импорта изменений;
+- ошибки провайдеров и исчерпание квот;
+- время выполнения тяжёлых запросов;
+- количество подключений к PostgreSQL.
+
+Для внешнего мониторинга используйте HTTP-проверки и файл метрик. Не открывайте `/api/admin/*` без мастер-ключа.
+
+## Плановые окна
+
+Тяжёлые операции лучше выполнять в часы низкой нагрузки:
+
+- `VACUUM FULL`;
+- `REINDEX`;
+- восстановление дампа;
+- массовые импорты;
+- обновление схемы;
+- пересоздание публичного дампа.
+
+Ежедневные воркеры и импорт каталога не требуют остановки API.

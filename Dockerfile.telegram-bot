@@ -1,0 +1,9 @@
+FROM python:3.13-alpine
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1
+RUN addgroup -S bot && adduser -S -G bot bot
+COPY telegram_bot/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY --chown=bot:bot telegram_bot/bot.py .
+USER bot
+CMD ["python", "bot.py"]
