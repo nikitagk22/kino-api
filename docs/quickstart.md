@@ -89,7 +89,7 @@ chmod 600 .env
 - `API_KEYS` — мастер-ключ (сгенерируйте `openssl rand -hex 32`);
 - `PUBLIC_BASE_URL` — внешний адрес API, например `https://api.example.com`;
 - `TELEGRAM_BOT_USERNAME` и `TELEGRAM_BOT_TOKEN`, если нужен вход через Telegram;
-- ключи провайдеров: `TMDB_API_KEY`, `KP_API_KEY`, `OMDB_API_KEY`, `INTRODB_API_KEYS` и другие;
+- ключи провайдеров: `TMDB_API_KEY`, `KP_API_KEY`, `OMDB_API_KEY`, `INTRODB_API_KEYS` и другие; если ключей нет, оставьте `LAZY_CACHE_ENABLED=false`;
 - `APP_BIND_ADDRESS`, `DB_BIND_ADDRESS` и `NGINX_HTTP_PORT` при необходимости.
 
 Для локального запуска без TLS дополнительно установите `COOKIE_SECURE=false` и `ALLOW_INSECURE_HTTP=true`. В production эти значения должны оставаться `true` и `false` соответственно.
@@ -116,11 +116,11 @@ docker compose up -d db
 
 ### 3. Восстановите дамп
 
-Скачайте полный дамп и манифест:
+Скачайте полный дамп и манифест. Для публичного экземпляра используйте `https://kinoapi.lampac.dev`; для своего экземпляра замените адрес:
 
 ```bash
-curl -fLO https://api.example.com/downloads/catalog/latest.sql.gz
-curl -fLO https://api.example.com/downloads/catalog/manifest.json
+curl -fLO https://kinoapi.lampac.dev/downloads/catalog/latest.sql.gz
+curl -fLO https://kinoapi.lampac.dev/downloads/catalog/manifest.json
 ```
 
 Проверьте контрольную сумму:
@@ -192,7 +192,7 @@ docker compose --profile public-dump up -d
 3. Запустите `telegram-bot`:
 
 ```bash
-docker compose up -d telegram-bot
+docker compose --profile telegram up -d telegram-bot
 ```
 
 4. Укажите администраторов через `ADMIN_TELEGRAM_IDS` или `ADMIN_USERNAMES`.

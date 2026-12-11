@@ -1,6 +1,6 @@
 {
   "name": "kino-api",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "scripts": {
@@ -9,7 +9,6 @@
     "start": "next start",
     "lint": "eslint app components lib scripts tests next.config.ts",
     "typecheck": "tsc --noEmit",
-    "generate:api-key": "node scripts/generate-api-key.mjs",
     "test": "vitest run",
     "check": "npm run lint && npm run typecheck && npm run test && npm run build",
     "migrate": "node scripts/migrate.mjs",

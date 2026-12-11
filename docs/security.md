@@ -12,7 +12,7 @@
 - ключи синхронизации;
 - приватные URL и внутренние имена хостов.
 
-`.env.example` содержит только заполнители. Проверьте diff перед коммитом:
+`.env.example` содержит только заполнители и примеры. Проверьте diff перед коммитом:
 
 ```bash
 git diff --cached
@@ -34,7 +34,7 @@ git status --short
 - хранение в менеджере секретов;
 - ротация при увольнении сотрудника или подозрении на утечку.
 
-Значения из `.env.example` (`replace-with-*`, `change-me`) — только заполнители. Production-приложение проверяет их на старте и отказывается запускаться; `API_KEYS`, `SYNC_API_KEY`, `CATALOG_SYNC_EXPORT_KEY` и `CATALOG_SYNC_SOURCE_KEY` должны быть реальными.
+Значения из `.env.example` (`replace-with-*`, `change-me`, `your_bot_username`) — только заполнители. Production-приложение проверяет `API_KEYS` всегда, `SYNC_API_KEY` — при `SYNC_SERVER_ENABLED=true`, `CATALOG_SYNC_EXPORT_KEY` — при `CATALOG_SYNC_SERVER_ENABLED=true`, `CATALOG_SYNC_SOURCE_KEY` — при импорте каталога. При `LAZY_CACHE_ENABLED=true` также обязательны `KP_API_KEY` и `INTRODB_API_KEYS`; если ключей нет, установите `LAZY_CACHE_ENABLED=false`.
 
 Генерация:
 

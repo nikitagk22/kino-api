@@ -4,10 +4,8 @@ node_modules
 postgres_data
 postgres_data_test
 *.log
-.env
-.env.local
-.env.before-*
-.env.*.local
+.env*
+!.env.example
 catalog-sync-exports
 audit
 tmdb_data
@@ -16,3 +14,11 @@ venv*
 backups
 public-dumps
 data
+temp
+deploy.sh
+AGENTS.md
+docker-compose.yml
+Dockerfile.migrate
+tsconfig.tsbuildinfo
+tests
+docs

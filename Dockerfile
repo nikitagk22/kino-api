@@ -20,15 +20,20 @@ RUN rm -f .next/standalone/.env
 FROM node:22-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
-RUN addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 nextjs
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
+RUN addgroup --system --gid 1001 nodejs \
+ && adduser --system --uid 1001 -G nodejs -H nextjs
 COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/migrate.mjs ./scripts/migrate.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/migrations ./migrations
+COPY --from=builder --chown=nextjs:nodejs /app/LICENSE ./LICENSE
 COPY --chown=nextjs:nodejs docker/entrypoint.sh ./docker/entrypoint.sh
 ENV RUN_MIGRATIONS_ON_START=true
 USER nextjs
 EXPOSE 3000
+HEALTHCHECK --interval=15s --timeout=4s --start-period=20s --retries=5 \
+  CMD wget -qO- http://127.0.0.1:3000/openapi.json >/dev/null || exit 1
 ENTRYPOINT ["sh", "./docker/entrypoint.sh"]
 CMD ["node", "server.js"]

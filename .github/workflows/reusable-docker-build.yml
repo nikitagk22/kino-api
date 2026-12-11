@@ -68,6 +68,10 @@ jobs:
             echo "::error::Release image has no migrations/*.sql. The app can only migrate automatically when migrations are included in the build context."
             exit 1
           fi
+          if [ ! -f scripts/migrate.mjs ]; then
+            echo "::error::Release image has no scripts/migrate.mjs."
+            exit 1
+          fi
           echo "Bundled migrations: $count"
 
       - name: Login to GHCR
@@ -75,7 +79,7 @@ jobs:
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ github.token }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4.4.0
@@ -95,12 +99,16 @@ jobs:
           labels: |
             org.opencontainers.image.title=${{ inputs.image }}
             org.opencontainers.image.description=Kino API catalog service
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.documentation=https://github.com/nikitagk22/kino-api/tree/main/docs
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ inputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
           annotations: |
             org.opencontainers.image.title=${{ inputs.image }}
             org.opencontainers.image.description=Kino API catalog service
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.documentation=https://github.com/nikitagk22/kino-api/tree/main/docs
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ inputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}

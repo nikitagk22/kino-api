@@ -71,7 +71,7 @@
 
 Дамп предназначен для первоначальной установки и восстановления. Не восстанавливайте его поверх действующей базы: `CREATE TABLE` завершится ошибкой. Используйте пустую базу или новый том.
 
-Дамп — снимок состояния, а не baseline миграций. `api_migrations` содержит историю источника, но служебные объекты вне allowlist (outbox, кеши) намеренно вырезаны. Не применяйте к восстановленному дампу старые миграции: для обновления схемы используйте новый дамп или релизный образ с миграциями, для данных — catalog-sync.
+Дамп — снимок состояния, а не baseline миграций. `api_migrations` содержит историю источника, но служебные объекты вне allowlist (outbox, кеши) намеренно вырезаны. Не применяйте к восстановленному дампу старые миграции: для обновления схемы используйте новый дамп или релизный образ с миграциями, для данных — catalog-sync. На цели для мониторинга используйте `catalog_sync_applied`, а не `catalog_sync_state`: таблица состояния обновляется на источнике.
 
 ### Манифест
 
@@ -84,10 +84,15 @@
   "sha256": "…",
   "bytes": 123456789,
   "uncompressed_bytes": 987654321,
-  "download_url": "https://api.example.com/downloads/catalog/latest.sql.gz?v=…",
+  "download_url": "https://api.example.com/downloads/catalog/kino-catalog-public-20260101T080000Z.sql.gz?v=…",
   "latest_url": "https://api.example.com/downloads/catalog/latest.sql.gz",
   "manifest_url": "https://api.example.com/downloads/catalog/manifest.json",
   "updates_url": "https://api.example.com/downloads/catalog/updates",
+  "attribution": {
+    "tmdb": "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+    "source": "https://github.com/nikitagk22/kino-api",
+    "license": "AGPL-3.0-only"
+  },
   "interval_days": 14,
   "schema_version": "127_drop_users_is_admin.sql",
   "schema_columns": 611,
@@ -114,6 +119,8 @@
 
 Списки `tables`, `data_tables`, `schema_tables` и `excluded` в примере сокращены. В актуальном дампе `tables` содержит 21 каталоговую таблицу, `data_tables` — 24 (21 + `api_migrations`, `catalog_stats`, `recommendation_features`), `schema_tables` — 55 таблиц схемы.
 
+`download_url` указывает на неизменяемый файл с версией в имени; `latest_url` — на плавающий `latest.sql.gz`. Для воспроизводимой установки используйте `download_url` из манифеста и проверяйте `sha256`.
+
 Поля `catalog_sync` используются при первой настройке импорта:
 
 ```dotenv
@@ -130,7 +137,7 @@ CATALOG_SYNC_BASE_DATE=<base_date>
 sha256sum latest.sql.gz
 ```
 
-Сравните значение с `sha256` из `manifest.json`. Для скачивания используйте `download_url`: он версионирован (`?v=<sha>`) и не берётся из старого edge-кеша. `latest_url` — удобная стабильная ссылка, но её ответ может кешироваться на edge; после публикации нового дампа проверяйте sha или берите `download_url`.
+Сравните значение с `sha256` из `manifest.json`. Для скачивания используйте `download_url`: имя файла версионировано и содержит `?v=<sha>`. `latest_url` — стабильная ссылка на последний дамп; nginx отдаёт её с `no-store`, но для воспроизводимой установки лучше брать `download_url` из манифеста.
 
 ## Изменения каталога
 

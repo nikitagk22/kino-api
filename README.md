@@ -8,6 +8,15 @@
 
 Проект состоит из API на Next.js, схемы PostgreSQL, набора Python-воркеров для пополнения каталога, Telegram-бота для авторизации, а также механизмов публикации полного дампа и обновлений каталога два раза в день.
 
+## Публичный экземпляр
+
+- API: https://kinoapi.lampac.dev
+- Полный дамп: https://kinoapi.lampac.dev/downloads/catalog/latest.sql.gz
+- Манифест: https://kinoapi.lampac.dev/downloads/catalog/manifest.json
+- Исходный код: https://github.com/nikitagk22/kino-api
+
+Для собственного экземпляра используйте инструкции ниже; данные можно восстановить из публичного дампа.
+
 ## Возможности
 
 - карточки фильмов и сериалов: названия, описания, жанры, страны, рейтинги, постеры, трейлеры, премьеры и сборы;
@@ -73,8 +82,8 @@ cp docker-compose.example.yml docker-compose.yml
 chmod 600 .env
 # заполните .env: пароли, PUBLIC_BASE_URL, API_KEYS и ключи провайдеров
 
-curl -fLO https://api.example.com/downloads/catalog/latest.sql.gz
-curl -fLO https://api.example.com/downloads/catalog/manifest.json
+curl -fLO https://kinoapi.lampac.dev/downloads/catalog/latest.sql.gz
+curl -fLO https://kinoapi.lampac.dev/downloads/catalog/manifest.json
 
 docker compose up -d db
 gunzip -c latest.sql.gz | docker compose exec -T db sh -c \
@@ -97,7 +106,7 @@ curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo OK
 5. Для узла-источника включите воркеры и экспорт каталога.
 6. Для целевого узла настройте импорт изменений каталога.
 
-Не запускайте `docker compose up -d` без проверки `.env`: пример содержит заполнители, а сервис `telegram-bot` требует реальный токен. Для запуска только API используйте `docker compose up -d db app nginx`.
+Не запускайте `docker compose up -d` без проверки `.env`: пример содержит заполнители. Сервис `telegram-bot` вынесен в профиль `telegram`; для входа через Telegram запускайте `docker compose --profile telegram up -d telegram-bot`. Для запуска только API используйте `docker compose up -d db app nginx`.
 
 Подробности: [docs/deployment.md](docs/deployment.md), [docs/configuration.md](docs/configuration.md).
 
@@ -120,6 +129,14 @@ docker pull ghcr.io/nikitagk22/kino-api:latest
 ```
 
 Тег `latest` указывает на последний стабильный релиз; для воспроизводимой установки используйте точную версию. В `docker-compose.yml` замените `build` у `app` на `image: ghcr.io/nikitagk22/kino-api:latest`.
+
+Официальный образ собран с `PUBLIC_BASE_URL=https://kinoapi.lampac.dev`. Для своего домена соберите образ с нужным адресом:
+
+```bash
+docker build --build-arg PUBLIC_BASE_URL=https://api.example.com -t kino-api:local .
+```
+
+Иначе статические `/docs`, `sitemap.xml` и metadata будут ссылаться на домен официального экземпляра.
 
 Образ приложения при старте применяет миграции из каталога `migrations` (`RUN_MIGRATIONS_ON_START=true` по умолчанию). Релизный workflow не публикует образ без `migrations/*.sql`; если образ собран вручную без миграций, entrypoint пропускает этот шаг.
 
@@ -201,8 +218,16 @@ Dockerfile собирает приложение с временным `.env` и
 - Тайминги и изображения могут отсутствовать для отдельных тайтлов.
 - Публичный дамп не содержит пользовательских данных и не предназначен для восстановления аккаунтов или ключей.
 
+## Атрибуция данных
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+Данные Кинопоиска, IMDb, OMDb и других провайдеров используются по условиям соответствующих сервисов. Оператор собственного экземпляра отвечает за соблюдение этих условий и прав на публикацию дампа.
+
 ## Лицензия
 
 Copyright (C) 2026 nikitagk22.
 
 Проект распространяется под [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only).
+
+Исходный код: https://github.com/nikitagk22/kino-api

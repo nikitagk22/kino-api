@@ -1,10 +1,8 @@
 # Copy to docker-compose.yml and fill .env from .env.example.
-# This example intentionally has no hardcoded fallbacks or secrets.
+# This example intentionally has no hardcoded secrets; safe defaults are used for local bind addresses and worker UIDs.
 # Restore a published catalog dump first. The app image applies bundled migrations to the restored database on startup.
 services:
   db:
-    env_file:
-      - .env
     image: postgres:16-alpine
     container_name: movie_db
     restart: unless-stopped
@@ -65,6 +63,9 @@ services:
       args:
         PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
     restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
     init: true
     stop_grace_period: 20s
     environment:
@@ -112,6 +113,8 @@ services:
       - /tmp:size=64m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/openapi.json >/dev/null || exit 1"]
       interval: 15s
@@ -138,6 +141,7 @@ services:
     container_name: kino_api_catalog_stats
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -154,6 +158,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -172,6 +178,7 @@ services:
     container_name: kino_api_catalog_sync_export
     restart: on-failure
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     network_mode: host
     mem_limit: ${CATALOG_SYNC_MEM_LIMIT}
     cpus: ${CATALOG_SYNC_CPUS}
@@ -202,6 +209,8 @@ services:
       - /tmp:size=32m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -220,6 +229,7 @@ services:
     container_name: kino_api_catalog_sync_import
     restart: on-failure
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     network_mode: host
     mem_limit: ${CATALOG_SYNC_MEM_LIMIT}
     cpus: ${CATALOG_SYNC_CPUS}
@@ -260,6 +270,8 @@ services:
       - /tmp:size=32m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -267,8 +279,6 @@ services:
         max-file: "5"
 
   nginx:
-    env_file:
-      - .env
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     container_name: kino_api_nginx
     restart: unless-stopped
@@ -311,6 +321,8 @@ services:
       context: .
       dockerfile: Dockerfile.telegram-bot
     container_name: kino_api_telegram_bot
+    profiles:
+      - telegram
     restart: unless-stopped
     init: true
     environment:
@@ -321,6 +333,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   updater:
     env_file:
@@ -333,6 +347,7 @@ services:
     container_name: kino_api_daily_updater
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -399,6 +414,8 @@ services:
       - /tmp:size=32m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   metadata-worker:
     env_file:
@@ -411,6 +428,7 @@ services:
     container_name: kino_api_metadata_worker
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -442,6 +460,8 @@ services:
       - /tmp:size=32m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -459,6 +479,7 @@ services:
     container_name: kino_api_people_enrichment
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -484,6 +505,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -501,6 +524,7 @@ services:
     container_name: kino_api_imdb_dataset_worker
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -531,6 +555,8 @@ services:
       - /tmp:size=32m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -552,6 +578,7 @@ services:
     container_name: kino_api_kp_description_worker
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -579,6 +606,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -596,6 +625,7 @@ services:
     container_name: kino_api_kp_audit_worker
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -622,6 +652,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -639,6 +671,7 @@ services:
     container_name: kino_api_kp_orphan_merge
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -669,6 +702,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -686,6 +721,7 @@ services:
     container_name: kino_api_kp_ignored_backfill
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -719,6 +755,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -736,6 +774,7 @@ services:
     container_name: kino_api_kp_imdb_bulk
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -763,6 +802,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -780,6 +821,7 @@ services:
     container_name: kino_api_kp_stills_sync
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -805,6 +847,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -822,6 +866,7 @@ services:
     container_name: kino_api_kp_seasons_sync
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -847,6 +892,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -864,6 +911,7 @@ services:
     container_name: kino_api_tmdb_alias_backfill
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -887,6 +935,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -904,6 +954,7 @@ services:
     container_name: kino_api_anime_metadata_worker
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -930,6 +981,8 @@ services:
       - /tmp:size=64m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -947,6 +1000,7 @@ services:
     container_name: kino_api_tmdb_links_pages
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -973,6 +1027,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -990,6 +1046,7 @@ services:
     container_name: kino_api_kp_rich_sync
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1024,6 +1081,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1041,6 +1100,7 @@ services:
     container_name: kino_api_episode_backfill
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1065,6 +1125,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1082,6 +1144,7 @@ services:
     container_name: kino_api_kp_collection_ids
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1112,6 +1175,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1129,6 +1194,7 @@ services:
     container_name: kino_api_kp_collections
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       API_BASE_URL: http://app:3000
       API_KEYS: ${API_KEYS}
@@ -1146,6 +1212,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       app:
         condition: service_healthy
@@ -1166,6 +1234,7 @@ services:
     container_name: kino_api_alloha_kp_fallback
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1190,6 +1259,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1207,6 +1278,7 @@ services:
     container_name: kino_api_alloha_kp_validate
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1231,6 +1303,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1248,6 +1322,7 @@ services:
     container_name: kino_api_alloha_catalog
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1269,6 +1344,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1286,6 +1363,7 @@ services:
     container_name: kino_api_imdb_dataset_resolver
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1318,6 +1396,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1335,6 +1415,7 @@ services:
     container_name: kino_api_imdb_graphql_audit
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1379,6 +1460,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1396,6 +1479,7 @@ services:
     container_name: kino_api_alloha_tmdb_backfill
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1422,6 +1506,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1439,6 +1525,7 @@ services:
     container_name: kino_api_tmdb_reconcile
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1467,6 +1554,8 @@ services:
       - /tmp:size=16m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1485,6 +1574,7 @@ services:
     container_name: kino_api_maintenance
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}
       MAINTENANCE_TIMEZONE: ${MAINTENANCE_TIMEZONE}
@@ -1501,6 +1591,8 @@ services:
       - /tmp:size=32m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   public-dump:
     env_file:
@@ -1514,6 +1606,7 @@ services:
     container_name: kino_api_public_dump
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     mem_limit: ${PUBLIC_DUMP_MEM_LIMIT}
     cpus: ${PUBLIC_DUMP_CPUS}
     entrypoint: ["node", "scripts/public-dump.mjs"]
@@ -1548,6 +1641,8 @@ services:
       - /tmp:size=64m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:
@@ -1565,6 +1660,7 @@ services:
     container_name: kino_api_introdb_worker
     restart: unless-stopped
     init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
     environment:
       DB_HOST: db
       DB_PORT: 5432
@@ -1583,6 +1679,8 @@ services:
       - /tmp:size=32m,mode=1777
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
 
 volumes:
   nginx_cache:

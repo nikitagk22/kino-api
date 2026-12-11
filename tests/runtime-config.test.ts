@@ -18,7 +18,7 @@ describe("production configuration", () => {
   });
 
   it("rejects insecure production defaults", () => {
-    Object.assign(process.env, { NODE_ENV: "production", DATABASE_URL: "postgresql://db/movies", DISABLE_API_AUTH: "true", COOKIE_SECURE: "false", PUBLIC_BASE_URL: "http://localhost:3000" });
+    Object.assign(process.env, { NODE_ENV: "production", DATABASE_URL: "postgresql://db/movies", DISABLE_API_AUTH: "true", COOKIE_SECURE: "false", PUBLIC_BASE_URL: "http://localhost:3000", LAZY_CACHE_ENABLED: "true" });
     delete process.env.TELEGRAM_BOT_USERNAME;
     delete process.env.KP_API_KEY;
     delete process.env.INTRODB_API_KEYS;

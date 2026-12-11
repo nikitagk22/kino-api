@@ -14,7 +14,7 @@ docker compose config >/dev/null
 
 | Симптом | Причина | Решение |
 | --- | --- | --- |
-| `DATABASE_URL is not configured` | Нет строки подключения | Проверьте `.env` и `DATABASE_URL` |
+| `DATABASE_URL is missing` | Нет строки подключения | Проверьте `.env` и `DATABASE_URL` |
 | `Invalid URL` или `TypeError` при разборе URL | Не задан или неверен `PUBLIC_BASE_URL` | Укажите корректный URL в `PUBLIC_BASE_URL` |
 | `ECONNREFUSED` | База не запущена или неверный хост | `docker compose up -d db`, проверьте `DB_HOST` |
 | `password authentication failed` | Пароль не совпадает | Проверьте `DB_PASSWORD` и том базы |

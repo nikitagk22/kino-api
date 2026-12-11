@@ -10,6 +10,7 @@ dist/
 
 # Environment files
 .env
+.env.before-*
 .env*.local
 .env.production
 .env.staging
@@ -43,6 +44,7 @@ scratch/
 temp/
 deploy.sh
 catalog-sync-exports/
+audit/
 public-dumps/
 .env.test
 

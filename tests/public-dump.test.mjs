@@ -181,8 +181,9 @@ describe("public dump manifest and schedule", () => {
     });
     expect(manifest.version).toBe(1);
     expect(manifest.sha256).toBe("abc123");
-    expect(manifest.download_url).toContain("latest.sql.gz?v=abc123");
+    expect(manifest.download_url).toContain("kino-catalog-public-20261210T080000Z.sql.gz?v=abc123");
     expect(manifest.latest_url).toContain("latest.sql.gz");
+    expect(manifest.attribution.tmdb).toContain("TMDB API");
     expect(manifest.tables).toEqual(["titles"]);
     expect(manifest.data_tables).toContain("api_migrations");
     expect(manifest.schema_tables).toContain("users");

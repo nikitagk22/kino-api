@@ -206,6 +206,7 @@ docker compose build app
 docker compose --profile updater build
 docker compose up -d --remove-orphans
 docker compose --profile updater up -d
+docker compose --profile telegram up -d   # только если нужен Telegram-бот
 ```
 
 Если используется готовый образ приложения:
@@ -221,6 +222,8 @@ docker compose up -d app
 docker tag kino-api:rollback kino-api:current
 docker compose up -d --no-build app
 ```
+
+Для готового образа откат делается сменой тега `app.image` на предыдущую версию, затем `docker compose pull app && docker compose up -d --no-deps app`.
 
 Откат схемы выполняется из резервной копии. Подробнее: [Развертывание](deployment.md).
 

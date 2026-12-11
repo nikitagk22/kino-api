@@ -43,24 +43,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  create-release:
-    name: Create tag and release
-    if: github.repository_owner == 'nikitagk22'
+  prepare:
+    name: Validate version
+    if: github.repository_owner == 'nikitagk22' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Validate and create tag
+      - name: Validate version
         id: version
         env:
           RAW_VERSION: ${{ inputs.version }}
-          PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
           version="${RAW_VERSION#v}"
@@ -69,25 +63,54 @@ jobs:
             echo "Use semver like 1.2.3, 1.2.3-rc1 or 1.2.3-beta.2" >&2
             exit 1
           fi
-          tag="v${version}"
-          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-            echo "Tag ${tag} already exists" >&2
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Summary
+        run: |
+          echo "Release: v${{ steps.version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Image: ghcr.io/${{ github.repository_owner }}/${{ vars.IMAGE_NAME || github.event.repository.name }}:${{ steps.version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+
+  build-image:
+    name: Build and push Docker image
+    needs: prepare
+    uses: ./.github/workflows/reusable-docker-build.yml
+    with:
+      image: ${{ vars.IMAGE_NAME || github.event.repository.name }}
+      version: ${{ needs.prepare.outputs.version }}
+      checkout_ref: ${{ github.sha }}
+      public_base_url: ${{ inputs.public_base_url }}
+      platforms: ${{ inputs.platforms }}
+      tag_latest: ${{ inputs.tag_latest && !inputs.prerelease }}
+
+  publish-release:
+    name: Create tag and release
+    needs: [prepare, build-image]
+    if: github.repository_owner == 'nikitagk22' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Create tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists" >&2
             exit 1
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" -m "Release $tag"
-          git push origin "$tag"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.version.outputs.tag }}
-          PRERELEASE: ${{ inputs.prerelease }}
-        run: |
-          set -euo pipefail
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
           args=(--generate-notes --title "$TAG")
           if [[ "$PRERELEASE" == "true" ]]; then
             args+=(--prerelease)
@@ -96,18 +119,5 @@ jobs:
 
       - name: Summary
         run: |
-          echo "Release: ${{ steps.version.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "Image: ghcr.io/${{ github.repository_owner }}/${{ vars.IMAGE_NAME || github.event.repository.name }}:${{ steps.version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
-
-  build-image:
-    name: Build and push Docker image
-    needs: create-release
-    uses: ./.github/workflows/reusable-docker-build.yml
-    with:
-      image: ${{ vars.IMAGE_NAME || github.event.repository.name }}
-      version: ${{ needs.create-release.outputs.version }}
-      checkout_ref: refs/tags/${{ needs.create-release.outputs.tag }}
-      public_base_url: ${{ inputs.public_base_url }}
-      platforms: ${{ inputs.platforms }}
-      tag_latest: ${{ inputs.tag_latest && !inputs.prerelease }}
-    secrets: inherit
+          echo "Release: ${{ needs.prepare.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Image: ghcr.io/${{ github.repository_owner }}/${{ vars.IMAGE_NAME || github.event.repository.name }}:${{ needs.prepare.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"

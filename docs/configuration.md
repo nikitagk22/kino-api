@@ -20,6 +20,7 @@
 | `APP_BIND_ADDRESS` | `127.0.0.1` | Адрес публикации nginx |
 | `NGINX_HTTP_PORT` | `3000` | Порт nginx на хосте |
 | `APP_REPLICAS` | `2` | Количество реплик API |
+| `WORKER_UID` / `WORKER_GID` | `1000` | UID/GID для воркеров; должны иметь доступ к `backups`, `data`, `public-dumps`, `catalog-sync-exports` и `audit` |
 | `RUN_MIGRATIONS_ON_START` | `true` | Применять миграции из образа при старте |
 | `PUBLIC_BASE_URL` | `https://api.example.com` | Внешний адрес API |
 | `NODE_ENV` | `production` | Режим Node.js |
@@ -42,7 +43,7 @@
 | `IP_AUTO_BAN_AFTER` | `200` | Число превышений лимита до блокировки IP |
 | `IP_AUTO_BAN_WINDOW_MINUTES` | `10` | Окно подсчёта превышений |
 | `IP_AUTO_BAN_MINUTES` | `30` | Длительность блокировки IP |
-| `TELEGRAM_BOT_USERNAME` | `kinoapi_robot` | Имя бота без `@` |
+| `TELEGRAM_BOT_USERNAME` | `your_bot_username` | Имя бота без `@` |
 | `TELEGRAM_BOT_TOKEN` | — | Токен бота |
 | `ADMIN_TELEGRAM_IDS` | — | Telegram ID администраторов через запятую |
 | `ADMIN_USERNAMES` | — | Имена администраторов через запятую |
@@ -76,7 +77,7 @@ DISABLE_API_AUTH=false
 | `KP_DAILY_LIMIT` | Дневной лимит Кинопоиска; `0` — без лимита |
 | `KP_BACKGROUND_LIMIT` | Порог, после которого фоновые воркеры останавливаются |
 | `OMDB_API_KEY` | Ключ OMDb |
-| `OMDB_API_BASE` | Базовый URL OMDb |
+| `OMDB_API_BASE` | Базовый URL OMDb; по умолчанию `https://www.omdbapi.com` |
 | `OMDB_LAZY_DAILY_LIMIT` | Дневной лимит OMDb для ленивого обогащения |
 | `OMDB_COOLDOWN_MINUTES` | Пауза после исчерпания квоты OMDb |
 | `INTRODB_API_KEYS` | Ключи IntroDB через запятую |
@@ -85,13 +86,13 @@ DISABLE_API_AUTH=false
 | `MAL_CLIENT_ID` | Client ID MyAnimeList |
 | `APBUGALL_TOKEN` | Токен Apbugall |
 
-Пустые ключи отключают соответствующую интеграцию. Для работы ленивого обогащения в production нужны как минимум `KP_API_KEY` и `INTRODB_API_KEYS`.
+Пустые ключи отключают интеграцию, но при `LAZY_CACHE_ENABLED=true` в production отсутствие `KP_API_KEY` или `INTRODB_API_KEYS` считается ошибкой конфигурации. Если ключей нет, установите `LAZY_CACHE_ENABLED=false`; остальной API работает без ленивого обогащения.
 
 ## Ленивое обогащение
 
 | Переменная | Значение по умолчанию | Назначение |
 | --- | --- | --- |
-| `LAZY_CACHE_ENABLED` | `true` | Включить обогащение при запросе |
+| `LAZY_CACHE_ENABLED` | `false` | Включить обогащение при запросе |
 | `LAZY_CACHE_TIMEOUT_MS` | `15000` | Общий таймаут |
 | `LAZY_ENRICH_TIMEOUT_MS` | `2000` | Таймаут одного провайдера |
 | `OMDB_RATE_LIMIT_COOLDOWN_HOURS` | `24` | Пауза после rate limit OMDb |

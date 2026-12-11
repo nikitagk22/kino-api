@@ -319,6 +319,7 @@ export function buildManifest({
   let versionedDownloadUrl = downloadUrl;
   try {
     const url = new URL(downloadUrl);
+    url.pathname = url.pathname.replace(/latest\.sql\.gz$/, file);
     url.searchParams.set("v", sha256.slice(0, 16));
     versionedDownloadUrl = url.toString();
   } catch {
@@ -334,6 +335,11 @@ export function buildManifest({
     uncompressed_bytes: uncompressedBytes,
     download_url: versionedDownloadUrl,
     latest_url: downloadUrl,
+    attribution: {
+      tmdb: "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+      source: "https://github.com/nikitagk22/kino-api",
+      license: "AGPL-3.0-only",
+    },
     manifest_url: manifestUrl,
     updates_url: updatesUrl,
     interval_days: intervalDays,

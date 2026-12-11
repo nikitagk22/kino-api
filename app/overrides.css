@@ -833,3 +833,6 @@
     flex: 1 1 160px;
   }
 }
+
+.footer-attribution{margin:12px 0 0;color:#5e6762;font:9px "JetBrains Mono","SFMono-Regular",monospace;line-height:1.6}
+.footer-attribution a,.footer-main>div>p a{color:inherit;text-decoration:underline}

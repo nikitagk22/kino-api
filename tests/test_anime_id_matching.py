@@ -12,8 +12,22 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-for _name in ("aiohttp", "asyncpg"):
-    sys.modules.setdefault(_name, types.ModuleType(_name))
+_aiohttp = sys.modules.get("aiohttp")
+if _aiohttp is None:
+    _aiohttp = types.ModuleType("aiohttp")
+    sys.modules["aiohttp"] = _aiohttp
+if not hasattr(_aiohttp, "ClientSession"):
+    _aiohttp.ClientSession = type("ClientSession", (), {})
+if not hasattr(_aiohttp, "ClientTimeout"):
+    _aiohttp.ClientTimeout = lambda **kwargs: None
+if not hasattr(_aiohttp, "ClientError"):
+    _aiohttp.ClientError = type("ClientError", (Exception,), {})
+_asyncpg = sys.modules.get("asyncpg")
+if _asyncpg is None:
+    _asyncpg = types.ModuleType("asyncpg")
+    sys.modules["asyncpg"] = _asyncpg
+if not hasattr(_asyncpg, "Pool"):
+    _asyncpg.Pool = type("Pool", (), {})
 
 
 def _load(name: str, relative: str):

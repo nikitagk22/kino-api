@@ -63,7 +63,7 @@ services:
     image: ghcr.io/nikitagk22/kino-api:latest
 ```
 
-`latest` указывает на последний стабильный релиз. Для воспроизводимой установки используйте точную версию, например `:1.2.3`.
+`latest` указывает на последний стабильный релиз. Для воспроизводимой установки используйте точную версию, например `:1.2.3`. Официальный образ собран с `PUBLIC_BASE_URL=https://kinoapi.lampac.dev`; для своего домена соберите образ с `--build-arg PUBLIC_BASE_URL=https://api.example.com` или используйте сборку через `docker-compose.example.yml`.
 
 База данных и каталог всё равно нужны отдельно: сначала восстановите публичный дамп. Миграции не создают базовую схему с нуля. Релизный образ должен содержать каталог `migrations`: при старте он применяет недостающие миграции до запуска Next.js (`RUN_MIGRATIONS_ON_START=true`). Если вы собираете образ вручную без каталога `migrations`, entrypoint пропускает шаг; тогда используйте свежий публичный дамп. Release workflow проверяет наличие `migrations/*.sql` и не публикует образ без них.
 
@@ -78,7 +78,16 @@ cp docker-compose.example.yml docker-compose.yml
 chmod 600 .env
 ```
 
-`docker-compose.example.yml` не содержит секретов и fallback-значений: все параметры берутся из `.env`. Незаполненные обязательные переменные приведут к ошибке запуска или неработоспособному сервису.
+`docker-compose.example.yml` не содержит секретов и опасных fallback-значений: секреты и ключи берутся из `.env`. Безопасные значения по умолчанию оставлены только для адресов привязки и портов. Незаполненные обязательные переменные приведут к ошибке запуска или неработоспособному сервису.
+
+Воркеры запускаются от UID/GID из `WORKER_UID`/`WORKER_GID` (по умолчанию `1000`). Создайте каталоги и выдайте им права:
+
+```bash
+mkdir -p backups data public-dumps catalog-sync-exports audit
+sudo chown -R "${WORKER_UID:-1000}:${WORKER_GID:-1000}" backups data public-dumps catalog-sync-exports audit
+```
+
+Для `public-dump` SSH-ключ должен быть читаем этим UID, а `public-dumps` — доступен на запись. Если воркеры не используются, эти каталоги можно не создавать.
 
 Проверьте конфигурацию:
 
@@ -135,8 +144,8 @@ docker compose exec -T db sh -c \
 ### 1. Скачайте файлы
 
 ```bash
-curl -fLO https://api.example.com/downloads/catalog/latest.sql.gz
-curl -fLO https://api.example.com/downloads/catalog/manifest.json
+curl -fLO https://kinoapi.lampac.dev/downloads/catalog/latest.sql.gz
+curl -fLO https://kinoapi.lampac.dev/downloads/catalog/manifest.json
 ```
 
 ### 2. Проверьте контрольную сумму
@@ -289,7 +298,7 @@ docker compose --profile sync-export run --rm catalog-sync-export \
 docker compose --profile sync-export up -d
 ```
 
-Сервис публикует файлы в `CATALOG_SYNC_EXPORT_DIR`. nginx источника должен разрешать доступ к `/api/v1/catalog-sync/` только доверенной сети. В `nginx/nginx.conf` по умолчанию разрешены только две конкретные приватные подсети, указанные в `allow`; другие приватные сети, например `192.168/16` или `172.16/12`, без правки получат `403`.
+Сервис публикует файлы в `CATALOG_SYNC_EXPORT_DIR`. nginx источника должен разрешать доступ к `/api/v1/catalog-sync/` только доверенной сети. В `nginx/nginx.conf` по умолчанию разрешены приватные сети `10.0.0.0/8`, `172.16.0.0/12` и `192.168.0.0/16`; другие адреса без правки получат `403`.
 
 ### Целевой узел
 
@@ -368,6 +377,7 @@ docker compose build app
 docker compose --profile updater build
 docker compose up -d --remove-orphans
 docker compose --profile updater up -d
+docker compose --profile telegram up -d   # только если нужен Telegram-бот
 ```
 
 Если `app` использует готовый образ:
@@ -377,7 +387,7 @@ docker compose pull app
 docker compose up -d app
 ```
 
-Перед этим при необходимости примените миграции или восстановите свежий дамп. Обновление только образа не меняет схему.
+Перед обновлением сделайте резервную копию. Entrypoint образа применяет недостающие миграции при старте. Если миграций в образе нет, восстановите свежий дамп; не запускайте новый код на старой схеме.
 
 Если используется синхронизация:
 
@@ -402,6 +412,21 @@ docker compose up -d --no-build app
 ```
 
 Для отката схемы базы используйте резервную копию, снятую перед обновлением. Откат приложения без отката схемы возможен только при совместимых изменениях.
+
+Если `app` запускается из готового образа, откат делается сменой тега в `docker-compose.yml`:
+
+```yaml
+services:
+  app:
+    image: ghcr.io/nikitagk22/kino-api:<предыдущая-версия>
+```
+
+Затем:
+
+```bash
+docker compose pull app
+docker compose up -d --no-deps app
+```
 
 ## Резервные копии
 
