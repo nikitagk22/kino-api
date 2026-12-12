@@ -1,0 +1,256 @@
+# Конфигурация
+
+Все параметры задаются в `.env`. `docker-compose.example.yml` не содержит секретов и fallback-значений: если обязательная переменная не задана, соответствующий сервис завершится с ошибкой.
+
+Полный список переменных с комментариями находится в [`.env.example`](../.env.example). Ниже описаны основные группы.
+
+## Основные параметры
+
+| Переменная | Значение по умолчанию | Назначение |
+| --- | --- | --- |
+| `DB_HOST` | `localhost` | Хост PostgreSQL для воркеров и утилит |
+| `DB_PORT` | `5432` | Порт PostgreSQL |
+| `DB_USER` | `postgres` | Пользователь базы |
+| `DB_PASSWORD` | — | Пароль базы; замените |
+| `DB_NAME` | `movies` | Имя базы |
+| `DB_BIND_ADDRESS` | `127.0.0.1` | Адрес публикации порта PostgreSQL |
+| `DATABASE_URL` | — | Строка подключения для `maintenance` и `public-dump` |
+| `DB_POOL_MAX` | `16` | Пул подключений на реплику API |
+| `APP_PORT` | `3000` | Порт для внешних скриптов; контейнер `app` слушает `3000` |
+| `APP_BIND_ADDRESS` | `127.0.0.1` | Адрес публикации nginx |
+| `NGINX_HTTP_PORT` | `3000` | Порт nginx на хосте |
+| `APP_REPLICAS` | `2` | Количество реплик API |
+| `WORKER_UID` / `WORKER_GID` | `1000` | UID/GID для воркеров; должны иметь доступ к `backups`, `data`, `public-dumps`, `catalog-sync-exports` и `audit` |
+| `RUN_MIGRATIONS_ON_START` | `true` | Применять миграции из образа при старте |
+| `PUBLIC_BASE_URL` | `https://example.com` | Адрес, по которому доступен API; `example.com` — placeholder |
+| `NODE_ENV` | `production` | Режим Node.js |
+| `LOG_LEVEL` | `INFO` | Уровень логирования Python-воркеров |
+
+`https://example.com` — только placeholder. Укажите адрес, по которому доступен API: `https://domain` или `http://IP:PORT` (для HTTP включите `ALLOW_INSECURE_HTTP=true`). `robots.txt`, `sitemap.xml` и основные metadata читаются из `PUBLIC_BASE_URL` в runtime; пересборка для своего домена не требуется.
+
+`DATABASE_URL` должен указывать на ту же базу, что и `DB_*`. В Compose для `app`, `maintenance` и `public-dump` строка подключения формируется автоматически; Python-воркеры используют `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`.
+
+`DB_POOL_MAX` умножается на число реплик API. Убедитесь, что суммарное число подключений не превышает `max_connections` PostgreSQL.
+
+## Авторизация и доступ
+
+| Переменная | Значение по умолчанию | Назначение |
+| --- | --- | --- |
+| `API_KEYS` | — | Мастер-ключи через запятую |
+| `DISABLE_API_AUTH` | `false` | Отключение проверки ключей для обычных API и админ-маршрутов; только для локальной среды |
+| `COOKIE_SECURE` | `true` | Cookie сессии только по HTTPS |
+| `ALLOW_INSECURE_HTTP` | `false` | Разрешить HTTP в production |
+| `API_RATE_LIMIT_PER_SECOND` | `8` | Базовый лимит запросов на IP в секунду |
+| `IP_RATE_LIMIT_BURST` | `2` | Кратковременный burst |
+| `IP_AUTO_BAN_AFTER` | `200` | Число превышений лимита до блокировки IP |
+| `IP_AUTO_BAN_WINDOW_MINUTES` | `10` | Окно подсчёта превышений |
+| `IP_AUTO_BAN_MINUTES` | `30` | Длительность блокировки IP |
+| `TELEGRAM_BOT_USERNAME` | `your_bot_username` | Имя бота без `@` |
+| `TELEGRAM_BOT_TOKEN` | — | Токен бота |
+| `ADMIN_TELEGRAM_IDS` | — | Telegram ID администраторов через запятую |
+| `ADMIN_USERNAMES` | — | Имена администраторов через запятую |
+
+Мастер-ключи дают полный доступ к обычным методам API и административным маршрутам. Пользовательские ключи выпускаются в личном кабинете и хранятся в базе в виде хеша.
+
+`ADMIN_TELEGRAM_IDS` и `ADMIN_USERNAMES` — единственный источник веб-админки (`/account`, `/admin/ips`).
+
+В production используйте:
+
+```dotenv
+PUBLIC_BASE_URL=https://example.com
+COOKIE_SECURE=true
+ALLOW_INSECURE_HTTP=false
+DISABLE_API_AUTH=false
+```
+
+`DISABLE_API_AUTH=true` и `ALLOW_INSECURE_HTTP=true` допустимы только в локальной среде.
+
+## Провайдеры
+
+| Переменная | Назначение |
+| --- | --- |
+| `TMDB_API_KEY` | Ключ TMDB |
+| `TMDB_API_BASE` | Базовый URL TMDB; можно указать прокси-совместимый адрес |
+| `TMDB_PROXY` | HTTP-прокси для TMDB; пусто — без прокси |
+| `KP_API_KEY` | Ключ Кинопоиска для основных воркеров |
+| `KP_API_KEYS` | Пул ключей для отдельных задач; через запятую |
+| `KP_API_BASE` | Базовый URL Кинопоиска |
+| `KP_RPS` | Лимит запросов Кинопоиска в секунду |
+| `KP_DAILY_LIMIT` | Дневной лимит Кинопоиска; `0` — без лимита |
+| `KP_BACKGROUND_LIMIT` | Порог, после которого фоновые воркеры останавливаются |
+| `OMDB_API_KEY` | Ключ OMDb |
+| `OMDB_API_BASE` | Базовый URL OMDb; по умолчанию `https://www.omdbapi.com` |
+| `OMDB_LAZY_DAILY_LIMIT` | Дневной лимит OMDb для ленивого обогащения |
+| `OMDB_COOLDOWN_MINUTES` | Пауза после исчерпания квоты OMDb |
+| `INTRODB_API_KEYS` | Ключи IntroDB через запятую |
+| `INTRODB_API_BASE` | Базовый URL TheIntroDB |
+| `INTRODB_APP_API_BASE` | Базовый URL IntroDB |
+| `MAL_CLIENT_ID` | Client ID MyAnimeList |
+| `APBUGALL_TOKEN` | Токен Apbugall |
+
+Пустые ключи отключают интеграцию, но при `LAZY_CACHE_ENABLED=true` в production отсутствие `KP_API_KEY` или `INTRODB_API_KEYS` считается ошибкой конфигурации. Если ключей нет, установите `LAZY_CACHE_ENABLED=false`; остальной API работает без ленивого обогащения.
+
+## Ленивое обогащение
+
+| Переменная | Значение по умолчанию | Назначение |
+| --- | --- | --- |
+| `LAZY_CACHE_ENABLED` | `false` | Включить обогащение при запросе |
+| `LAZY_CACHE_TIMEOUT_MS` | `15000` | Общий таймаут |
+| `LAZY_ENRICH_TIMEOUT_MS` | `2000` | Таймаут одного провайдера |
+| `OMDB_RATE_LIMIT_COOLDOWN_HOURS` | `24` | Пауза после rate limit OMDb |
+
+Если провайдер не ответил вовремя, API возвращает сохранённые данные. Ошибка провайдера не должна превращаться в ошибку всего запроса.
+
+## Расписания и часовые пояса
+
+Все расписания задаются в формате `HH:MM` и применяются в часовом поясе IANA из соответствующей переменной. Для недельных задач `*_WEEKDAY`: `0` — понедельник, `6` — воскресенье.
+
+| Переменная | Значение по умолчанию | Назначение |
+| --- | --- | --- |
+| `UPDATER_TIMEZONE` | `Europe/Minsk` | Часовой пояс ежедневного обновления |
+| `UPDATER_RUN_AT` | `00:00` | Время запуска |
+| `UPDATER_RETRY_MINUTES` | `15` | Интервал повтора |
+| `METADATA_WORKER_RUN_AT` | `06:00,18:00` | Запуск TMDB-обогащения |
+| `KP_DESCRIPTION_RUN_AT` | `09:00` | Русские описания Кинопоиска |
+| `KP_AUDIT_RUN_AT` | `04:00` | Аудит Кинопоиска |
+| `KP_RICH_RUN_AT` | `05:30` | Расширенные данные Кинопоиска |
+| `KP_STILLS_RUN_AT` | `23:00` | Кадры Кинопоиска |
+| `IMDB_DATASET_RUN_AT` | `04:30` | Официальные датасеты IMDb |
+| `MAINTENANCE_RUN_AT` | `01:00` | Очистка и резервные копии |
+| `PUBLIC_DUMP_RUN_AT` | `08:00` | Публикация полного дампа |
+| `CATALOG_SYNC_EXPORT_RUN_AT` | `09:00,23:30` | Экспорт изменений (несколько раз через запятую) |
+| `CATALOG_SYNC_IMPORT_INTERVAL_MINUTES` | `60` | Интервал повторного импорта; `>0` — сразу после старта |
+
+Полное расписание воркеров: [Воркеры](workers.md).
+
+## Включение воркеров
+
+| Переменная | Значение по умолчанию | Назначение |
+| --- | --- | --- |
+| `ENABLE_DAILY_UPDATER` | `false` | Основной ежедневный updater |
+| `ENABLE_INTRODB_WORKER` | `false` | Отдельный воркер IntroDB |
+| `ENABLE_INTRODB_SYNC` | `false` | Синхронизация IntroDB в updater |
+| `ENABLE_SKIPDB` | `false` | Данные SkipDB |
+| `ENABLE_SKIPDB_API_SYNC` | `false` | API-синхронизация SkipDB |
+| `ENABLE_ANISKIP_DUMP` | `false` | Дамп AniSkip |
+| `ENABLE_IMDB_RESOLVER` | `false` | Разрешение IMDb ID |
+
+Включайте только те задачи, для которых есть ключи и квоты. Несколько воркеров используют общие лимиты провайдеров.
+
+`ENABLE_DAILY_UPDATER` не читается сервисами Compose и используется внешней автоматизацией запуска. Профиль `updater` при ручном запуске работает независимо от значения флага.
+
+## Синхронизация каталога
+
+| Переменная | Значение по умолчанию | Назначение |
+| --- | --- | --- |
+| `CATALOG_SYNC_ENABLED` | `false` | Включить синхронизацию |
+| `CATALOG_SYNC_ROLE` | `export` | `export` для источника, `import` для цели |
+| `CATALOG_SYNC_EXPORT_ENABLED` | `true` | Разрешить экспорт |
+| `CATALOG_SYNC_IMPORT_ENABLED` | `true` | Разрешить импорт |
+| `CATALOG_SYNC_SERVER_ENABLED` | `false` | Отдавать файлы через API; не нужен на публичном зеркале |
+| `CATALOG_SYNC_EXPORT_DIR` | `/data/catalog-sync` | Каталог файлов изменений |
+| `CATALOG_SYNC_EXPORT_KEY` | — | Ключ доступа к экспорту |
+| `CATALOG_SYNC_EXPORT_KEY_PREV` | — | Предыдущий ключ при ротации |
+| `CATALOG_SYNC_SOURCE_URL` | — | URL источника: API или статическое зеркало |
+| `CATALOG_SYNC_SOURCE_KEY` | — | Ключ источника; пусто для публичного зеркала |
+| `CATALOG_SYNC_BASE_DATE` | `1970-01-01T00:00:00Z` | Дата базового дампа |
+| `CATALOG_SYNC_BASE_SEQ` | `0` | Номер базового изменения |
+| `CATALOG_SYNC_BASE_SOURCE_ID` | нулевой UUID | Идентификатор источника |
+| `CATALOG_SYNC_MAX_GAP_HOURS` | `4` | Допустимый разрыв истории |
+| `CATALOG_SYNC_TABLES` | — | Список таблиц; пусто — встроенный |
+| `CATALOG_SYNC_EXCLUDED_COLUMNS` | — | JSON с исключёнными столбцами |
+| `CATALOG_SYNC_TABLE_POLICIES` | — | JSON с политиками таблиц |
+| `CATALOG_SYNC_BATCH_SIZE` | `5000` | Размер пакета (максимум 5000) |
+| `CATALOG_SYNC_FETCH_INTERVAL_SECONDS` | `5` | Минимальная пауза между скачиванием файлов |
+| `CATALOG_SYNC_MAX_FILE_BYTES` | `16777216` | Максимальный размер файла |
+| `CATALOG_SYNC_RETENTION_DAYS` | `30` | Хранение файлов |
+| `CATALOG_SYNC_RETRY_MINUTES` | `15` | Пауза перед повтором |
+| `CATALOG_SYNC_MAX_RETRIES` | `3` | Число повторов |
+| `CATALOG_SYNC_MIRROR_ENABLED` | `false` | Режим зеркала файлов |
+
+Политики таблиц: `source_wins` (по умолчанию), `target_wins`, `newer_wins`, `ignore`. Политики, отличные от `source_wins`, могут пропускать удаления источника. Не применяйте их к таблицам, где удаления должны доезжать до цели.
+
+Импорт запускается сразу после старта контейнера и повторяется каждые `CATALOG_SYNC_IMPORT_INTERVAL_MINUTES` минут. Это единственный рабочий режим расписания импорта. Значение `0` оставлено только для обратной совместимости и использует устаревший `CATALOG_SYNC_IMPORT_RUN_AT`; в новых установках его задавать не нужно.
+
+`CATALOG_SYNC_EXCLUDED_COLUMNS` задаётся JSON-объектом:
+
+```dotenv
+CATALOG_SYNC_EXCLUDED_COLUMNS={"titles":["some_local_column"]}
+```
+
+`CATALOG_SYNC_TABLE_POLICIES`:
+
+```dotenv
+CATALOG_SYNC_TABLE_POLICIES={"titles":"source_wins"}
+```
+
+Подробнее: [Данные и обновления](data.md).
+
+## Публичный дамп
+
+| Переменная | Значение по умолчанию | Назначение |
+| --- | --- | --- |
+| `PUBLIC_DUMP_ENABLED` | `false` | Включить публикацию |
+| `PUBLIC_DUMP_INTERVAL_DAYS` | `14` | Интервал полного дампа |
+| `PUBLIC_DUMP_RETRY_HOURS` | `6` | Пауза после ошибки |
+| `PUBLIC_DUMP_RUN_AT` | `08:00` | Время запуска |
+| `PUBLIC_DUMP_TABLES` | — | Список таблиц; пусто — встроенный |
+| `PUBLIC_DUMP_REMOTE_USER` | `deploy` | SSH-пользователь узла публикации |
+| `PUBLIC_DUMP_REMOTE_HOST` | — | Хост публикации |
+| `PUBLIC_DUMP_REMOTE_DIR` | — | Каталог готовых файлов |
+| `PUBLIC_DUMP_REMOTE_STAGING` | — | Каталог staging |
+| `PUBLIC_DUMP_SSH_KEY_HOST` | — | Путь к SSH-ключу на хосте |
+| `PUBLIC_DUMP_KNOWN_HOSTS_HOST` | — | Путь к `known_hosts` на хосте |
+| `PUBLIC_DUMP_RETENTION_COUNT` | `1` | Число хранимых дампов; `1` — только последний |
+| `PUBLIC_DUMP_KEEP_LOCAL` | `false` | Оставлять файл локально |
+| `PUBLIC_DUMP_URL` | — | Публичный URL `latest.sql.gz` |
+| `PUBLIC_DUMP_MANIFEST_URL` | — | Публичный URL манифеста |
+| `PUBLIC_DUMP_UPDATES_URL` | — | Публичный URL обновлений |
+| `PUBLIC_DUMP_MEM_LIMIT` | `1g` | Лимит памяти |
+| `PUBLIC_DUMP_CPUS` | `1.0` | Лимит CPU |
+
+`PUBLIC_DUMP_SSH_KEY_HOST` и `PUBLIC_DUMP_KNOWN_HOSTS_HOST` — пути на хосте. Внутри контейнера используются `PUBLIC_DUMP_SSH_KEY=/ssh/id_ed25519` и `PUBLIC_DUMP_KNOWN_HOSTS=/ssh/known_hosts`.
+
+Воркер исключает данные пользователей, ключей, сессий, кешей, метрик и служебных таблиц синхронизации. Перед публикацией проверьте `PUBLIC_DUMP_TABLES`, если вы изменяли список: он должен включать `titles`, а технические таблицы добавлять нельзя. `api_migrations`, `catalog_stats` и `recommendation_features` добавляются автоматически; указывать их вручную не требуется.
+
+## Обслуживание и резервные копии
+
+| Переменная | Значение по умолчанию | Назначение |
+| --- | --- | --- |
+| `MAINTENANCE_TIMEZONE` | `Europe/Minsk` | Часовой пояс обслуживания |
+| `MAINTENANCE_RUN_AT` | `01:00` | Время запуска |
+| `BACKUP_DIR` | `/backups` | Каталог резервных копий |
+| `BACKUP_RETENTION_DAYS` | `14` | Хранение по возрасту |
+| `BACKUP_RETENTION_COUNT` | `3` | Хранение по количеству |
+| `BACKUP_INTERVAL_DAYS` | `2` | Интервал создания копии |
+| `METRICS_PATH` | `/data/metrics.json` | Файл метрик |
+
+## Профили Docker Compose
+
+| Профиль | Сервисы | Когда включать |
+| --- | --- | --- |
+| без профиля | `db`, `app`, `nginx`, `telegram-bot` | Базовый запуск API |
+| `updater` | `updater`, `catalog-stats`, `metadata-worker`, `people-enrichment`, `imdb-dataset-worker`, `imdb-dataset-resolver`, `imdb-graphql-audit`, `kp-*`, `anime-metadata-worker`, `tmdb-*`, `alloha-*`, `episode-backfill` | Пополнение каталога на источнике |
+| `maintenance` | `maintenance` | Очистка и резервные копии |
+| `public-dump` | `public-dump` | Публикация полного дампа |
+| `introdb-worker` | `introdb-worker` | Отдельный непрерывный воркер IntroDB |
+| `sync-export` | `catalog-sync-export` | Экспорт изменений на источнике |
+| `sync-import` | `catalog-sync-import` | Импорт изменений на цели |
+
+Пример:
+
+```bash
+docker compose --profile updater --profile maintenance up -d
+```
+
+Не запускайте все профили одновременно без необходимости: воркеры конкурируют за квоты провайдеров и ресурсы базы.
+
+## Частые ошибки
+
+- `PUBLIC_BASE_URL` указан с HTTP в production — сессионные cookie не будут защищены.
+- `API_KEYS` оставлен значением из примера — ключ легко подобрать.
+- `DB_BIND_ADDRESS=0.0.0.0` без firewall — база доступна из сети.
+- `APP_REPLICAS` увеличено без изменения `DB_POOL_MAX` и `max_connections`.
+- Профиль `updater` запущен на цели — возможны конфликты каталога.
+- `CATALOG_SYNC_BASE_*` не заполнены после восстановления дампа — импорт откажется применять файлы.
+- `TELEGRAM_BOT_TOKEN` оставлен заполнителем — бот не запустится.

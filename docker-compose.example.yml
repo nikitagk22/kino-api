@@ -1,0 +1,1686 @@
+# Copy to docker-compose.yml and fill .env from .env.example.
+# This example intentionally has no hardcoded secrets; safe defaults are used for local bind addresses and worker UIDs.
+# Restore a published catalog dump first. The app image applies bundled migrations to the restored database on startup.
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: movie_db
+    restart: unless-stopped
+    shm_size: 1gb
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=12GB
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=512MB
+      - -c
+      - autovacuum_work_mem=256MB
+      - -c
+      - autovacuum_vacuum_scale_factor=0.02
+      - -c
+      - autovacuum_analyze_scale_factor=0.01
+      - -c
+      - random_page_cost=1.25
+      - -c
+      - effective_io_concurrency=100
+      - -c
+      - jit=off
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - track_io_timing=on
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - wal_compression=on
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    ports:
+      - "${DB_BIND_ADDRESS}:${DB_PORT}:5432"
+    volumes:
+      - ./postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    env_file:
+      - .env
+    image: kino-api:current
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    init: true
+    stop_grace_period: 20s
+    environment:
+      DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}
+      DB_POOL_MAX: ${DB_POOL_MAX}
+      API_KEYS: ${API_KEYS}
+      SYNC_API_KEY: ${SYNC_API_KEY}
+      DISABLE_API_AUTH: ${DISABLE_API_AUTH}
+      COOKIE_SECURE: ${COOKIE_SECURE}
+      ALLOW_INSECURE_HTTP: ${ALLOW_INSECURE_HTTP}
+      API_RATE_LIMIT_PER_SECOND: ${API_RATE_LIMIT_PER_SECOND}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME}
+      TMDB_API_KEY: ${TMDB_API_KEY}
+      TMDB_API_BASE: ${TMDB_API_BASE}
+      TMDB_PROXY: ${TMDB_PROXY}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_DAILY_LIMIT: ${KP_DAILY_LIMIT}
+      KP_BACKGROUND_LIMIT: ${KP_BACKGROUND_LIMIT}
+      KP_API_BASE: ${KP_API_BASE}
+      INTRODB_API_KEYS: ${INTRODB_API_KEYS}
+      INTRODB_API_BASE: ${INTRODB_API_BASE}
+      INTRODB_APP_API_BASE: ${INTRODB_APP_API_BASE}
+      OMDB_API_KEY: ${OMDB_API_KEY}
+      OMDB_API_BASE: ${OMDB_API_BASE}
+      OMDB_LAZY_DAILY_LIMIT: ${OMDB_LAZY_DAILY_LIMIT}
+      OMDB_COOLDOWN_MINUTES: ${OMDB_COOLDOWN_MINUTES}
+      LAZY_CACHE_ENABLED: ${LAZY_CACHE_ENABLED}
+      LAZY_CACHE_TIMEOUT_MS: ${LAZY_CACHE_TIMEOUT_MS}
+      LAZY_ENRICH_TIMEOUT_MS: ${LAZY_ENRICH_TIMEOUT_MS}
+      ENABLE_SKIPDB: ${ENABLE_SKIPDB}
+      ENABLE_ANISKIP_DUMP: ${ENABLE_ANISKIP_DUMP}
+      ENABLE_IMDB_RESOLVER: ${ENABLE_IMDB_RESOLVER}
+      CATALOG_SYNC_EXPORT_DIR: /data/catalog-sync
+      CATALOG_SYNC_EXPORT_KEY: ${CATALOG_SYNC_EXPORT_KEY}
+      CATALOG_SYNC_EXPORT_KEY_PREV: ${CATALOG_SYNC_EXPORT_KEY_PREV}
+      CATALOG_SYNC_SERVER_ENABLED: ${CATALOG_SYNC_SERVER_ENABLED}
+      SYNC_SERVER_ENABLED: ${SYNC_SERVER_ENABLED}
+    volumes:
+      - ./catalog-sync-exports:/data/catalog-sync:ro
+    expose:
+      - "3000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/openapi.json >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 4s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    scale: ${APP_REPLICAS}
+    deploy:
+      replicas: ${APP_REPLICAS}
+
+  catalog-stats:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_catalog_stats
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      CATALOG_STATS_INTERVAL_SECONDS: ${CATALOG_STATS_INTERVAL_SECONDS}
+    entrypoint: ["python", "scripts/catalog_stats_refresh.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/catalog_stats_refresh.py:/app/scripts/catalog_stats_refresh.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  catalog-sync-export:
+    env_file:
+      - .env
+    profiles:
+      - sync-export
+    image: kino-api-sync:current
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_catalog_sync_export
+    restart: on-failure
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    network_mode: host
+    mem_limit: ${CATALOG_SYNC_MEM_LIMIT}
+    cpus: ${CATALOG_SYNC_CPUS}
+    environment:
+      DB_HOST: ${DB_BIND_ADDRESS:-127.0.0.1}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      CATALOG_SYNC_ENABLED: ${CATALOG_SYNC_ENABLED}
+      CATALOG_SYNC_EXPORT_ENABLED: ${CATALOG_SYNC_EXPORT_ENABLED}
+      CATALOG_SYNC_EXPORT_DIR: /data/catalog-sync
+      CATALOG_SYNC_EXPORT_RUN_AT: ${CATALOG_SYNC_EXPORT_RUN_AT}
+      CATALOG_SYNC_TIMEZONE: ${CATALOG_SYNC_TIMEZONE}
+      CATALOG_SYNC_RETENTION_DAYS: ${CATALOG_SYNC_RETENTION_DAYS}
+      CATALOG_SYNC_BATCH_SIZE: ${CATALOG_SYNC_BATCH_SIZE}
+      CATALOG_SYNC_MAX_FILE_BYTES: ${CATALOG_SYNC_MAX_FILE_BYTES}
+      CATALOG_SYNC_TABLES: ${CATALOG_SYNC_TABLES}
+      CATALOG_SYNC_RETRY_MINUTES: ${CATALOG_SYNC_RETRY_MINUTES}
+      CATALOG_SYNC_MAX_RETRIES: ${CATALOG_SYNC_MAX_RETRIES}
+    entrypoint: ["python", "scripts/catalog_sync_worker.py"]
+    command: ["--role", "export", "--daemon"]
+    volumes:
+      - ./scripts/catalog_sync_worker.py:/app/scripts/catalog_sync_worker.py:ro
+      - ./catalog-sync-exports:/data/catalog-sync
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  catalog-sync-import:
+    env_file:
+      - .env
+    profiles:
+      - sync-import
+    image: kino-api-sync:current
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_catalog_sync_import
+    restart: on-failure
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    network_mode: host
+    mem_limit: ${CATALOG_SYNC_MEM_LIMIT}
+    cpus: ${CATALOG_SYNC_CPUS}
+    environment:
+      DB_HOST: ${DB_BIND_ADDRESS:-127.0.0.1}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      CATALOG_SYNC_ENABLED: ${CATALOG_SYNC_ENABLED}
+      CATALOG_SYNC_IMPORT_ENABLED: ${CATALOG_SYNC_IMPORT_ENABLED}
+      CATALOG_SYNC_IMPORT_INTERVAL_MINUTES: ${CATALOG_SYNC_IMPORT_INTERVAL_MINUTES}
+      CATALOG_SYNC_FETCH_INTERVAL_SECONDS: ${CATALOG_SYNC_FETCH_INTERVAL_SECONDS}
+      CATALOG_SYNC_TIMEZONE: ${CATALOG_SYNC_TIMEZONE}
+      CATALOG_SYNC_SOURCE_URL: ${CATALOG_SYNC_SOURCE_URL}
+      CATALOG_SYNC_SOURCE_KEY: ${CATALOG_SYNC_SOURCE_KEY}
+      CATALOG_SYNC_BASE_DATE: ${CATALOG_SYNC_BASE_DATE}
+      CATALOG_SYNC_BASE_SEQ: ${CATALOG_SYNC_BASE_SEQ}
+      CATALOG_SYNC_BASE_SOURCE_ID: ${CATALOG_SYNC_BASE_SOURCE_ID}
+      CATALOG_SYNC_MAX_GAP_HOURS: ${CATALOG_SYNC_MAX_GAP_HOURS}
+      CATALOG_SYNC_MIRROR_ENABLED: ${CATALOG_SYNC_MIRROR_ENABLED}
+      CATALOG_SYNC_EXPORT_DIR: /data/catalog-sync
+      CATALOG_SYNC_RETENTION_DAYS: ${CATALOG_SYNC_RETENTION_DAYS}
+      CATALOG_SYNC_HTTP_TIMEOUT_SECONDS: ${CATALOG_SYNC_HTTP_TIMEOUT_SECONDS}
+      CATALOG_SYNC_BATCH_SIZE: ${CATALOG_SYNC_BATCH_SIZE}
+      CATALOG_SYNC_TABLES: ${CATALOG_SYNC_TABLES}
+      CATALOG_SYNC_EXCLUDED_COLUMNS: ${CATALOG_SYNC_EXCLUDED_COLUMNS}
+      CATALOG_SYNC_TABLE_POLICIES: ${CATALOG_SYNC_TABLE_POLICIES}
+      CATALOG_SYNC_RETRY_MINUTES: ${CATALOG_SYNC_RETRY_MINUTES}
+      CATALOG_SYNC_MAX_RETRIES: ${CATALOG_SYNC_MAX_RETRIES}
+    entrypoint: ["python", "scripts/catalog_sync_worker.py"]
+    command: ["--role", "import", "--daemon"]
+    volumes:
+      - ./scripts/catalog_sync_worker.py:/app/scripts/catalog_sync_worker.py:ro
+      - ./catalog-sync-exports:/data/catalog-sync
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  nginx:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    container_name: kino_api_nginx
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${APP_BIND_ADDRESS}:${NGINX_HTTP_PORT}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./public-dumps:/srv/public-dumps:ro
+      - ./catalog-sync-exports:/srv/catalog-sync:ro
+      - nginx_cache:/var/cache/nginx
+    read_only: true
+    tmpfs:
+      - /var/run:size=8m,mode=755
+      - /var/cache/nginx/client_temp:size=16m,mode=700
+      - /var/cache/nginx/proxy_temp:size=64m,mode=700
+      - /var/cache/nginx/fastcgi_temp:size=16m,mode=700
+      - /var/cache/nginx/uwsgi_temp:size=16m,mode=700
+      - /var/cache/nginx/scgi_temp:size=16m,mode=700
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/nginx-health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 4s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  telegram-bot:
+    env_file:
+      - .env
+    build:
+      context: .
+      dockerfile: Dockerfile.telegram-bot
+    container_name: kino_api_telegram_bot
+    profiles:
+      - telegram
+    restart: unless-stopped
+    init: true
+    environment:
+      DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  updater:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_daily_updater
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      TMDB_API_KEY: ${TMDB_API_KEY}
+      # Keep the base URL configurable: some networks block
+      # api.themoviedb.org via DNS, while api.tmdb.org serves the same API.
+      TMDB_API_BASE: ${TMDB_API_BASE}
+      TMDB_PROXY: ${TMDB_PROXY}
+      APBUGALL_TOKEN: ${APBUGALL_TOKEN}
+      APBUGALL_LATEST_URL: ${APBUGALL_LATEST_URL}
+      APBUGALL_DETAILS_URL: ${APBUGALL_DETAILS_URL}
+      APBUGALL_LOOKUP_DAYS: ${APBUGALL_LOOKUP_DAYS}
+      APBUGALL_LOOKUP_BATCH_SIZE: ${APBUGALL_LOOKUP_BATCH_SIZE}
+      ONGOING_BATCH_SIZE: ${ONGOING_BATCH_SIZE}
+      RATING_REFRESH_WINDOW_DAYS: ${RATING_REFRESH_WINDOW_DAYS}
+      RATING_REFRESH_BATCH_SIZE: ${RATING_REFRESH_BATCH_SIZE}
+      RATING_REFRESH_CONCURRENCY: ${RATING_REFRESH_CONCURRENCY}
+      RATING_REFRESH_KP: ${RATING_REFRESH_KP}
+      RATING_REFRESH_IMDB: ${RATING_REFRESH_IMDB}
+      RATING_REFRESH_OMDB_LIMIT: ${RATING_REFRESH_OMDB_LIMIT}
+      RATING_REFRESH_OMDB_TITLE_LIMIT: ${RATING_REFRESH_OMDB_TITLE_LIMIT}
+      RATING_REFRESH_OMDB_SEASON_LIMIT: ${RATING_REFRESH_OMDB_SEASON_LIMIT}
+      RATING_REFRESH_OMDB_RPS: ${RATING_REFRESH_OMDB_RPS}
+      DAILY_TMDB_CAST_LIMIT: ${DAILY_TMDB_CAST_LIMIT}
+      OMDB_COOLDOWN_MINUTES: ${OMDB_COOLDOWN_MINUTES}
+      OMDB_API_KEY: ${OMDB_API_KEY}
+      OMDB_API_BASE: ${OMDB_API_BASE}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_DAILY_LIMIT: ${KP_DAILY_LIMIT}
+      KP_BACKGROUND_LIMIT: ${KP_BACKGROUND_LIMIT}
+      KP_API_BASE: ${KP_API_BASE}
+      KP_RPS: ${KP_RPS}
+      KP_AUDIT_RPS: ${KP_AUDIT_RPS}
+      KP_AUDIT_CONCURRENCY: ${KP_AUDIT_CONCURRENCY}
+      INTRODB_API_KEYS: ${INTRODB_API_KEYS}
+      INTRODB_API_BASE: ${INTRODB_API_BASE}
+      ENABLE_INTRODB_SYNC: ${ENABLE_INTRODB_SYNC}
+      ENABLE_SKIPDB_API_SYNC: ${ENABLE_SKIPDB_API_SYNC}
+      ENABLE_ANISKIP_DUMP: ${ENABLE_ANISKIP_DUMP}
+      SHIKIMORI_API_BASE: ${SHIKIMORI_API_BASE}
+      MAL_API_BASE: ${MAL_API_BASE}
+      MAL_CLIENT_ID: ${MAL_CLIENT_ID}
+      ANIME_LOOKUP_DAYS: ${ANIME_LOOKUP_DAYS}
+      ANIME_LOOKUP_BATCH_SIZE: ${ANIME_LOOKUP_BATCH_SIZE}
+      UPDATER_TIMEZONE: ${UPDATER_TIMEZONE}
+      UPDATER_RUN_AT: ${UPDATER_RUN_AT}
+      UPDATER_RETRY_MINUTES: ${UPDATER_RETRY_MINUTES}
+      SYNC_TARGET_URL: ${SYNC_TARGET_URL}
+      SYNC_API_KEY: ${SYNC_API_KEY}
+      SYNC_ENABLED: ${SYNC_ENABLED}
+      SYNC_TABLES: ${SYNC_TABLES}
+      SYNC_TIMEOUT_SECONDS: ${SYNC_TIMEOUT_SECONDS}
+      SYNC_BATCH_SIZE: ${SYNC_BATCH_SIZE}
+    volumes:
+      - ./scripts/daily_updater.py:/app/scripts/daily_updater.py:ro
+      - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
+      - ./scripts/omdb_season.py:/app/scripts/omdb_season.py:ro
+      - ./scripts/skip_sync.py:/app/scripts/skip_sync.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  metadata-worker:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_metadata_worker
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      TMDB_API_KEY: ${TMDB_API_KEY}
+      TMDB_API_BASE: ${TMDB_API_BASE}
+      TMDB_PROXY: ${TMDB_PROXY}
+      METADATA_WORKER_BATCH: ${METADATA_WORKER_BATCH}
+      METADATA_WORKER_CONCURRENCY: ${METADATA_WORKER_CONCURRENCY}
+      METADATA_WORKER_RPS: ${METADATA_WORKER_RPS}
+      METADATA_WORKER_VERSION: ${METADATA_WORKER_VERSION}
+      METADATA_WORKER_REFRESH_DAYS: ${METADATA_WORKER_REFRESH_DAYS}
+      METADATA_WORKER_NOT_FOUND_DAYS: ${METADATA_WORKER_NOT_FOUND_DAYS}
+      METADATA_WORKER_OLD_YEARS: ${METADATA_WORKER_OLD_YEARS}
+      METADATA_WORKER_PRIORITY_POPULARITY: ${METADATA_WORKER_PRIORITY_POPULARITY}
+      METADATA_WORKER_CAST_LIMIT: ${METADATA_WORKER_CAST_LIMIT}
+      METADATA_WORKER_CREDITS: ${METADATA_WORKER_CREDITS}
+      METADATA_WORKER_TIMEZONE: ${METADATA_WORKER_TIMEZONE}
+      METADATA_WORKER_RUN_AT: ${METADATA_WORKER_RUN_AT}
+    entrypoint: ["python", "scripts/metadata_worker.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/metadata_worker.py:/app/scripts/metadata_worker.py:ro
+      - ./scripts/metadata_enrichment.py:/app/scripts/metadata_enrichment.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  people-enrichment:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_people_enrichment
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      TMDB_API_KEY: ${TMDB_API_KEY}
+      TMDB_API_BASE: ${TMDB_API_BASE}
+      TMDB_PROXY: ${TMDB_PROXY}
+      PEOPLE_LIMIT: ${PEOPLE_LIMIT}
+      PEOPLE_CONCURRENCY: ${PEOPLE_CONCURRENCY}
+      PEOPLE_RPS: ${PEOPLE_RPS}
+      PEOPLE_RECHECK_DAYS: ${PEOPLE_RECHECK_DAYS}
+      PEOPLE_RUN_AT: ${PEOPLE_RUN_AT}
+      PEOPLE_TIMEZONE: ${PEOPLE_TIMEZONE}
+      PEOPLE_MAX_RUNTIME_MINUTES: ${PEOPLE_MAX_RUNTIME_MINUTES}
+    entrypoint: ["python", "scripts/people_enrichment.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/people_enrichment.py:/app/scripts/people_enrichment.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  imdb-dataset-worker:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_imdb_dataset_worker
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      IMDB_DATASET_BASE_URL: ${IMDB_DATASET_BASE_URL}
+      IMDB_DATASET_DIR: /data/imdb
+      IMDB_DATASET_RUN_AT: ${IMDB_DATASET_RUN_AT}
+      IMDB_DATASET_TIMEZONE: ${IMDB_DATASET_TIMEZONE}
+      IMDB_DATASET_AKAS_ENABLED: ${IMDB_DATASET_AKAS_ENABLED}
+      IMDB_DATASET_AKAS_INTERVAL_DAYS: ${IMDB_DATASET_AKAS_INTERVAL_DAYS}
+      IMDB_DATASET_TITLE_RATINGS_ENABLED: ${IMDB_DATASET_TITLE_RATINGS_ENABLED}
+      IMDB_DATASET_REQUIRE_SEASON_COVERAGE: ${IMDB_DATASET_REQUIRE_SEASON_COVERAGE}
+      IMDB_DATASET_KEEP_FILES: ${IMDB_DATASET_KEEP_FILES}
+      IMDB_DATASET_KEEP_AKAS: ${IMDB_DATASET_KEEP_AKAS}
+      IMDB_DATASET_AKAS_REUSE_HOURS: ${IMDB_DATASET_AKAS_REUSE_HOURS}
+      IMDB_DATASET_BATCH_SIZE: ${IMDB_DATASET_BATCH_SIZE}
+      IMDB_DATASET_CATCH_UP_MINUTES: ${IMDB_DATASET_CATCH_UP_MINUTES}
+    entrypoint: ["python", "scripts/imdb_dataset_worker.py"]
+    command: ["--daemon", "--title-ratings"]
+    volumes:
+      - ./scripts/imdb_dataset_worker.py:/app/scripts/imdb_dataset_worker.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./data/imdb:/data/imdb
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # Daily daemon runs under the updater profile:
+  #   docker compose --profile updater up -d kp-description-worker
+  # Manual batch:
+  #   docker compose --profile updater run --rm kp-description-worker --once --limit 500
+  kp-description-worker:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_kp_description_worker
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_DAILY_LIMIT: ${KP_DAILY_LIMIT}
+      KP_API_KEYS: ${KP_API_KEYS}
+      KP_API_BASE: ${KP_API_BASE}
+      KP_RPS: ${KP_RPS}
+      KP_DESCRIPTION_LIMIT: ${KP_DESCRIPTION_LIMIT}
+      KP_DESCRIPTION_RPS: ${KP_DESCRIPTION_RPS}
+      KP_DESCRIPTION_RUN_AT: ${KP_DESCRIPTION_RUN_AT}
+      KP_DESCRIPTION_TIMEZONE: ${KP_DESCRIPTION_TIMEZONE}
+      KP_DESCRIPTION_WEEKDAY: ${KP_DESCRIPTION_WEEKDAY}
+    entrypoint: ["python", "scripts/kp_description_worker.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/kp_description_worker.py:/app/scripts/kp_description_worker.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  kp-audit-worker:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_kp_audit_worker
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_DAILY_LIMIT: ${KP_DAILY_LIMIT}
+      KP_BACKGROUND_LIMIT: ${KP_BACKGROUND_LIMIT}
+      KP_API_BASE: ${KP_API_BASE}
+      KP_AUDIT_RPS: ${KP_AUDIT_RPS}
+      KP_AUDIT_LIMIT: ${KP_AUDIT_LIMIT}
+      KP_AUDIT_RUN_AT: ${KP_AUDIT_RUN_AT}
+      KP_AUDIT_TIMEZONE: ${KP_AUDIT_TIMEZONE}
+    entrypoint: ["python", "scripts/kp_audit_worker.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/kp_audit_worker.py:/app/scripts/kp_audit_worker.py:ro
+      - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  kp-orphan-merge:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_kp_orphan_merge
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_DAILY_LIMIT: ${KP_DAILY_LIMIT}
+      KP_BACKGROUND_LIMIT: ${KP_BACKGROUND_LIMIT}
+      KP_API_BASE: ${KP_API_BASE}
+      KP_AUDIT_RPS: ${KP_AUDIT_RPS}
+      KP_ORPHAN_RUN_AT: ${KP_ORPHAN_RUN_AT}
+      KP_ORPHAN_TIMEZONE: ${KP_ORPHAN_TIMEZONE}
+      KP_ORPHAN_LIMIT: ${KP_ORPHAN_LIMIT}
+      KP_ORPHAN_REPORT: ${KP_ORPHAN_REPORT}
+    entrypoint: ["python", "scripts/merge_kp_orphans.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/merge_kp_orphans.py:/app/scripts/merge_kp_orphans.py:ro
+      - ./scripts/merge_kp_duplicates.py:/app/scripts/merge_kp_duplicates.py:ro
+      - ./scripts/kp_audit_worker.py:/app/scripts/kp_audit_worker.py:ro
+      - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
+      - ./audit:/audit
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  kp-ignored-backfill:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_kp_ignored_backfill
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_DAILY_LIMIT: ${KP_DAILY_LIMIT}
+      KP_BACKGROUND_LIMIT: ${KP_BACKGROUND_LIMIT}
+      KP_API_BASE: ${KP_API_BASE}
+      KP_AUDIT_RPS: ${KP_AUDIT_RPS}
+      KP_BACKFILL_RUN_AT: ${KP_BACKFILL_RUN_AT}
+      KP_BACKFILL_TIMEZONE: ${KP_BACKFILL_TIMEZONE}
+      KP_BACKFILL_LIMIT: ${KP_BACKFILL_LIMIT}
+      KP_BACKFILL_REPORT: ${KP_BACKFILL_REPORT}
+      KP_BACKFILL_MIN_YEAR: ${KP_BACKFILL_MIN_YEAR}
+      KP_BACKFILL_COUNTRY: ${KP_BACKFILL_COUNTRY}
+      KP_BACKFILL_EXCLUDE_COUNTRY: ${KP_BACKFILL_EXCLUDE_COUNTRY}
+      KP_BACKFILL_MIN_POPULARITY: ${KP_BACKFILL_MIN_POPULARITY}
+    entrypoint: ["python", "scripts/kp_ignored_backfill.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/kp_ignored_backfill.py:/app/scripts/kp_ignored_backfill.py:ro
+      - ./scripts/kp_audit_worker.py:/app/scripts/kp_audit_worker.py:ro
+      - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
+      - ./audit:/audit
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  kp-imdb-bulk:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_kp_imdb_bulk
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_API_BASE: ${KP_API_BASE}
+      KP_DAILY_LIMIT: ${KP_DAILY_LIMIT}
+      KP_BACKGROUND_LIMIT: ${KP_BACKGROUND_LIMIT}
+      KP_AUDIT_RPS: ${KP_IMDB_BULK_RPS}
+      KP_IMDB_BULK_LIMIT: ${KP_IMDB_BULK_LIMIT}
+      KP_IMDB_BULK_RUN_AT: ${KP_IMDB_BULK_RUN_AT}
+      KP_IMDB_BULK_TIMEZONE: ${KP_IMDB_BULK_TIMEZONE}
+    entrypoint: ["python", "scripts/kp_imdb_bulk.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/kp_imdb_bulk.py:/app/scripts/kp_imdb_bulk.py:ro
+      - ./scripts/kp_audit_worker.py:/app/scripts/kp_audit_worker.py:ro
+      - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  kp-stills-sync:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_kp_stills_sync
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_API_BASE: ${KP_API_BASE}
+      KP_DAILY_LIMIT: ${KP_DAILY_LIMIT}
+      KP_BACKGROUND_LIMIT: ${KP_BACKGROUND_LIMIT}
+      KP_AUDIT_RPS: ${KP_STILLS_RPS}
+      KP_STILLS_LIMIT: ${KP_STILLS_LIMIT}
+      KP_STILLS_RECHECK_DAYS: ${KP_STILLS_RECHECK_DAYS}
+      KP_STILLS_RUN_AT: ${KP_STILLS_RUN_AT}
+      KP_STILLS_TIMEZONE: ${KP_STILLS_TIMEZONE}
+    entrypoint: ["python", "scripts/kp_stills_sync.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/kp_stills_sync.py:/app/scripts/kp_stills_sync.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  kp-seasons-sync:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_kp_seasons_sync
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_API_BASE: ${KP_API_BASE}
+      KP_DAILY_LIMIT: ${KP_DAILY_LIMIT}
+      KP_BACKGROUND_LIMIT: ${KP_BACKGROUND_LIMIT}
+      KP_AUDIT_RPS: ${KP_SEASONS_RPS}
+      KP_SEASONS_LIMIT: ${KP_SEASONS_LIMIT}
+      KP_SEASONS_RECHECK_DAYS: ${KP_SEASONS_RECHECK_DAYS}
+      KP_SEASONS_RUN_AT: ${KP_SEASONS_RUN_AT}
+      KP_SEASONS_TIMEZONE: ${KP_SEASONS_TIMEZONE}
+    entrypoint: ["python", "scripts/kp_seasons_sync.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/kp_seasons_sync.py:/app/scripts/kp_seasons_sync.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  tmdb-alias-backfill:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_tmdb_alias_backfill
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      TMDB_API_KEY: ${TMDB_API_KEY}
+      TMDB_API_BASE: ${TMDB_API_BASE}
+      TMDB_ALIAS_LIMIT: ${TMDB_ALIAS_LIMIT}
+      TMDB_ALIAS_RECHECK_DAYS: ${TMDB_ALIAS_RECHECK_DAYS}
+      TMDB_ALIAS_RPS: ${TMDB_ALIAS_RPS}
+      TMDB_ALIAS_RUN_AT: ${TMDB_ALIAS_RUN_AT}
+      TMDB_ALIAS_TIMEZONE: ${TMDB_ALIAS_TIMEZONE}
+    entrypoint: ["python", "scripts/tmdb_alias_backfill.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/tmdb_alias_backfill.py:/app/scripts/tmdb_alias_backfill.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  anime-metadata-worker:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_anime_metadata_worker
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      SHIKIMORI_API_BASE: ${SHIKIMORI_API_BASE}
+      MAL_API_BASE: ${MAL_API_BASE}
+      MAL_CLIENT_ID: ${MAL_CLIENT_ID}
+      ANIME_ID_BATCH: ${ANIME_ID_BATCH}
+      ANIME_RATING_BATCH: ${ANIME_RATING_BATCH}
+      ANIME_WORKER_INTERVAL_SECONDS: ${ANIME_WORKER_INTERVAL_SECONDS}
+      ANIME_WORKER_REPORT_DIR: ${ANIME_WORKER_REPORT_DIR}
+      ANIME_ID_AUDIT_REQUEST_DELAY: ${ANIME_ID_AUDIT_REQUEST_DELAY}
+    entrypoint: ["python", "scripts/anime_metadata_worker.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/anime_metadata_worker.py:/app/scripts/anime_metadata_worker.py:ro
+      - ./scripts/anime_id_audit.py:/app/scripts/anime_id_audit.py:ro
+      - ./scripts/anime_ratings_refresh.py:/app/scripts/anime_ratings_refresh.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  tmdb-links-pages:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_tmdb_links_pages
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      TMDB_API_KEY: ${TMDB_API_KEY}
+      TMDB_API_BASE: ${TMDB_API_BASE}
+      TMDB_PROXY: ${TMDB_PROXY}
+      TMDB_LINKS_PAGES: ${TMDB_LINKS_PAGES}
+      TMDB_LINKS_MAX_IDS: ${TMDB_LINKS_MAX_IDS}
+      TMDB_LINKS_LIMIT: ${TMDB_LINKS_LIMIT}
+      TMDB_LINKS_MIN_POPULARITY: ${TMDB_LINKS_MIN_POPULARITY}
+      TMDB_LINKS_RPS: ${TMDB_LINKS_RPS}
+      TMDB_LINKS_RUN_AT: ${TMDB_LINKS_RUN_AT}
+      TMDB_LINKS_TIMEZONE: ${TMDB_LINKS_TIMEZONE}
+    entrypoint: ["python", "scripts/tmdb_links_pages.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/tmdb_links_pages.py:/app/scripts/tmdb_links_pages.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  kp-rich-sync:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_kp_rich_sync
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_API_BASE: ${KP_API_BASE}
+      KP_RICH_DAILY_LIMIT: ${KP_RICH_DAILY_LIMIT}
+      KP_RICH_RPS: ${KP_RICH_RPS}
+      KP_RICH_LIMIT: ${KP_RICH_LIMIT}
+      KP_RICH_RUN_AT: ${KP_RICH_RUN_AT}
+      KP_RICH_TIMEZONE: ${KP_RICH_TIMEZONE}
+      KP_RICH_MAX_RUNTIME_MINUTES: ${KP_RICH_MAX_RUNTIME_MINUTES}
+      KP_RICH_STAFF_LIMIT: ${KP_RICH_STAFF_LIMIT}
+      KP_RICH_ACTOR_LIMIT: ${KP_RICH_ACTOR_LIMIT}
+      KP_RICH_VIDEO_LIMIT: ${KP_RICH_VIDEO_LIMIT}
+      KP_RICH_RELATION_LIMIT: ${KP_RICH_RELATION_LIMIT}
+      KP_RICH_DETAILS_RECHECK_DAYS: ${KP_RICH_DETAILS_RECHECK_DAYS}
+      KP_RICH_FACTS_RECHECK_DAYS: ${KP_RICH_FACTS_RECHECK_DAYS}
+      KP_RICH_VIDEOS_RECHECK_DAYS: ${KP_RICH_VIDEOS_RECHECK_DAYS}
+      KP_RICH_STAFF_RECHECK_DAYS: ${KP_RICH_STAFF_RECHECK_DAYS}
+    entrypoint: ["python", "scripts/kp_rich_sync.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/kp_rich_sync.py:/app/scripts/kp_rich_sync.py:ro
+      - ./scripts/provider_quota.py:/app/scripts/provider_quota.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  episode-backfill:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_episode_backfill
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      TMDB_API_KEY: ${TMDB_API_KEY}
+      TMDB_API_BASE: ${TMDB_API_BASE}
+      TMDB_PROXY: ${TMDB_PROXY}
+      EPISODE_BACKFILL_RUN_AT: ${EPISODE_BACKFILL_RUN_AT}
+      EPISODE_BACKFILL_TIMEZONE: ${EPISODE_BACKFILL_TIMEZONE}
+      EPISODE_BACKFILL_LIMIT: ${EPISODE_BACKFILL_LIMIT}
+      EPISODE_BACKFILL_RECHECK_DAYS: ${EPISODE_BACKFILL_RECHECK_DAYS}
+      EPISODE_BACKFILL_RPS: ${EPISODE_BACKFILL_RPS}
+      EPISODE_BACKFILL_CONCURRENCY: ${EPISODE_BACKFILL_CONCURRENCY}
+    entrypoint: ["python", "scripts/backfill_missing_episodes.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/backfill_missing_episodes.py:/app/scripts/backfill_missing_episodes.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  kp-collection-ids:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_kp_collection_ids
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      KP_API_KEY: ${KP_API_KEY}
+      KP_API_BASE: ${KP_API_BASE}
+      KP_COLLECTION_IDS_RUN_AT: ${KP_COLLECTION_IDS_RUN_AT}
+      KP_COLLECTION_IDS_TIMEZONE: ${KP_COLLECTION_IDS_TIMEZONE}
+      KP_COLLECTION_IDS_LIMIT: ${KP_COLLECTION_IDS_LIMIT}
+      KP_COLLECTION_IDS_RPS: ${KP_COLLECTION_IDS_RPS}
+      KP_COLLECTION_IDS_RECHECK_DAYS: ${KP_COLLECTION_IDS_RECHECK_DAYS}
+      KP_COLLECTION_IDS_DAILY_LIMIT: ${KP_COLLECTION_IDS_DAILY_LIMIT}
+      IMDB_GRAPHQL_URL: ${IMDB_GRAPHQL_URL}
+      IMDB_GRAPHQL_RPS: ${IMDB_GRAPHQL_RPS}
+    entrypoint: ["python", "scripts/kp_collection_ids_audit.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/kp_collection_ids_audit.py:/app/scripts/kp_collection_ids_audit.py:ro
+      - ./scripts/imdb_graphql_audit.py:/app/scripts/imdb_graphql_audit.py:ro
+      - ./scripts/provider_quota.py:/app/scripts/provider_quota.py:ro
+      - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  kp-collections:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_kp_collections
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      API_BASE_URL: http://app:3000
+      API_KEYS: ${API_KEYS}
+      KP_COLLECTIONS_RUN_AT: ${KP_COLLECTIONS_RUN_AT}
+      KP_COLLECTIONS_TIMEZONE: ${KP_COLLECTIONS_TIMEZONE}
+      KP_COLLECTIONS_RPS: ${KP_COLLECTIONS_RPS}
+      KP_COLLECTIONS_TIMEOUT: ${KP_COLLECTIONS_TIMEOUT}
+      KP_COLLECTIONS_RETRIES: ${KP_COLLECTIONS_RETRIES}
+    entrypoint: ["python", "scripts/kp_collections_sync.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/kp_collections_sync.py:/app/scripts/kp_collections_sync.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      app:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  alloha-kp-fallback:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_alloha_kp_fallback
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      APBUGALL_DETAILS_URL: ${APBUGALL_DETAILS_URL}
+      APBUGALL_TOKEN: ${APBUGALL_TOKEN}
+      ALLOHA_FALLBACK_LIMIT: ${ALLOHA_FALLBACK_LIMIT}
+      ALLOHA_FALLBACK_RECHECK_DAYS: ${ALLOHA_FALLBACK_RECHECK_DAYS}
+      ALLOHA_FALLBACK_RPS: ${ALLOHA_FALLBACK_RPS}
+      ALLOHA_FALLBACK_RUN_AT: ${ALLOHA_FALLBACK_RUN_AT}
+      ALLOHA_FALLBACK_TIMEZONE: ${ALLOHA_FALLBACK_TIMEZONE}
+    entrypoint: ["python", "scripts/alloha_kp_fallback.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/alloha_kp_fallback.py:/app/scripts/alloha_kp_fallback.py:ro
+      - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  alloha-kp-validate:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_alloha_kp_validate
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      APBUGALL_TOKEN: ${APBUGALL_TOKEN}
+      APBUGALL_DETAILS_URL: ${APBUGALL_DETAILS_URL}
+      ALLOHA_VALIDATE_LIMIT: ${ALLOHA_VALIDATE_LIMIT}
+      ALLOHA_VALIDATE_RPS: ${ALLOHA_VALIDATE_RPS}
+      ALLOHA_VALIDATE_RUN_AT: ${ALLOHA_VALIDATE_RUN_AT}
+      ALLOHA_VALIDATE_TIMEZONE: ${ALLOHA_VALIDATE_TIMEZONE}
+    entrypoint: ["python", "scripts/validate_kp_alloha.py"]
+    command: ["--daemon", "--report", "/audit/alloha_kp_validate_daily.csv"]
+    volumes:
+      - ./scripts/validate_kp_alloha.py:/app/scripts/validate_kp_alloha.py:ro
+      - ./scripts/alloha_bulk_import.py:/app/scripts/alloha_bulk_import.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./audit:/audit
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  alloha-catalog:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_alloha_catalog
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      APBUGALL_TOKEN: ${APBUGALL_TOKEN}
+      APBUGALL_CATALOG_URL: ${APBUGALL_CATALOG_URL}
+      ALLOHA_RUN_AT: ${ALLOHA_RUN_AT}
+      ALLOHA_TIMEZONE: ${ALLOHA_TIMEZONE}
+      ALLOHA_WEEKDAY: ${ALLOHA_WEEKDAY}
+    entrypoint: ["python", "scripts/alloha_bulk_import.py"]
+    command: ["--daemon", "--report", "/audit/alloha_catalog_weekly.csv"]
+    volumes:
+      - ./scripts/alloha_bulk_import.py:/app/scripts/alloha_bulk_import.py:ro
+      - ./audit:/audit
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  imdb-dataset-resolver:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_imdb_dataset_resolver
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      IMDB_DATASET_BASE_URL: ${IMDB_DATASET_BASE_URL}
+      IMDB_DATASET_RESOLVER_DIR: /data/imdb
+      IMDB_DATASET_RESOLVER_KEEP_AKAS: ${IMDB_DATASET_RESOLVER_KEEP_AKAS}
+      IMDB_DATASET_RESOLVER_RUN_AT: ${IMDB_DATASET_RESOLVER_RUN_AT}
+      IMDB_DATASET_RESOLVER_TIMEZONE: ${IMDB_DATASET_RESOLVER_TIMEZONE}
+      IMDB_DATASET_RESOLVER_WEEKDAY: ${IMDB_DATASET_RESOLVER_WEEKDAY}
+      IMDB_DATASET_RESOLVER_MIN_YEAR: ${IMDB_DATASET_RESOLVER_MIN_YEAR}
+      IMDB_DATASET_RESOLVER_COUNTRY: ${IMDB_DATASET_RESOLVER_COUNTRY}
+      IMDB_DATASET_RESOLVER_POPULAR_LIMIT: ${IMDB_DATASET_RESOLVER_POPULAR_LIMIT}
+      IMDB_DATASET_RESOLVER_DAILY_RUN_AT: ${IMDB_DATASET_RESOLVER_DAILY_RUN_AT}
+      IMDB_DATASET_RESOLVER_DAILY_LIMIT: ${IMDB_DATASET_RESOLVER_DAILY_LIMIT}
+      IMDB_DATASET_RESOLVER_DAILY_MIN_YEAR: ${IMDB_DATASET_RESOLVER_DAILY_MIN_YEAR}
+      IMDB_DATASET_RESOLVER_RECHECK_DAYS: ${IMDB_DATASET_RESOLVER_RECHECK_DAYS}
+      IMDB_DATASET_RESOLVER_MAX_AGE_HOURS: ${IMDB_DATASET_RESOLVER_MAX_AGE_HOURS}
+    entrypoint: ["python", "scripts/resolve_imdb_ids.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/resolve_imdb_ids.py:/app/scripts/resolve_imdb_ids.py:ro
+      - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./data/imdb:/data/imdb
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  imdb-graphql-audit:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_imdb_graphql_audit
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      IMDB_GRAPHQL_URL: ${IMDB_GRAPHQL_URL}
+      IMDB_GRAPHQL_RPS: ${IMDB_GRAPHQL_RPS}
+      IMDB_GRAPHQL_AUDIT_RUN_AT: ${IMDB_GRAPHQL_AUDIT_RUN_AT}
+      IMDB_GRAPHQL_AUDIT_TIMEZONE: ${IMDB_GRAPHQL_AUDIT_TIMEZONE}
+      IMDB_GRAPHQL_AUDIT_WEEKDAY: ${IMDB_GRAPHQL_AUDIT_WEEKDAY}
+      IMDB_GRAPHQL_AUDIT_LIMIT: ${IMDB_GRAPHQL_AUDIT_LIMIT}
+      IMDB_GRAPHQL_AUDIT_MIN_YEAR: ${IMDB_GRAPHQL_AUDIT_MIN_YEAR}
+      IMDB_GRAPHQL_AUDIT_ALL_LIMIT: ${IMDB_GRAPHQL_AUDIT_ALL_LIMIT}
+      IMDB_GRAPHQL_AUDIT_DAILY_RUN_AT: ${IMDB_GRAPHQL_AUDIT_DAILY_RUN_AT}
+      IMDB_GRAPHQL_AUDIT_DAILY_LIMIT: ${IMDB_GRAPHQL_AUDIT_DAILY_LIMIT}
+      IMDB_SEARCH_RUN_AT: ${IMDB_SEARCH_RUN_AT}
+      IMDB_SEARCH_MIN_YEAR: ${IMDB_SEARCH_MIN_YEAR}
+      IMDB_SEARCH_COUNTRY: ${IMDB_SEARCH_COUNTRY}
+      IMDB_SEARCH_LIMIT: ${IMDB_SEARCH_LIMIT}
+      IMDB_SEARCH_DAILY_LIMIT: ${IMDB_SEARCH_DAILY_LIMIT}
+      IMDB_SEARCH_RECHECK_DAYS: ${IMDB_SEARCH_RECHECK_DAYS}
+      IMDB_SEARCH_SIMILARITY: ${IMDB_SEARCH_SIMILARITY}
+      IMDB_SEARCH_MARGIN: ${IMDB_SEARCH_MARGIN}
+      IMDB_SEARCH_MAX_TERMS: ${IMDB_SEARCH_MAX_TERMS}
+      IMDB_SEARCH_NONRU_RUN_AT: ${IMDB_SEARCH_NONRU_RUN_AT}
+      IMDB_SEARCH_NONRU_LIMIT: ${IMDB_SEARCH_NONRU_LIMIT}
+      IMDB_SEARCH_NONRU_MIN_YEAR: ${IMDB_SEARCH_NONRU_MIN_YEAR}
+      IMDB_SEARCH_NONRU_MIN_POPULARITY: ${IMDB_SEARCH_NONRU_MIN_POPULARITY}
+      IMDB_SEARCH_NONRU_EXCLUDE_COUNTRY: ${IMDB_SEARCH_NONRU_EXCLUDE_COUNTRY}
+      IMDB_AUDIT_REPORT_DIR: ${IMDB_AUDIT_REPORT_DIR}
+    entrypoint: ["python", "scripts/imdb_graphql_audit.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/imdb_graphql_audit.py:/app/scripts/imdb_graphql_audit.py:ro
+      - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
+      - ./audit:/audit
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  alloha-tmdb-backfill:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_alloha_tmdb_backfill
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      APBUGALL_TOKEN: ${APBUGALL_TOKEN}
+      APBUGALL_DETAILS_URL: ${APBUGALL_DETAILS_URL}
+      ALLOHA_TMDB_LIMIT: ${ALLOHA_TMDB_LIMIT}
+      ALLOHA_TMDB_RPS: ${ALLOHA_TMDB_RPS}
+      ALLOHA_TMDB_RECHECK_DAYS: ${ALLOHA_TMDB_RECHECK_DAYS}
+      ALLOHA_TMDB_RUN_AT: ${ALLOHA_TMDB_RUN_AT}
+      ALLOHA_TMDB_TIMEZONE: ${ALLOHA_TMDB_TIMEZONE}
+    entrypoint: ["python", "scripts/alloha_tmdb_backfill.py"]
+    command: ["--daemon"]
+    volumes:
+      - ./scripts/alloha_tmdb_backfill.py:/app/scripts/alloha_tmdb_backfill.py:ro
+      - ./scripts/alloha_bulk_import.py:/app/scripts/alloha_bulk_import.py:ro
+      - ./scripts/image_validation.py:/app/scripts/image_validation.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  tmdb-reconcile:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_tmdb_reconcile
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      TMDB_API_KEY: ${TMDB_API_KEY}
+      TMDB_API_BASE: ${TMDB_API_BASE}
+      TMDB_PROXY: ${TMDB_PROXY}
+      TMDB_RECONCILE_PROVIDER: ${TMDB_RECONCILE_PROVIDER}
+      TMDB_RECONCILE_BUDGET: ${TMDB_RECONCILE_BUDGET}
+      TMDB_RECONCILE_LIMIT: ${TMDB_RECONCILE_LIMIT}
+      TMDB_RECONCILE_RUN_AT: ${TMDB_RECONCILE_RUN_AT}
+      TMDB_RECONCILE_TIMEZONE: ${TMDB_RECONCILE_TIMEZONE}
+    entrypoint: ["python", "scripts/reconcile_tmdb_ids.py"]
+    command: ["--daemon", "--apply", "--allow-type-move"]
+    volumes:
+      - ./scripts/reconcile_tmdb_ids.py:/app/scripts/reconcile_tmdb_ids.py:ro
+      - ./scripts/tmdb_reconcile.py:/app/scripts/tmdb_reconcile.py:ro
+      - ./scripts/provider_budget.py:/app/scripts/provider_budget.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+      - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
+      - ./audit:/audit
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  maintenance:
+    env_file:
+      - .env
+    profiles:
+      - maintenance
+    image: kino-api-maintenance:current
+    build:
+      context: .
+      dockerfile: Dockerfile.maintenance
+    container_name: kino_api_maintenance
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}
+      MAINTENANCE_TIMEZONE: ${MAINTENANCE_TIMEZONE}
+      MAINTENANCE_RUN_AT: ${MAINTENANCE_RUN_AT}
+      BACKUP_DIR: /backups
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS}
+      BACKUP_RETENTION_COUNT: ${BACKUP_RETENTION_COUNT}
+      BACKUP_INTERVAL_DAYS: ${BACKUP_INTERVAL_DAYS}
+    volumes:
+      - ./backups:/backups
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  public-dump:
+    env_file:
+      - .env
+    profiles:
+      - public-dump
+    image: kino-api-maintenance:current
+    build:
+      context: .
+      dockerfile: Dockerfile.maintenance
+    container_name: kino_api_public_dump
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    mem_limit: ${PUBLIC_DUMP_MEM_LIMIT}
+    cpus: ${PUBLIC_DUMP_CPUS}
+    entrypoint: ["node", "scripts/public-dump.mjs"]
+    command: ["--daemon"]
+    environment:
+      DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}
+      PUBLIC_DUMP_ENABLED: ${PUBLIC_DUMP_ENABLED}
+      PUBLIC_DUMP_INTERVAL_DAYS: ${PUBLIC_DUMP_INTERVAL_DAYS}
+      PUBLIC_DUMP_RETRY_HOURS: ${PUBLIC_DUMP_RETRY_HOURS}
+      PUBLIC_DUMP_RUN_AT: ${PUBLIC_DUMP_RUN_AT}
+      PUBLIC_DUMP_TIMEZONE: ${PUBLIC_DUMP_TIMEZONE}
+      PUBLIC_DUMP_DIR: /dumps
+      PUBLIC_DUMP_TABLES: ${PUBLIC_DUMP_TABLES}
+      PUBLIC_DUMP_REMOTE_USER: ${PUBLIC_DUMP_REMOTE_USER}
+      PUBLIC_DUMP_REMOTE_HOST: ${PUBLIC_DUMP_REMOTE_HOST}
+      PUBLIC_DUMP_REMOTE_DIR: ${PUBLIC_DUMP_REMOTE_DIR}
+      PUBLIC_DUMP_REMOTE_STAGING: ${PUBLIC_DUMP_REMOTE_STAGING}
+      PUBLIC_DUMP_SSH_KEY: /ssh/id_ed25519
+      PUBLIC_DUMP_KNOWN_HOSTS: /ssh/known_hosts
+      PUBLIC_DUMP_RETENTION_COUNT: ${PUBLIC_DUMP_RETENTION_COUNT}
+      PUBLIC_DUMP_KEEP_LOCAL: ${PUBLIC_DUMP_KEEP_LOCAL}
+      PUBLIC_DUMP_URL: ${PUBLIC_DUMP_URL}
+      PUBLIC_DUMP_MANIFEST_URL: ${PUBLIC_DUMP_MANIFEST_URL}
+      PUBLIC_DUMP_UPDATES_URL: ${PUBLIC_DUMP_UPDATES_URL}
+    volumes:
+      - ./public-dumps:/dumps
+      - ./scripts/public-dump.mjs:/app/scripts/public-dump.mjs:ro
+      - ${PUBLIC_DUMP_SSH_KEY_HOST}:/ssh/id_ed25519:ro
+      - ${PUBLIC_DUMP_KNOWN_HOSTS_HOST}:/ssh/known_hosts:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  introdb-worker:
+    env_file:
+      - .env
+    profiles:
+      - introdb-worker
+    build:
+      context: .
+      dockerfile: Dockerfile.introdb-worker
+    container_name: kino_api_introdb_worker
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      ENABLE_INTRODB_WORKER: ${ENABLE_INTRODB_WORKER}
+      INTRODB_API_KEYS: ${INTRODB_API_KEYS}
+      INTRODB_API_BASE: ${INTRODB_API_BASE}
+      INTRODB_RPS: ${INTRODB_RPS}
+      INTRODB_BATCH_SIZE: ${INTRODB_BATCH_SIZE}
+    volumes:
+      - ./scripts/introdb_worker.py:/app/scripts/introdb_worker.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  nginx_cache:

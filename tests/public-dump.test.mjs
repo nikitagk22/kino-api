@@ -1,0 +1,207 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_PUBLIC_TABLES,
+  FORBIDDEN_PUBLIC_TABLES,
+  PUBLIC_DATA_EXTRA_TABLES,
+  PUBLIC_TOC_OBJECTS,
+  buildManifest,
+  filterToc,
+  isDumpDue,
+  localClock,
+  missingPublicObjects,
+  parsePublicTables,
+  verifyPublicSql,
+  verifyPublicTocObjects,
+} from "../scripts/public-dump.mjs";
+
+describe("public dump table selection", () => {
+  it("contains the catalog and no technical tables", () => {
+    const tables = new Set(DEFAULT_PUBLIC_TABLES);
+    expect(tables.has("titles")).toBe(true);
+    expect(tables.has("episodes")).toBe(true);
+    expect(tables.has("cast_crew")).toBe(true);
+    expect(tables.has("title_kp_rich")).toBe(true);
+    for (const technical of FORBIDDEN_PUBLIC_TABLES) {
+      expect(tables.has(technical)).toBe(false);
+    }
+    for (const extra of PUBLIC_DATA_EXTRA_TABLES) {
+      expect(FORBIDDEN_PUBLIC_TABLES).not.toContain(extra);
+    }
+    expect(PUBLIC_DATA_EXTRA_TABLES).toEqual([
+      "api_migrations",
+      "catalog_stats",
+      "recommendation_features",
+    ]);
+  });
+
+  it("deduplicates overrides and rejects sensitive tables", () => {
+    expect(parsePublicTables("titles, episodes,titles")).toEqual([
+      "titles",
+      "episodes",
+    ]);
+    expect(parsePublicTables("titles,api_migrations")).toEqual([
+      "titles",
+      "api_migrations",
+    ]);
+    expect(() => parsePublicTables("titles,users")).toThrow(/technical or sensitive/);
+    expect(() => parsePublicTables("titles,user_api_keys")).toThrow(/technical or sensitive/);
+    expect(() => parsePublicTables("titles,provider_token_buckets")).toThrow(/technical or sensitive/);
+    expect(() => parsePublicTables("titles,stg_imdb_ratings")).toThrow(/technical or sensitive/);
+    expect(() => parsePublicTables("titles;drop table users")).toThrow(/invalid/);
+  });
+});
+
+describe("public dump TOC filter", () => {
+  const toc = [
+    "; header",
+    "1; 1259 10 TABLE public titles postgres",
+    "2; 0 0 TABLE DATA public titles postgres",
+    "3; 2606 10 INDEX public idx_items_popularity postgres",
+    "4; 2606 10 CONSTRAINT public titles_pkey postgres",
+    "5; 2606 10 FK CONSTRAINT public seasons titles_fkey postgres",
+    "6; 2604 10 DEFAULT public titles id postgres",
+    "11; 1259 10 VIEW public mapping_conflicts postgres",
+    "7; 2620 10 TRIGGER public titles trg_catalog_sync_capture postgres",
+    "8; 1255 10 FUNCTION public capture_catalog_sync_change() postgres",
+    "9; 0 0 ACL public TABLE titles postgres",
+    "10; 0 0 COMMENT public TABLE titles postgres",
+    "12; 1259 10 UNLOGGED TABLE public stg_imdb_akas postgres",
+    "13; 0 0 UNLOGGED TABLE DATA public stg_imdb_akas postgres",
+    "14; 2620 10 TRIGGER public titles trg_refresh_recommendation_features postgres",
+    "15; 2620 10 TRIGGER public titles trg_set_recommendation_updated_at postgres",
+    "16; 1255 10 FUNCTION public refresh_recommendation_features() postgres",
+    "17; 1255 10 FUNCTION public set_recommendation_updated_at() postgres",
+  ].join("\n");
+
+  it("keeps table data, indexes, keys and defaults", () => {
+    const filtered = filterToc(toc);
+    expect(filtered).toContain("TABLE public titles");
+    expect(filtered).toContain("TABLE DATA public titles");
+    expect(filtered).toContain("INDEX public idx_items_popularity");
+    expect(filtered).toContain("CONSTRAINT public titles_pkey");
+    expect(filtered).toContain("FK CONSTRAINT public seasons");
+    expect(filtered).toContain("DEFAULT public titles");
+    expect(filtered).toContain("VIEW public mapping_conflicts");
+    expect(filtered).toContain("UNLOGGED TABLE public stg_imdb_akas");
+    expect(filtered).toContain("UNLOGGED TABLE DATA public stg_imdb_akas");
+  });
+
+  it("drops triggers, functions, ACLs and comments", () => {
+    const filtered = filterToc(toc);
+    expect(filtered).not.toContain("TRIGGER");
+    expect(filtered).not.toContain("FUNCTION");
+    expect(filtered).not.toContain("ACL");
+    expect(filtered).not.toContain("COMMENT");
+  });
+
+  it("keeps only the allowlisted recommendation objects", () => {
+    const filtered = filterToc(toc, PUBLIC_TOC_OBJECTS);
+    expect(filtered).toContain("trg_refresh_recommendation_features");
+    expect(filtered).toContain("trg_set_recommendation_updated_at");
+    expect(filtered).toContain("FUNCTION public refresh_recommendation_features()");
+    expect(filtered).toContain("FUNCTION public set_recommendation_updated_at()");
+    expect(filtered).not.toContain("trg_catalog_sync_capture");
+    expect(filtered).not.toContain("capture_catalog_sync_change");
+    expect(missingPublicObjects(filtered, PUBLIC_TOC_OBJECTS)).toEqual([]);
+  });
+
+  it("fails closed when required recommendation objects are absent", () => {
+    expect(() => verifyPublicTocObjects("", PUBLIC_TOC_OBJECTS)).toThrow(/missing required objects/);
+    const filtered = filterToc(toc);
+    expect(missingPublicObjects(filtered, PUBLIC_TOC_OBJECTS)).toEqual([
+      "function refresh_recommendation_features",
+      "function set_recommendation_updated_at",
+      "trigger trg_refresh_recommendation_features",
+      "trigger trg_set_recommendation_updated_at",
+    ]);
+  });
+});
+
+describe("public dump SQL guard", () => {
+  it("rejects technical tables and internal objects", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "public-dump-test-"));
+    try {
+      const safe = join(dir, "safe.sql");
+      await writeFile(safe, [
+        "CREATE TABLE public.users (id integer);",
+        "CREATE TABLE public.titles (id integer);",
+        "COPY public.titles (id) FROM stdin;",
+      ].join("\n"));
+      await expect(
+        verifyPublicSql(safe, ["titles"], ["users", "titles"]),
+      ).resolves.toBeUndefined();
+
+      const leaked = join(dir, "leaked.sql");
+      await writeFile(leaked, "COPY public.users (id) FROM stdin;\n");
+      await expect(verifyPublicSql(leaked, ["titles"])).rejects.toThrow(/non-public table/);
+
+      const trigger = join(dir, "trigger.sql");
+      await writeFile(trigger, "CREATE TRIGGER trg_catalog_sync_capture AFTER INSERT ON public.titles FOR EACH ROW EXECUTE FUNCTION x();\n");
+      await expect(verifyPublicSql(trigger, ["titles"])).rejects.toThrow(/internal object/);
+
+      const safeTrigger = join(dir, "safe-trigger.sql");
+      await writeFile(safeTrigger, [
+        "CREATE FUNCTION public.refresh_recommendation_features() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;",
+        "CREATE FUNCTION public.set_recommendation_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;",
+        "CREATE TRIGGER trg_refresh_recommendation_features AFTER INSERT ON public.titles FOR EACH ROW EXECUTE FUNCTION public.refresh_recommendation_features();",
+        "CREATE TRIGGER trg_set_recommendation_updated_at BEFORE UPDATE ON public.titles FOR EACH ROW EXECUTE FUNCTION public.set_recommendation_updated_at();",
+      ].join("\n"));
+      await expect(
+        verifyPublicSql(safeTrigger, ["titles"], ["titles"], PUBLIC_TOC_OBJECTS),
+      ).resolves.toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("public dump manifest and schedule", () => {
+  it("builds a manifest with checksum and public URLs", () => {
+    const manifest = buildManifest({
+      file: "kino-catalog-public-20261210T080000Z.sql.gz",
+      sha256: "abc123",
+      bytes: 100,
+      uncompressedBytes: 500,
+      tables: ["titles"],
+      dataTables: ["titles", "api_migrations", "catalog_stats"],
+      schemaTables: ["titles", "users", "api_migrations", "catalog_stats"],
+      catalogSync: { source_id: "source", base_seq: 5, base_date: "2026-12-10T08:00:00.000Z" },
+      generatedAt: "2026-12-10T08:00:00.000Z",
+      downloadUrl: "https://example.test/latest.sql.gz",
+      manifestUrl: "https://example.test/manifest.json",
+      updatesUrl: "https://example.test/updates",
+      intervalDays: 14,
+      schemaVersion: "127_drop_users_is_admin.sql",
+      schemaColumns: 611,
+      estimatedRows: { titles: 10 },
+      databaseVersion: "16.14",
+    });
+    expect(manifest.version).toBe(1);
+    expect(manifest.sha256).toBe("abc123");
+    expect(manifest.download_url).toContain("kino-catalog-public-20261210T080000Z.sql.gz?v=abc123");
+    expect(manifest.latest_url).toContain("latest.sql.gz");
+    expect(manifest.attribution.tmdb).toContain("TMDB API");
+    expect(manifest.tables).toEqual(["titles"]);
+    expect(manifest.data_tables).toContain("api_migrations");
+    expect(manifest.schema_tables).toContain("users");
+    expect(manifest.catalog_sync.base_seq).toBe(5);
+    expect(manifest.schema_columns).toBe(611);
+    expect(manifest.updates_url).toContain("/updates");
+    expect(manifest.excluded).toContain("user_api_keys");
+    expect(manifest.excluded).not.toContain("api_migrations");
+    expect(manifest.excluded).not.toContain("catalog_stats");
+    expect(manifest.excluded).not.toContain("recommendation_features");
+    expect(manifest).not.toHaveProperty("restore");
+    expect(manifest).not.toHaveProperty("notes");
+  });
+
+  it("runs every 14 days and aligns to the local clock", () => {
+    const clock = localClock(new Date("2026-12-10T08:00:00Z"), "Europe/Minsk");
+    expect(isDumpDue(null, clock, 14)).toBe(true);
+    expect(isDumpDue("2026-11-26", clock, 14)).toBe(true);
+    expect(isDumpDue("2026-12-01", clock, 14)).toBe(false);
+  });
+});
