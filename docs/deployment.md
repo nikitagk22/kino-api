@@ -315,6 +315,8 @@ CATALOG_SYNC_BASE_SEQ=<base_seq из манифеста>
 CATALOG_SYNC_BASE_SOURCE_ID=<source_id из манифеста>
 ```
 
+Публичный экземпляр проекта доступен по адресу `https://kinoapi.lampac.dev/downloads/catalog/updates` — без ключа.
+
 Импортёр сначала запрашивает `version`. У статического зеркала его нет (`404`), поэтому используется `manifest.json`; при каждом запуске манифест перепроверяется, а скачиваются только недостающие файлы. Публичная раздача идёт через nginx (`/downloads/catalog/updates/`), `CATALOG_SYNC_SERVER_ENABLED` на таком узле не требуется.
 
 ### Целевой узел: приватный API по ключу

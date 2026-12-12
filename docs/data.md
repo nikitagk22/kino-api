@@ -141,6 +141,15 @@ sha256sum latest.sql.gz
 
 ## Изменения каталога
 
+Публичный экземпляр проекта раздаёт готовые файлы изменений без ключа:
+
+```dotenv
+CATALOG_SYNC_SOURCE_URL=https://kinoapi.lampac.dev/downloads/catalog/updates
+CATALOG_SYNC_SOURCE_KEY=
+```
+
+Это то же статическое зеркало, что и `updates_url` в манифесте дампа. Приватный `/api/v1/catalog-sync/` для публичного синка не нужен.
+
 Источник формирует gzip-файлы с операциями:
 
 ```json

@@ -151,7 +151,7 @@ docker build --build-arg PUBLIC_BASE_URL=https://example.com -t kino-api:local .
 | `/downloads/catalog/updates/manifest.json` | Манифест изменений каталога (два раза в день) |
 | `/downloads/catalog/updates/files/<name>` | Неизменяемые gzip-файлы изменений |
 
-Полный дамп обновляется периодически, изменения каталога публикуются два раза в день. Публичное зеркало обновлений не требует API-ключа: укажите `updates_url` из манифеста дампа в `CATALOG_SYNC_SOURCE_URL`, а `CATALOG_SYNC_SOURCE_KEY` оставьте пустым. Формат и порядок применения описаны в [docs/data.md](docs/data.md).
+Полный дамп обновляется периодически, изменения каталога публикуются два раза в день. Публичное зеркало обновлений не требует API-ключа: укажите `https://kinoapi.lampac.dev/downloads/catalog/updates` в `CATALOG_SYNC_SOURCE_URL`, а `CATALOG_SYNC_SOURCE_KEY` оставьте пустым. Это тот же `updates_url`, что и в манифесте дампа. Формат и порядок применения описаны в [docs/data.md](docs/data.md).
 
 ## Архитектура
 

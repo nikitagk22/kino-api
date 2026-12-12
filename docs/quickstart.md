@@ -164,6 +164,40 @@ curl -fsS http://127.0.0.1:3000/status >/dev/null && echo OK
 
 `nginx` слушает адрес из `APP_BIND_ADDRESS` и порт из `NGINX_HTTP_PORT`. По умолчанию это `127.0.0.1:3000`. Для внешнего доступа поставьте перед ним reverse proxy с TLS или измените привязку осознанно.
 
+### Обновления с публичного сервера
+
+Если не хотите поднимать свой источник, можно получать изменения с публичного экземпляра проекта. API-ключ не нужен:
+
+```dotenv
+CATALOG_SYNC_ENABLED=true
+CATALOG_SYNC_ROLE=import
+CATALOG_SYNC_IMPORT_ENABLED=true
+CATALOG_SYNC_SOURCE_URL=https://kinoapi.lampac.dev/downloads/catalog/updates
+CATALOG_SYNC_SOURCE_KEY=
+```
+
+`CATALOG_SYNC_BASE_DATE`, `CATALOG_SYNC_BASE_SEQ` и `CATALOG_SYNC_BASE_SOURCE_ID` возьмите из манифеста дампа:
+
+```bash
+curl -fsSL https://kinoapi.lampac.dev/downloads/catalog/manifest.json \
+  | python3 -c 'import json,sys; c=json.load(sys.stdin)["catalog_sync"]; print("CATALOG_SYNC_BASE_DATE=" + c["base_date"]); print("CATALOG_SYNC_BASE_SEQ=" + str(c["base_seq"])); print("CATALOG_SYNC_BASE_SOURCE_ID=" + c["source_id"])'
+```
+
+Запустите импорт:
+
+```bash
+docker compose --profile sync-import up -d
+```
+
+Импорт применяет недостающие файлы сразу после старта и далее каждый час. Проверка:
+
+```bash
+curl -fsS https://kinoapi.lampac.dev/downloads/catalog/updates/manifest.json >/dev/null && echo OK
+docker compose --profile sync-import logs -f catalog-sync-import
+```
+
+`/api/v1/catalog-sync/` — приватный API источника, для публичного зеркала он не нужен. На цели не запускайте `sync-export` и воркеры пополнения.
+
 ### 5. Включите нужные профили
 
 По умолчанию запускаются только `db`, `app`, `nginx` и `telegram-bot`. Остальные сервисы включаются профилями:
