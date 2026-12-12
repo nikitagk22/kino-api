@@ -227,6 +227,41 @@ docker compose up -d --no-build app
 
 Откат схемы выполняется из резервной копии. Подробнее: [Развертывание](deployment.md).
 
+## Изменение .env и пересоздание контейнеров
+
+Compose читает `env_file` только при создании контейнера. `docker restart` **не применяет** новые значения из `.env`. Для одного сервиса используйте:
+
+```bash
+docker compose up -d --force-recreate --no-deps SERVICE
+```
+
+`--no-deps` обязателен на production: без него Compose может пересоздать `db`/`migrate` и дать лишний рестарт базы.
+
+| Что меняется | Действие |
+| --- | --- |
+| `app`: `API_KEYS`, `PUBLIC_BASE_URL`, `TELEGRAM_BOT_USERNAME`, `ADMIN_*`, `COOKIE_SECURE`, `ALLOW_INSECURE_HTTP`, `DISABLE_API_AUTH`, `DB_POOL_MAX`, лимиты, ключи и base URL провайдеров, `LAZY_CACHE_*`, `ENABLE_*`, `SYNC_*`, `CATALOG_SYNC_SERVER_ENABLED`, `CATALOG_SYNC_EXPORT_KEY*`, `RUN_MIGRATIONS_ON_START` | Пересоздать app: `docker compose up -d --force-recreate --no-deps --scale app=2 app` (число реплик — своё) |
+| `telegram-bot`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_BASE`, `DATABASE_URL` | Пересоздать бота: `docker compose --profile telegram up -d --force-recreate --no-deps telegram-bot` |
+| `catalog-sync-import`: `CATALOG_SYNC_SOURCE_URL/KEY`, `CATALOG_SYNC_BASE_*`, `MIRROR_ENABLED`, интервал, batch, политики | Пересоздать импортёр: `docker compose --profile sync-import up -d --force-recreate --no-deps catalog-sync-import` |
+| `catalog-sync-export`: `CATALOG_SYNC_ROLE`, `EXPORT_*`, список таблиц, batch | Пересоздать экспортёр. Экспорт и импорт — разные сервисы и профили; смена роли не выполняется одним env |
+| Другие воркеры (`updater`, `metadata-worker`, `people-enrichment`, `maintenance`, `public-dump`, `introdb-worker` и т.д.) | Пересоздать затронутый сервис с его профилем; для `maintenance`/`public-dump` также пересоздать при изменении `DATABASE_URL`; для `WORKER_UID/GID` дополнительно поправить владельца bind-каталогов на хосте |
+| `docker-compose.yml`: порты, volume, `user`, `cap_drop`, healthcheck, профили | Пересоздать затронутый сервис; профильные сервисы запускать с `--profile` |
+| `nginx`: `APP_BIND_ADDRESS`, `NGINX_HTTP_PORT` | Пересоздать nginx. Изменения `nginx/nginx.conf` применяются через `docker compose exec nginx nginx -s reload` или пересоздание |
+| `db`: `POSTGRES_*`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` на существующем томе | **Пересоздание не поможет**: `POSTGRES_*` действует только при первичной инициализации. Меняйте пользователя/пароль/имя базы через SQL (`ALTER USER`, `ALTER DATABASE`), затем пересоздайте app и воркеры. `DB_PORT`/`DB_BIND_ADDRESS` требуют пересоздания `db` с кратким рестартом базы |
+| `APP_REPLICAS` | `docker compose up -d --no-deps --scale app=N app`. `docker restart` не добавляет и не убирает реплики |
+| Код или новый образ | `docker compose pull app`/`docker compose build app`, затем `up -d --force-recreate --no-deps app`. Миграции применяются при старте app; `docker restart` оставит старый образ |
+| Пути `CATALOG_SYNC_EXPORT_DIR`, `BACKUP_DIR`, каталоги `public-dump` | Если путь не смонтирован в контейнер, одного env недостаточно: обновите volume в compose и пересоздайте сервис |
+| `PUBLIC_BASE_URL` | Пересоздать app. `robots.txt`, `sitemap.xml`, `/docs`, `/privacy`, `/terms` читают значение в runtime; пересборка нужна только для статических metadata крайних страниц (`/auth/*`, `_not-found`) |
+
+Если меняется адрес или порт базы (`DB_HOST`, `DB_PORT`), пересоздайте все сервисы, которые ходят в PostgreSQL: `app`, воркеры, `maintenance`, `public-dump` и `telegram-bot`.
+
+После правок compose проверьте конфигурацию:
+
+```bash
+docker compose config >/dev/null && echo OK
+```
+
+`docker compose up -d SERVICE` без `--force-recreate` может не заметить изменение `env_file`; для гарантии используйте `--force-recreate`.
+
 ## Синхронизация каталога
 
 Источник:
