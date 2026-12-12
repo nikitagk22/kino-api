@@ -298,6 +298,9 @@ DISABLE_API_AUTH=false
 
 ## Синхронизация каталога
 
+Синхронизация по умолчанию выключена: `CATALOG_SYNC_ENABLED=false` и
+`sources.catalog_sync.enabled: false`. Включайте её только на нужном узле.
+
 | Переменная | Значение по умолчанию | Назначение |
 | --- | --- | --- |
 | `CATALOG_SYNC_ENABLED` | `false` | Включить синхронизацию |
