@@ -54,6 +54,8 @@
 
 `ADMIN_TELEGRAM_IDS` и `ADMIN_USERNAMES` — единственный источник веб-админки (`/account`, `/admin/ips`).
 
+`TELEGRAM_BOT_TOKEN` и `TELEGRAM_BOT_USERNAME` читаются в runtime. После изменения `.env` пересоздайте `telegram-bot` (и `app`, если менялся username или списки админов): `docker restart` не применяет новый `env_file`. Пересборка образа не требуется.
+
 В production используйте:
 
 ```dotenv
