@@ -364,10 +364,16 @@ workers:
   catalog-sync-export:
     enabled: false
     schedule: "09:00,23:30"
+    env:
+      # host network: база на localhost, а не на docker-сервисе db.
+      DB_HOST: 127.0.0.1
 
   catalog-sync-import:
     enabled: false
     every: 60m
+    env:
+      # host network: база на localhost, а не на docker-сервисе db.
+      DB_HOST: 127.0.0.1
 
   introdb-worker:
     enabled: false
