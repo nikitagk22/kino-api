@@ -1,3 +1,4 @@
+import "./kino-config.mjs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import pg from "pg";

@@ -14,6 +14,7 @@
  * Run the scheduler:
  *   node scripts/public-dump.mjs --daemon
  */
+import "./kino-config.mjs";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";

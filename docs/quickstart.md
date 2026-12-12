@@ -78,25 +78,35 @@ curl -s -X POST "$API_BASE/api/v1/titles/batch" \
 git clone https://github.com/nikitagk22/kino-api.git
 cd kino-api
 
+cp config/kino.example.yml config/kino.yml
 cp .env.example .env
 cp docker-compose.example.yml docker-compose.yml
+chmod 640 config/kino.yml
+sudo chgrp "${WORKER_GID:-1000}" config/kino.yml
 chmod 600 .env
 ```
 
-Заполните `.env`. Минимально нужно изменить:
+`config/kino.yml` — основной файл настроек. `.env` — для Compose
+(`POSTGRES_*`, порты, bind-адреса) и как fallback. Если ключ есть в обоих
+местах, побеждает YAML.
+
+Минимально нужно изменить:
 
 - `DB_PASSWORD` — надёжный пароль;
 - `API_KEYS` — мастер-ключ (сгенерируйте `openssl rand -hex 32`);
 - `PUBLIC_BASE_URL` — адрес, по которому доступен API; `https://example.com` — placeholder. Для доступа по IP используйте `http://IP:PORT` и `ALLOW_INSECURE_HTTP=true`. Пересборка для своего домена не требуется;
 - `TELEGRAM_BOT_USERNAME` и `TELEGRAM_BOT_TOKEN`, если нужен вход через Telegram;
 - ключи провайдеров: `TMDB_API_KEY`, `KP_API_KEY`, `OMDB_API_KEY`, `INTRODB_API_KEYS` и другие; если ключей нет, оставьте `LAZY_CACHE_ENABLED=false`;
-- `APP_BIND_ADDRESS`, `DB_BIND_ADDRESS` и `NGINX_HTTP_PORT` при необходимости.
+- `APP_BIND_ADDRESS`, `DB_BIND_ADDRESS` и `NGINX_HTTP_PORT` при необходимости;
+- в `config/kino.yml` — `providers.*.enabled` и `workers.*.enabled` для вашего сценария.
 
 Для локального запуска без TLS дополнительно установите `COOKIE_SECURE=false` и `ALLOW_INSECURE_HTTP=true`. В production эти значения должны оставаться `true` и `false` соответственно.
 
 Проверьте конфигурацию:
 
 ```bash
+python3 -m pip install pyyaml
+python3 scripts/kino_config.py --check
 docker compose config >/dev/null && echo OK
 ```
 
@@ -250,7 +260,7 @@ docker compose up -d --force-recreate --no-deps --scale app=2 app
 
 ### Админ-панель
 
-Администратор определяется только списками `ADMIN_TELEGRAM_IDS` и `ADMIN_USERNAMES` из `.env`; встроенного hardcoded-админа нет. После входа через Telegram администратору доступны:
+Администратор определяется только списками `ADMIN_TELEGRAM_IDS` и `ADMIN_USERNAMES` из `config/kino.yml` или `.env`; встроенного hardcoded-админа нет. После входа через Telegram администратору доступны:
 
 - `/account` — управление API-ключами, включая ключи других пользователей;
 - `/admin/ips` — просмотр и разблокировка IP.

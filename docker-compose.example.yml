@@ -104,7 +104,10 @@ services:
       CATALOG_SYNC_EXPORT_KEY_PREV: ${CATALOG_SYNC_EXPORT_KEY_PREV}
       CATALOG_SYNC_SERVER_ENABLED: ${CATALOG_SYNC_SERVER_ENABLED}
       SYNC_SERVER_ENABLED: ${SYNC_SERVER_ENABLED}
+    group_add:
+      - "${WORKER_GID:-1000}"
     volumes:
+      - ./config:/app/config:ro
       - ./catalog-sync-exports:/data/catalog-sync:ro
     expose:
       - "3000"
@@ -149,9 +152,9 @@ services:
       DB_PASSWORD: ${DB_PASSWORD}
       DB_NAME: ${DB_NAME}
       CATALOG_STATS_INTERVAL_SECONDS: ${CATALOG_STATS_INTERVAL_SECONDS}
-    entrypoint: ["python", "scripts/catalog_stats_refresh.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "catalog-stats"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/catalog_stats_refresh.py:/app/scripts/catalog_stats_refresh.py:ro
     read_only: true
     tmpfs:
@@ -199,9 +202,9 @@ services:
       CATALOG_SYNC_TABLES: ${CATALOG_SYNC_TABLES}
       CATALOG_SYNC_RETRY_MINUTES: ${CATALOG_SYNC_RETRY_MINUTES}
       CATALOG_SYNC_MAX_RETRIES: ${CATALOG_SYNC_MAX_RETRIES}
-    entrypoint: ["python", "scripts/catalog_sync_worker.py"]
-    command: ["--role", "export", "--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "catalog-sync-export"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/catalog_sync_worker.py:/app/scripts/catalog_sync_worker.py:ro
       - ./catalog-sync-exports:/data/catalog-sync
     read_only: true
@@ -260,9 +263,9 @@ services:
       CATALOG_SYNC_TABLE_POLICIES: ${CATALOG_SYNC_TABLE_POLICIES}
       CATALOG_SYNC_RETRY_MINUTES: ${CATALOG_SYNC_RETRY_MINUTES}
       CATALOG_SYNC_MAX_RETRIES: ${CATALOG_SYNC_MAX_RETRIES}
-    entrypoint: ["python", "scripts/catalog_sync_worker.py"]
-    command: ["--role", "import", "--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "catalog-sync-import"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/catalog_sync_worker.py:/app/scripts/catalog_sync_worker.py:ro
       - ./catalog-sync-exports:/data/catalog-sync
     read_only: true
@@ -328,6 +331,10 @@ services:
     environment:
       DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+    group_add:
+      - "${WORKER_GID:-1000}"
+    volumes:
+      - ./config:/app/config:ro
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
@@ -404,7 +411,9 @@ services:
       SYNC_TABLES: ${SYNC_TABLES}
       SYNC_TIMEOUT_SECONDS: ${SYNC_TIMEOUT_SECONDS}
       SYNC_BATCH_SIZE: ${SYNC_BATCH_SIZE}
+    entrypoint: ["python", "scripts/worker_gate.py", "daily-updater"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/daily_updater.py:/app/scripts/daily_updater.py:ro
       - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
       - ./scripts/omdb_season.py:/app/scripts/omdb_season.py:ro
@@ -450,9 +459,9 @@ services:
       METADATA_WORKER_CREDITS: ${METADATA_WORKER_CREDITS}
       METADATA_WORKER_TIMEZONE: ${METADATA_WORKER_TIMEZONE}
       METADATA_WORKER_RUN_AT: ${METADATA_WORKER_RUN_AT}
-    entrypoint: ["python", "scripts/metadata_worker.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "metadata-worker"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/metadata_worker.py:/app/scripts/metadata_worker.py:ro
       - ./scripts/metadata_enrichment.py:/app/scripts/metadata_enrichment.py:ro
     read_only: true
@@ -496,9 +505,9 @@ services:
       PEOPLE_RUN_AT: ${PEOPLE_RUN_AT}
       PEOPLE_TIMEZONE: ${PEOPLE_TIMEZONE}
       PEOPLE_MAX_RUNTIME_MINUTES: ${PEOPLE_MAX_RUNTIME_MINUTES}
-    entrypoint: ["python", "scripts/people_enrichment.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "people-enrichment"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/people_enrichment.py:/app/scripts/people_enrichment.py:ro
     read_only: true
     tmpfs:
@@ -544,9 +553,9 @@ services:
       IMDB_DATASET_AKAS_REUSE_HOURS: ${IMDB_DATASET_AKAS_REUSE_HOURS}
       IMDB_DATASET_BATCH_SIZE: ${IMDB_DATASET_BATCH_SIZE}
       IMDB_DATASET_CATCH_UP_MINUTES: ${IMDB_DATASET_CATCH_UP_MINUTES}
-    entrypoint: ["python", "scripts/imdb_dataset_worker.py"]
-    command: ["--daemon", "--title-ratings"]
+    entrypoint: ["python", "scripts/worker_gate.py", "imdb-dataset-worker"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/imdb_dataset_worker.py:/app/scripts/imdb_dataset_worker.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
       - ./data/imdb:/data/imdb
@@ -595,9 +604,9 @@ services:
       KP_DESCRIPTION_RUN_AT: ${KP_DESCRIPTION_RUN_AT}
       KP_DESCRIPTION_TIMEZONE: ${KP_DESCRIPTION_TIMEZONE}
       KP_DESCRIPTION_WEEKDAY: ${KP_DESCRIPTION_WEEKDAY}
-    entrypoint: ["python", "scripts/kp_description_worker.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "kp-description-worker"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/kp_description_worker.py:/app/scripts/kp_description_worker.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
       - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
@@ -640,9 +649,9 @@ services:
       KP_AUDIT_LIMIT: ${KP_AUDIT_LIMIT}
       KP_AUDIT_RUN_AT: ${KP_AUDIT_RUN_AT}
       KP_AUDIT_TIMEZONE: ${KP_AUDIT_TIMEZONE}
-    entrypoint: ["python", "scripts/kp_audit_worker.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "kp-audit-worker"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/kp_audit_worker.py:/app/scripts/kp_audit_worker.py:ro
       - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
@@ -687,9 +696,9 @@ services:
       KP_ORPHAN_TIMEZONE: ${KP_ORPHAN_TIMEZONE}
       KP_ORPHAN_LIMIT: ${KP_ORPHAN_LIMIT}
       KP_ORPHAN_REPORT: ${KP_ORPHAN_REPORT}
-    entrypoint: ["python", "scripts/merge_kp_orphans.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "kp-orphan-merge"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/merge_kp_orphans.py:/app/scripts/merge_kp_orphans.py:ro
       - ./scripts/merge_kp_duplicates.py:/app/scripts/merge_kp_duplicates.py:ro
       - ./scripts/kp_audit_worker.py:/app/scripts/kp_audit_worker.py:ro
@@ -741,9 +750,9 @@ services:
       KP_BACKFILL_COUNTRY: ${KP_BACKFILL_COUNTRY}
       KP_BACKFILL_EXCLUDE_COUNTRY: ${KP_BACKFILL_EXCLUDE_COUNTRY}
       KP_BACKFILL_MIN_POPULARITY: ${KP_BACKFILL_MIN_POPULARITY}
-    entrypoint: ["python", "scripts/kp_ignored_backfill.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "kp-ignored-backfill"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/kp_ignored_backfill.py:/app/scripts/kp_ignored_backfill.py:ro
       - ./scripts/kp_audit_worker.py:/app/scripts/kp_audit_worker.py:ro
       - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
@@ -789,9 +798,9 @@ services:
       KP_IMDB_BULK_LIMIT: ${KP_IMDB_BULK_LIMIT}
       KP_IMDB_BULK_RUN_AT: ${KP_IMDB_BULK_RUN_AT}
       KP_IMDB_BULK_TIMEZONE: ${KP_IMDB_BULK_TIMEZONE}
-    entrypoint: ["python", "scripts/kp_imdb_bulk.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "kp-imdb-bulk"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/kp_imdb_bulk.py:/app/scripts/kp_imdb_bulk.py:ro
       - ./scripts/kp_audit_worker.py:/app/scripts/kp_audit_worker.py:ro
       - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
@@ -837,9 +846,9 @@ services:
       KP_STILLS_RECHECK_DAYS: ${KP_STILLS_RECHECK_DAYS}
       KP_STILLS_RUN_AT: ${KP_STILLS_RUN_AT}
       KP_STILLS_TIMEZONE: ${KP_STILLS_TIMEZONE}
-    entrypoint: ["python", "scripts/kp_stills_sync.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "kp-stills-sync"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/kp_stills_sync.py:/app/scripts/kp_stills_sync.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
     read_only: true
@@ -882,9 +891,9 @@ services:
       KP_SEASONS_RECHECK_DAYS: ${KP_SEASONS_RECHECK_DAYS}
       KP_SEASONS_RUN_AT: ${KP_SEASONS_RUN_AT}
       KP_SEASONS_TIMEZONE: ${KP_SEASONS_TIMEZONE}
-    entrypoint: ["python", "scripts/kp_seasons_sync.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "kp-seasons-sync"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/kp_seasons_sync.py:/app/scripts/kp_seasons_sync.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
     read_only: true
@@ -925,9 +934,9 @@ services:
       TMDB_ALIAS_RPS: ${TMDB_ALIAS_RPS}
       TMDB_ALIAS_RUN_AT: ${TMDB_ALIAS_RUN_AT}
       TMDB_ALIAS_TIMEZONE: ${TMDB_ALIAS_TIMEZONE}
-    entrypoint: ["python", "scripts/tmdb_alias_backfill.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "tmdb-alias-backfill"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/tmdb_alias_backfill.py:/app/scripts/tmdb_alias_backfill.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
     read_only: true
@@ -969,9 +978,9 @@ services:
       ANIME_WORKER_INTERVAL_SECONDS: ${ANIME_WORKER_INTERVAL_SECONDS}
       ANIME_WORKER_REPORT_DIR: ${ANIME_WORKER_REPORT_DIR}
       ANIME_ID_AUDIT_REQUEST_DELAY: ${ANIME_ID_AUDIT_REQUEST_DELAY}
-    entrypoint: ["python", "scripts/anime_metadata_worker.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "anime-metadata-worker"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/anime_metadata_worker.py:/app/scripts/anime_metadata_worker.py:ro
       - ./scripts/anime_id_audit.py:/app/scripts/anime_id_audit.py:ro
       - ./scripts/anime_ratings_refresh.py:/app/scripts/anime_ratings_refresh.py:ro
@@ -1017,9 +1026,9 @@ services:
       TMDB_LINKS_RPS: ${TMDB_LINKS_RPS}
       TMDB_LINKS_RUN_AT: ${TMDB_LINKS_RUN_AT}
       TMDB_LINKS_TIMEZONE: ${TMDB_LINKS_TIMEZONE}
-    entrypoint: ["python", "scripts/tmdb_links_pages.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "tmdb-links-pages"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/tmdb_links_pages.py:/app/scripts/tmdb_links_pages.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
     read_only: true
@@ -1069,9 +1078,9 @@ services:
       KP_RICH_FACTS_RECHECK_DAYS: ${KP_RICH_FACTS_RECHECK_DAYS}
       KP_RICH_VIDEOS_RECHECK_DAYS: ${KP_RICH_VIDEOS_RECHECK_DAYS}
       KP_RICH_STAFF_RECHECK_DAYS: ${KP_RICH_STAFF_RECHECK_DAYS}
-    entrypoint: ["python", "scripts/kp_rich_sync.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "kp-rich-sync"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/kp_rich_sync.py:/app/scripts/kp_rich_sync.py:ro
       - ./scripts/provider_quota.py:/app/scripts/provider_quota.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
@@ -1116,9 +1125,9 @@ services:
       EPISODE_BACKFILL_RECHECK_DAYS: ${EPISODE_BACKFILL_RECHECK_DAYS}
       EPISODE_BACKFILL_RPS: ${EPISODE_BACKFILL_RPS}
       EPISODE_BACKFILL_CONCURRENCY: ${EPISODE_BACKFILL_CONCURRENCY}
-    entrypoint: ["python", "scripts/backfill_missing_episodes.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "episode-backfill"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/backfill_missing_episodes.py:/app/scripts/backfill_missing_episodes.py:ro
     read_only: true
     tmpfs:
@@ -1161,9 +1170,9 @@ services:
       KP_COLLECTION_IDS_DAILY_LIMIT: ${KP_COLLECTION_IDS_DAILY_LIMIT}
       IMDB_GRAPHQL_URL: ${IMDB_GRAPHQL_URL}
       IMDB_GRAPHQL_RPS: ${IMDB_GRAPHQL_RPS}
-    entrypoint: ["python", "scripts/kp_collection_ids_audit.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "kp-collection-ids"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/kp_collection_ids_audit.py:/app/scripts/kp_collection_ids_audit.py:ro
       - ./scripts/imdb_graphql_audit.py:/app/scripts/imdb_graphql_audit.py:ro
       - ./scripts/provider_quota.py:/app/scripts/provider_quota.py:ro
@@ -1203,9 +1212,9 @@ services:
       KP_COLLECTIONS_RPS: ${KP_COLLECTIONS_RPS}
       KP_COLLECTIONS_TIMEOUT: ${KP_COLLECTIONS_TIMEOUT}
       KP_COLLECTIONS_RETRIES: ${KP_COLLECTIONS_RETRIES}
-    entrypoint: ["python", "scripts/kp_collections_sync.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "kp-collections"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/kp_collections_sync.py:/app/scripts/kp_collections_sync.py:ro
     read_only: true
     tmpfs:
@@ -1248,9 +1257,9 @@ services:
       ALLOHA_FALLBACK_RPS: ${ALLOHA_FALLBACK_RPS}
       ALLOHA_FALLBACK_RUN_AT: ${ALLOHA_FALLBACK_RUN_AT}
       ALLOHA_FALLBACK_TIMEZONE: ${ALLOHA_FALLBACK_TIMEZONE}
-    entrypoint: ["python", "scripts/alloha_kp_fallback.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "alloha-kp-fallback"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/alloha_kp_fallback.py:/app/scripts/alloha_kp_fallback.py:ro
       - ./scripts/text_validation.py:/app/scripts/text_validation.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
@@ -1291,9 +1300,9 @@ services:
       ALLOHA_VALIDATE_RPS: ${ALLOHA_VALIDATE_RPS}
       ALLOHA_VALIDATE_RUN_AT: ${ALLOHA_VALIDATE_RUN_AT}
       ALLOHA_VALIDATE_TIMEZONE: ${ALLOHA_VALIDATE_TIMEZONE}
-    entrypoint: ["python", "scripts/validate_kp_alloha.py"]
-    command: ["--daemon", "--report", "/audit/alloha_kp_validate_daily.csv"]
+    entrypoint: ["python", "scripts/worker_gate.py", "alloha-kp-validate"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/validate_kp_alloha.py:/app/scripts/validate_kp_alloha.py:ro
       - ./scripts/alloha_bulk_import.py:/app/scripts/alloha_bulk_import.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
@@ -1334,9 +1343,9 @@ services:
       ALLOHA_RUN_AT: ${ALLOHA_RUN_AT}
       ALLOHA_TIMEZONE: ${ALLOHA_TIMEZONE}
       ALLOHA_WEEKDAY: ${ALLOHA_WEEKDAY}
-    entrypoint: ["python", "scripts/alloha_bulk_import.py"]
-    command: ["--daemon", "--report", "/audit/alloha_catalog_weekly.csv"]
+    entrypoint: ["python", "scripts/worker_gate.py", "alloha-catalog"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/alloha_bulk_import.py:/app/scripts/alloha_bulk_import.py:ro
       - ./audit:/audit
     read_only: true
@@ -1384,9 +1393,9 @@ services:
       IMDB_DATASET_RESOLVER_DAILY_MIN_YEAR: ${IMDB_DATASET_RESOLVER_DAILY_MIN_YEAR}
       IMDB_DATASET_RESOLVER_RECHECK_DAYS: ${IMDB_DATASET_RESOLVER_RECHECK_DAYS}
       IMDB_DATASET_RESOLVER_MAX_AGE_HOURS: ${IMDB_DATASET_RESOLVER_MAX_AGE_HOURS}
-    entrypoint: ["python", "scripts/resolve_imdb_ids.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "imdb-dataset-resolver"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/resolve_imdb_ids.py:/app/scripts/resolve_imdb_ids.py:ro
       - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
@@ -1447,9 +1456,9 @@ services:
       IMDB_SEARCH_NONRU_MIN_POPULARITY: ${IMDB_SEARCH_NONRU_MIN_POPULARITY}
       IMDB_SEARCH_NONRU_EXCLUDE_COUNTRY: ${IMDB_SEARCH_NONRU_EXCLUDE_COUNTRY}
       IMDB_AUDIT_REPORT_DIR: ${IMDB_AUDIT_REPORT_DIR}
-    entrypoint: ["python", "scripts/imdb_graphql_audit.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "imdb-graphql-audit"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/imdb_graphql_audit.py:/app/scripts/imdb_graphql_audit.py:ro
       - ./scripts/mapping_validation.py:/app/scripts/mapping_validation.py:ro
       - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
@@ -1493,9 +1502,9 @@ services:
       ALLOHA_TMDB_RECHECK_DAYS: ${ALLOHA_TMDB_RECHECK_DAYS}
       ALLOHA_TMDB_RUN_AT: ${ALLOHA_TMDB_RUN_AT}
       ALLOHA_TMDB_TIMEZONE: ${ALLOHA_TMDB_TIMEZONE}
-    entrypoint: ["python", "scripts/alloha_tmdb_backfill.py"]
-    command: ["--daemon"]
+    entrypoint: ["python", "scripts/worker_gate.py", "alloha-tmdb-backfill"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/alloha_tmdb_backfill.py:/app/scripts/alloha_tmdb_backfill.py:ro
       - ./scripts/alloha_bulk_import.py:/app/scripts/alloha_bulk_import.py:ro
       - ./scripts/image_validation.py:/app/scripts/image_validation.py:ro
@@ -1540,9 +1549,9 @@ services:
       TMDB_RECONCILE_LIMIT: ${TMDB_RECONCILE_LIMIT}
       TMDB_RECONCILE_RUN_AT: ${TMDB_RECONCILE_RUN_AT}
       TMDB_RECONCILE_TIMEZONE: ${TMDB_RECONCILE_TIMEZONE}
-    entrypoint: ["python", "scripts/reconcile_tmdb_ids.py"]
-    command: ["--daemon", "--apply", "--allow-type-move"]
+    entrypoint: ["python", "scripts/worker_gate.py", "tmdb-reconcile"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/reconcile_tmdb_ids.py:/app/scripts/reconcile_tmdb_ids.py:ro
       - ./scripts/tmdb_reconcile.py:/app/scripts/tmdb_reconcile.py:ro
       - ./scripts/provider_budget.py:/app/scripts/provider_budget.py:ro
@@ -1584,6 +1593,7 @@ services:
       BACKUP_RETENTION_COUNT: ${BACKUP_RETENTION_COUNT}
       BACKUP_INTERVAL_DAYS: ${BACKUP_INTERVAL_DAYS}
     volumes:
+      - ./config:/app/config:ro
       - ./backups:/backups
       - ./data:/data
     read_only: true
@@ -1632,6 +1642,7 @@ services:
       PUBLIC_DUMP_MANIFEST_URL: ${PUBLIC_DUMP_MANIFEST_URL}
       PUBLIC_DUMP_UPDATES_URL: ${PUBLIC_DUMP_UPDATES_URL}
     volumes:
+      - ./config:/app/config:ro
       - ./public-dumps:/dumps
       - ./scripts/public-dump.mjs:/app/scripts/public-dump.mjs:ro
       - ${PUBLIC_DUMP_SSH_KEY_HOST}:/ssh/id_ed25519:ro
@@ -1672,7 +1683,9 @@ services:
       INTRODB_API_BASE: ${INTRODB_API_BASE}
       INTRODB_RPS: ${INTRODB_RPS}
       INTRODB_BATCH_SIZE: ${INTRODB_BATCH_SIZE}
+    entrypoint: ["python", "scripts/worker_gate.py", "introdb-worker"]
     volumes:
+      - ./config:/app/config:ro
       - ./scripts/introdb_worker.py:/app/scripts/introdb_worker.py:ro
     read_only: true
     tmpfs:
