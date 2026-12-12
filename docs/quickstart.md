@@ -232,6 +232,20 @@ docker compose --profile telegram up -d telegram-bot
 4. Укажите администраторов через `ADMIN_TELEGRAM_IDS` или `ADMIN_USERNAMES`.
 5. Проверьте вход на `/auth/login`.
 
+`TELEGRAM_BOT_TOKEN` обязателен для бота. `TELEGRAM_BOT_USERNAME` указывается без `@` и нужен приложению для кнопки входа. Списки администраторов необязательны, но без них не будет доступа к `/account` и `/admin/ips`.
+
+После изменения `.env` пересоздайте контейнеры — `docker restart` не подхватывает `env_file`:
+
+```bash
+# если менялся только токен бота
+docker compose --profile telegram up -d --force-recreate --no-deps telegram-bot
+
+# если менялись TELEGRAM_BOT_USERNAME, ADMIN_TELEGRAM_IDS или ADMIN_USERNAMES
+docker compose up -d --force-recreate --no-deps --scale app=2 app
+```
+
+Пересобирать образ не нужно: Telegram-переменные читаются в runtime. Токен должен использоваться только одним экземпляром бота, иначе Telegram будет конфликтовать за `getUpdates`.
+
 Если Telegram-авторизация не нужна, не запускайте `telegram-bot` и не используйте массовый `docker compose up -d` без проверки состава сервисов.
 
 ### Админ-панель
