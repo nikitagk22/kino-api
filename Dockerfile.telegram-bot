@@ -1,11 +1,13 @@
 FROM python:3.13-alpine
 WORKDIR /app
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONUNBUFFERED=1 PYTHONPATH=/app/scripts
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 RUN addgroup -S bot && adduser -S -G bot bot
 COPY telegram_bot/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=bot:bot telegram_bot/bot.py .
+COPY --chown=bot:bot scripts/kino_config.py scripts/sitecustomize.py ./scripts/
+COPY --chown=bot:bot config/defaults.env ./defaults.env
 COPY --chown=bot:bot LICENSE ./LICENSE
 USER bot
 CMD ["python", "bot.py"]

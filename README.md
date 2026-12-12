@@ -36,7 +36,7 @@
 | [Быстрый старт](docs/quickstart.md) | Первый запрос к API и запуск собственного экземпляра |
 | [Архитектура](docs/architecture.md) | Компоненты, роли узлов и потоки данных |
 | [Развертывание](docs/deployment.md) | Подготовка сервера, восстановление дампа, запуск и обновление |
-| [Конфигурация](docs/configuration.md) | Переменные окружения и профили Docker Compose |
+| [Конфигурация](docs/configuration.md) | `config/kino.yml`, переменные окружения и профили Docker Compose |
 | [API](docs/api.md) | Авторизация, лимиты, локализация и список методов |
 | [Данные и обновления](docs/data.md) | Дамп, манифест, инкрементальная синхронизация |
 | [Воркеры](docs/workers.md) | Назначение, расписание и запуск фоновых задач |
@@ -78,9 +78,12 @@ git clone https://github.com/nikitagk22/kino-api.git
 cd kino-api
 
 cp .env.example .env
+cp config/kino.example.yml config/kino.yml
 cp docker-compose.example.yml docker-compose.yml
 chmod 600 .env
-# заполните .env: пароли, PUBLIC_BASE_URL, API_KEYS и ключи провайдеров
+chmod 640 config/kino.yml
+sudo chgrp "${WORKER_GID:-1000}" config/kino.yml
+# заполните config/kino.yml и .env: пароли, PUBLIC_BASE_URL, API_KEYS и ключи провайдеров
 
 curl -fLO https://kinoapi.lampac.dev/downloads/catalog/latest.sql.gz
 curl -fLO https://kinoapi.lampac.dev/downloads/catalog/manifest.json
@@ -99,7 +102,7 @@ curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo OK
 
 Минимальный порядок:
 
-1. Подготовьте `.env` и `docker-compose.yml` из примеров.
+1. Подготовьте `config/kino.yml`, `.env` и `docker-compose.yml` из примеров.
 2. Запустите PostgreSQL и восстановите публичный дамп.
 3. Соберите и запустите `app` и `nginx`.
 4. Проверьте `/openapi.json` и `/status`.
@@ -120,7 +123,7 @@ docker build -f Dockerfile.introdb-worker -t kino-api-introdb:local .
 docker build -f Dockerfile.telegram-bot -t kino-api-telegram:local .
 ```
 
-`docker-compose.example.yml` собирает сервисы из этих Dockerfile. Для `app`, `catalog-sync-*` и `maintenance`/`public-dump` заданы теги `:current`. В runtime нужен полный `.env`; `.env.example` используется только как шаблон.
+`docker-compose.example.yml` собирает сервисы из этих Dockerfile. Для `app`, `catalog-sync-*` и `maintenance`/`public-dump` заданы теги `:current`. В runtime нужны `config/kino.yml` (рекомендуется) и `.env` как fallback; оба примера — только шаблоны.
 
 Можно не собирать приложение, а скачать готовый образ:
 
@@ -184,11 +187,11 @@ npx tsc --noEmit
 npm run build
 ```
 
-Dockerfile собирает приложение с временным `.env` из `.env.example`; в runtime нужен реальный `.env`. `npm run build` читает `.env`, поэтому для локальной проверки сборки нужен полный набор переменных. Для локальной разработки используйте [docs/development.md](docs/development.md).
+Dockerfile собирает приложение с временным `.env` из `.env.example`; в runtime нужны реальный `.env` и, при использовании, `config/kino.yml`. `npm run build` читает `.env`, поэтому для локальной проверки сборки нужен полный набор переменных. Для локальной разработки используйте [docs/development.md](docs/development.md).
 
 ## Безопасность
 
-- Не коммитьте `.env`, API-ключи, пароли, SSH-ключи и токены.
+- Не коммитьте `.env`, `config/kino.yml`, API-ключи, пароли, SSH-ключи и токены. В Git попадает только `config/kino.example.yml`.
 - Не публикуйте базу данных в интернет; по умолчанию порт PostgreSQL публикуется только на `127.0.0.1`.
 - Для production используйте HTTPS, `COOKIE_SECURE=true` и `ALLOW_INSECURE_HTTP=false`.
 - `DISABLE_API_AUTH=true` допустим только в локальной среде.

@@ -1,3 +1,4 @@
+import "./kino-config.mjs";
 import { spawn } from "node:child_process";
 import { mkdir, readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
@@ -10,6 +11,7 @@ if (!connectionString) throw new Error("DATABASE_URL is required");
 const METRICS_PATH = process.env.METRICS_PATH;
 
 const JOB_NAME = "database-maintenance";
+const ENABLED = process.env.MAINTENANCE_ENABLED !== "false";
 const TIME_ZONE = process.env.MAINTENANCE_TIMEZONE;
 const RUN_AT = process.env.MAINTENANCE_RUN_AT;
 const BACKUP_DIR = process.env.BACKUP_DIR;
@@ -305,12 +307,17 @@ async function succeeded(runDate) {
 }
 
 async function daemon() {
-  console.log(JSON.stringify({ event: "maintenance_scheduler_started", runAt: RUN_AT, timeZone: TIME_ZONE }));
+  console.log(JSON.stringify({ event: "maintenance_scheduler_started", runAt: RUN_AT, timeZone: TIME_ZONE, enabled: ENABLED }));
   while (true) {
     try {
       await exportMetrics(METRICS_PATH);
     } catch (err) {
       console.warn("[maintenance] metrics export failed", err?.message);
+    }
+
+    if (!ENABLED) {
+      await new Promise((resolve) => setTimeout(resolve, 60_000));
+      continue;
     }
 
     const clock = localClock();

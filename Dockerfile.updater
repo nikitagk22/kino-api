@@ -4,8 +4,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/app/scripts HOME=/h
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 RUN groupadd --system --gid 1001 app \
  && useradd --system --uid 1001 --gid app --create-home app
-RUN pip install --no-cache-dir asyncpg==0.30.0 aiohttp==3.12.15 tzdata==2025.2
+RUN pip install --no-cache-dir asyncpg==0.30.0 aiohttp==3.12.15 tzdata==2025.2 pyyaml==6.0.3
 COPY LICENSE ./LICENSE
+COPY scripts/kino_config.py ./scripts/kino_config.py
+COPY scripts/sitecustomize.py ./scripts/sitecustomize.py
+COPY scripts/worker_gate.py ./scripts/worker_gate.py
+COPY scripts/worker_jobs.py ./scripts/worker_jobs.py
+COPY config/defaults.env ./defaults.env
 COPY scripts/daily_updater.py ./scripts/daily_updater.py
 COPY scripts/mapping_validation.py ./scripts/mapping_validation.py
 COPY scripts/image_validation.py ./scripts/image_validation.py

@@ -6,6 +6,9 @@ postgres_data_test
 *.log
 .env*
 !.env.example
+config/kino.yml
+config/kino.*.yml
+!config/kino.example.yml
 catalog-sync-exports
 audit
 tmdb_data

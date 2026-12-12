@@ -15,6 +15,11 @@ dist/
 .env.production
 .env.staging
 
+# Real runtime config; only the example is committed.
+config/kino.yml
+config/kino.*.yml
+!config/kino.example.yml
+
 # Databases, Dumps & Temp Data
 postgres_data/
 tmdb_data/
@@ -49,4 +54,6 @@ public-dumps/
 .env.test
 
 # Local production-only files
+AGENTS.md
+Dockerfile.migrate
 docker-compose.yml

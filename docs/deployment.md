@@ -42,7 +42,11 @@ docker compose version
 git clone https://github.com/nikitagk22/kino-api.git
 cd kino-api
 cp .env.example .env
+cp config/kino.example.yml config/kino.yml
 cp docker-compose.example.yml docker-compose.yml
+chmod 600 .env
+chmod 640 config/kino.yml
+sudo chgrp "${WORKER_GID:-1000}" config/kino.yml
 docker compose build
 docker compose up -d db app nginx
 ```
@@ -74,11 +78,16 @@ git clone https://github.com/nikitagk22/kino-api.git
 cd kino-api
 
 cp .env.example .env
+cp config/kino.example.yml config/kino.yml
 cp docker-compose.example.yml docker-compose.yml
 chmod 600 .env
+chmod 640 config/kino.yml
+sudo chgrp "${WORKER_GID:-1000}" config/kino.yml
 ```
 
-`docker-compose.example.yml` не содержит секретов и опасных fallback-значений: секреты и ключи берутся из `.env`. Безопасные значения по умолчанию оставлены только для адресов привязки и портов. Незаполненные обязательные переменные приведут к ошибке запуска или неработоспособному сервису.
+`config/kino.yml` — основной файл настроек. `.env` — для Compose и как
+fallback; при совпадении ключей побеждает YAML. Незаполненные обязательные
+значения приведут к ошибке запуска. Реальный `config/kino.yml` не коммитится.
 
 Воркеры запускаются от UID/GID из `WORKER_UID`/`WORKER_GID` (по умолчанию `1000`). Создайте каталоги и выдайте им права:
 
@@ -245,11 +254,15 @@ docker compose --profile updater up -d
 
 Для этого на источнике должно быть:
 
-```dotenv
-ENABLE_DAILY_UPDATER=true
+```yaml
+workers:
+  daily-updater:
+    enabled: true
 ```
 
-Флаг используется внешней автоматизацией запуска, например локальным скриптом деплоя. Сервисы Compose и сам `updater` не читают его. При ручном запуске профиля `updater` сервисы не проверяют флаг, поэтому включайте профиль только на узле, который должен пополнять каталог. Если каталог не пополняется на этом узле, оставьте `ENABLE_DAILY_UPDATER=false` и не запускайте профиль `updater`.
+`ENABLE_DAILY_UPDATER` читается supervisor-ом как значение по умолчанию,
+если в `config/kino.yml` нет `workers.daily-updater.enabled`. Включайте
+профиль `updater` только на узле, который должен пополнять каталог.
 
 Обслуживание:
 
@@ -382,7 +395,7 @@ PUBLIC_DUMP_UPDATES_URL=https://api.example.com/downloads/catalog/updates
 
 1. Сохраните резервную копию базы.
 2. Получите новую версию кода.
-3. Проверьте изменения в `.env.example` и при необходимости обновите `.env`. После изменения env пересоздайте затронутые сервисы с `--force-recreate --no-deps`: `docker restart` новые значения не применяет. Матрица действий — в [operations.md](operations.md).
+3. Проверьте изменения в `.env.example`, `config/kino.example.yml` и при необходимости обновите `.env`/`config/kino.yml`. После изменения env пересоздайте затронутые сервисы с `--force-recreate --no-deps`: `docker restart` новые значения не применяет. Изменения `config/kino.yml` для воркеров и динамических настроек app применяются без пересоздания; матрица — в [operations.md](operations.md).
 4. Если в обновлении есть миграции схемы, используйте релизный образ: он применит недостающие миграции при старте. Если вы собираете образ вручную без каталога `migrations`, пересоздайте базу из свежего публичного дампа. `catalog-sync` переносит только данные и не меняет схему.
 5. Соберите образы.
 6. Перезапустите сервисы.
@@ -485,6 +498,7 @@ docker compose start app nginx
 ## Чек-лист
 
 - [ ] `.env` заполнен, значения из примеров заменены.
+- [ ] `config/kino.yml` создан из примера и проверен `python3 scripts/kino_config.py --check` (если используется).
 - [ ] `DB_BIND_ADDRESS` не публикует PostgreSQL в интернет.
 - [ ] `PUBLIC_BASE_URL` использует HTTPS.
 - [ ] `COOKIE_SECURE=true`, `ALLOW_INSECURE_HTTP=false`.

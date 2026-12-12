@@ -1,0 +1,381 @@
+# Kino API — пример единого файла конфигурации.
+#
+# Скопируйте его в config/kino.yml и заполните значения.  Реальный
+# config/kino.yml не коммитится и не попадает в Docker-образ: в Git хранится
+# только этот пример.
+#
+# Приоритет значений:
+#   1. ключ, указанный в этом файле;
+#   2. переменная окружения (старый .env);
+#   3. config/defaults.env — безопасные значения по умолчанию;
+#   4. встроенное значение в коде.
+#
+# Поэтому миграция постепенная: можно перенести в YAML только часть настроек,
+# остальные продолжат работать из .env.  Секреты можно писать прямо здесь или
+# подставлять из окружения: ${DB_PASSWORD}, ${TMDB_API_KEY}.
+#
+# Файл перечитывается автоматически: API — примерно раз в 10 секунд,
+# воркеры — раз в 10–15 секунд.  Пересоздание контейнера нужно только для
+# настроек, которые читаются один раз при старте (адрес/порт базы, порты,
+# volume, версия образа).  Подробная матрица — docs/operations.md.
+
+version: 1
+
+# Часовой пояс по умолчанию для расписаний.  Отдельный воркер может задать
+# свой timezone.
+timezone: Europe/Minsk
+
+app:
+  # Количество реплик задаётся в .env: APP_REPLICAS (Compose), не здесь.
+  # Публичный адрес API.  Используется в ссылках, robots.txt, sitemap.xml и
+  # страницах /docs, /privacy, /terms.  Меняется без пересборки образа.
+  public_url: "${PUBLIC_BASE_URL:-https://example.com}"
+  api:
+    # Мастер-ключи.  Можно перечислить список; ключи через запятую в одной
+    # строке тоже поддерживаются.
+    keys:
+      - "${API_KEYS}"
+    disable_auth: false
+    cookie_secure: true
+    allow_insecure_http: false
+    rate_limit_per_second: 8
+    ip_rate_limit_burst: 2
+    ip_auto_ban_after: 200
+    ip_auto_ban_window_minutes: 10
+    ip_auto_ban_minutes: 30
+    lazy_cache_enabled: false
+    lazy_cache_timeout_ms: 15000
+    lazy_enrich_timeout_ms: 2000
+
+telegram:
+  bot_username: "${TELEGRAM_BOT_USERNAME:-}"
+  bot_token: "${TELEGRAM_BOT_TOKEN:-}"
+  api_base: https://api.telegram.org
+  admin_telegram_ids: "${ADMIN_TELEGRAM_IDS:-}"
+  admin_usernames: "${ADMIN_USERNAMES:-}"
+
+database:
+  # Эти значения нужны app, воркерам, telegram-bot и maintenance.
+  # Для контейнера db первоначальные POSTGRES_* всё равно берутся из .env:
+  # официальный образ postgres читает их только при создании тома.
+  # host — имя сервиса Compose (db), а не DB_HOST из .env: там может быть
+  # localhost для запуска скриптов на хосте.
+  host: db
+  port: 5432
+  user: "${DB_USER:-postgres}"
+  password: "${DB_PASSWORD}"
+  name: "${DB_NAME:-movies}"
+  pool_max: 16
+
+providers:
+  tmdb:
+    enabled: true
+    api_key: "${TMDB_API_KEY}"
+    base_url: https://api.themoviedb.org/3
+    proxy: ""
+    image_base: https://image.tmdb.org/t/p/original
+    links_pages: 3
+    links_max_ids: 60
+    links_limit: 30000
+    links_min_popularity: 0
+    links_rps: 10
+
+  kinopoisk:
+    enabled: true
+    api_key: "${KP_API_KEY}"
+    base_url: https://kinopoiskapiunofficial.tech
+    rps: 15
+    daily_limit: 30000
+    background_limit: 25000
+
+  omdb:
+    enabled: true
+    api_key: "${OMDB_API_KEY}"
+    base_url: https://www.omdbapi.com
+    lazy_daily_limit: 200
+    cooldown_minutes: 60
+
+  alloha:
+    enabled: true
+    token: "${APBUGALL_TOKEN}"
+    base_url: https://apbugall.org/v2/movies
+    latest_url: https://apbugall.org/v2/movies/latest
+    details_url: https://apbugall.org/v2/movies/tmdb
+    catalog_url: https://apbugall.org/v2/movies
+    lookup_days: 7
+    lookup_batch_size: 1000
+
+  introdb:
+    enabled: false
+    base_url: https://api.theintrodb.org
+    app_api_base: https://api.introdb.app
+    rps: 2.5
+    sync: false
+    worker: false
+
+  imdb:
+    enabled: true
+    resolver: false
+    datasets: true
+    dataset_base_url: https://datasets.imdbws.com
+    graphql_url: https://api.graphql.imdb.com/
+    graphql_rps: 4
+
+  anime:
+    enabled: true
+    mal_api_base: https://api.myanimelist.net
+    shikimori_api_base: https://shikimori.one
+    worker_interval_seconds: 3600
+    id_batch: 200
+    rating_batch: 500
+
+  skip:
+    enabled: false
+    api_sync: false
+    aniskip_dump: false
+
+sources:
+  catalog_sync:
+    # export — источник; import — зеркало/получатель.  Включайте только один
+    # профиль на конкретной машине.  Для работы также включите соответствующий
+    # workers.catalog-sync-export/import.
+    enabled: false
+    role: export
+    export_enabled: true
+    import_enabled: true
+    server_enabled: false
+    export_dir: /data/catalog-sync
+    export_key: "${CATALOG_SYNC_EXPORT_KEY:-}"
+    export_key_prev: "${CATALOG_SYNC_EXPORT_KEY_PREV:-}"
+    source_url: "${CATALOG_SYNC_SOURCE_URL:-}"
+    source_key: "${CATALOG_SYNC_SOURCE_KEY:-}"
+    import_interval_minutes: 60
+    fetch_interval_seconds: 5
+    export_run_at: "09:00,23:30"
+    timezone: Europe/Minsk
+    batch_size: 5000
+    max_file_bytes: 16777216
+
+  legacy_sync:
+    # Старый push-протокол.  Обычно выключен: используйте catalog_sync.
+    enabled: false
+    server_enabled: false
+    api_key: "${SYNC_API_KEY:-}"
+    target_url: "${SYNC_TARGET_URL:-}"
+    tables: "titles,seasons,episodes,cast_crew,movie_cast,skip_timestamps,skip_timestamp_cuts,anime_mappings,xem_series,xem_episode_mappings"
+    timeout_seconds: 120
+    batch_size: 500
+
+maintenance:
+  enabled: true
+  run_at: "01:00"
+  timezone: Europe/Minsk
+  backup_retention_days: 14
+  backup_retention_count: 3
+  backup_interval_days: 2
+
+public_dump:
+  # Публичный установочный дамп.  Включайте только на хосте-источнике.
+  enabled: false
+  interval_days: 14
+  retry_hours: 6
+  run_at: "08:00"
+  timezone: Europe/Minsk
+  dir: /dumps
+  tables: ""
+  remote_user: deploy
+  remote_host: public.example.com
+  remote_dir: /srv/public-dumps
+  remote_staging: /srv/public-dump-staging
+  retention_count: 1
+  keep_local: false
+  url: https://api.example.com/downloads/catalog/latest.sql.gz
+  manifest_url: https://api.example.com/downloads/catalog/manifest.json
+  updates_url: https://api.example.com/downloads/catalog/updates
+
+# Фоновые воркеры.  enabled и schedule применяются supervisor-ом без
+# пересоздания контейнера.  При наличии config/kino.yml воркеры opt-in:
+# отсутствующий блок выключен.  Зависимые от провайдера воркеры не запустятся
+# без ключа провайдера.
+workers:
+  defaults:
+    timezone: Europe/Minsk
+
+  daily-updater:
+    # Включайте только на машине, которая пополняет каталог.
+    enabled: false
+    schedule: "00:00"
+    retry_minutes: 15
+    env:
+      RATING_REFRESH_WINDOW_DAYS: 365
+      RATING_REFRESH_BATCH_SIZE: 1000
+      RATING_REFRESH_CONCURRENCY: 10
+
+  catalog-stats:
+    enabled: true
+    every: 15m
+
+  metadata-worker:
+    enabled: true
+    schedule: "06:00,18:00"
+    batch: 30000
+    concurrency: 8
+    rps: 20
+    refresh_days: 90
+    not_found_days: 180
+    cast_limit: 40
+    credits: true
+
+  people-enrichment:
+    enabled: true
+    schedule: "19:30"
+    limit: 0
+    concurrency: 4
+    rps: 8
+
+  imdb-dataset-worker:
+    enabled: true
+    schedule: "04:30"
+    akas_interval_days: 7
+    batch_size: 50000
+    catch_up_minutes: 360
+
+  kp-description-worker:
+    enabled: true
+    schedule: "09:00"
+    limit: 1000
+    rps: 15
+
+  kp-audit-worker:
+    enabled: true
+    schedule: "04:00"
+    limit: 10000
+    rps: 50
+    concurrency: 10
+
+  kp-orphan-merge:
+    enabled: true
+    schedule: "08:00"
+    limit: 200
+
+  kp-ignored-backfill:
+    enabled: true
+    schedule: "09:00"
+    limit: 200
+    min_year: 1980
+    country: Россия
+
+  kp-imdb-bulk:
+    enabled: true
+    schedule: "01:45"
+
+  kp-stills-sync:
+    enabled: true
+    schedule: "23:00"
+    limit: 0
+
+  kp-seasons-sync:
+    enabled: true
+    schedule: "04:15"
+    limit: 0
+
+  tmdb-alias-backfill:
+    enabled: true
+    schedule: "03:40"
+    limit: 0
+
+  anime-metadata-worker:
+    enabled: true
+    every: 1h
+
+  tmdb-links-pages:
+    enabled: true
+    schedule: "11:00"
+    limit: 30000
+    rps: 10
+    pages: 3
+    max_ids: 60
+
+  kp-rich-sync:
+    enabled: true
+    schedule: "05:30"
+    limit: 0
+    rps: 10
+    actor_limit: 40
+
+  episode-backfill:
+    enabled: true
+    schedule: "07:00"
+    limit: 0
+    concurrency: 4
+    rps: 8
+
+  kp-collection-ids:
+    enabled: true
+    schedule: "04:45"
+    limit: 0
+
+  kp-collections:
+    enabled: true
+    schedule: "04:00"
+
+  alloha-kp-fallback:
+    enabled: true
+    schedule: "06:00"
+
+  alloha-kp-validate:
+    enabled: true
+    schedule: "03:50"
+
+  alloha-catalog:
+    enabled: true
+    schedule: "05:00"
+    weekday: 6
+
+  imdb-dataset-resolver:
+    enabled: true
+    schedule: "05:00"
+    weekday: 0
+    daily_schedule: "05:30"
+    daily_limit: 50000
+    min_year: 1980
+    country: Россия
+    popular_limit: 100000
+
+  imdb-graphql-audit:
+    enabled: true
+    schedule: "06:00"
+    weekday: 0
+    daily_schedule: "02:00"
+    limit: 0
+    daily_limit: 20000
+    all_limit: 10000
+    min_year: 1980
+
+  alloha-tmdb-backfill:
+    enabled: true
+    schedule: "22:30"
+
+  tmdb-reconcile:
+    enabled: true
+    schedule: "10:00"
+
+  catalog-sync-export:
+    enabled: false
+    schedule: "09:00,23:30"
+
+  catalog-sync-import:
+    enabled: false
+    every: 60m
+
+  introdb-worker:
+    enabled: false
+
+# Escape hatch для настроек, которых пока нет в структурных секциях.
+# Сюда можно перенести любую переменную из .env.example; значение из этого
+# блока имеет приоритет над .env.
+env:
+  # LOG_LEVEL: INFO
+  # UPDATER_LOG_PATH: /tmp/daily_updater.log
+  # KP_RICH_STAFF_LIMIT: 40
+  # IMDB_GRAPHQL_REPORT: /audit/imdb_graphql.csv

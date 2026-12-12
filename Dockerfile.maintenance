@@ -13,7 +13,8 @@ RUN apk add --no-cache tzdata openssh-client rsync \
  && adduser -S -D -h /home/app -u 1001 -G app app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY scripts/maintenance.mjs scripts/export-metrics.mjs scripts/public-dump.mjs ./scripts/
+COPY scripts/maintenance.mjs scripts/export-metrics.mjs scripts/public-dump.mjs scripts/kino-config.mjs ./scripts/
+COPY config/defaults.env ./defaults.env
 COPY LICENSE ./LICENSE
 USER app
 ENTRYPOINT ["node", "scripts/maintenance.mjs"]
