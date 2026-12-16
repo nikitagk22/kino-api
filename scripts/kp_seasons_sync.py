@@ -161,6 +161,13 @@ ON CONFLICT (season_id, episode_number) DO UPDATE SET
     ELSE episodes.overview_ru
   END,
   air_date = COALESCE(EXCLUDED.air_date, episodes.air_date)
+WHERE (episodes.name_ru IS NULL OR btrim(episodes.name_ru) = '')
+      AND NULLIF(btrim(EXCLUDED.name_ru), '') IS NOT NULL
+   OR (episodes.name_en IS NULL OR btrim(episodes.name_en) = '')
+      AND NULLIF(btrim(EXCLUDED.name_en), '') IS NOT NULL
+   OR (episodes.overview_ru IS NULL OR btrim(episodes.overview_ru) = '')
+      AND NULLIF(btrim(EXCLUDED.overview_ru), '') IS NOT NULL
+   OR (EXCLUDED.air_date IS NOT NULL AND episodes.air_date IS DISTINCT FROM EXCLUDED.air_date)
 """
 
 

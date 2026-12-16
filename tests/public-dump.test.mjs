@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ import {
   localClock,
   missingPublicObjects,
   parsePublicTables,
+  publishLocal,
   verifyPublicSql,
   verifyPublicTocObjects,
 } from "../scripts/public-dump.mjs";
@@ -203,5 +204,41 @@ describe("public dump manifest and schedule", () => {
     expect(isDumpDue(null, clock, 14)).toBe(true);
     expect(isDumpDue("2026-11-26", clock, 14)).toBe(true);
     expect(isDumpDue("2026-12-01", clock, 14)).toBe(false);
+  });
+
+  it("publishes locally with atomic latest symlink and retention", async () => {
+    const root = await mkdtemp(join(tmpdir(), "public-dump-local-"));
+    const work = join(root, "work");
+    const output = join(root, "out");
+    const staging = join(root, "staging");
+    try {
+      await mkdir(work, { recursive: true });
+      const firstName = "kino-catalog-public-20261215T080000Z.sql.gz";
+      await writeFile(join(work, "dump.sql.gz"), "first");
+      await writeFile(join(work, "manifest.json"), '{"file":"first"}');
+      await publishLocal(
+        { remoteDir: output, remoteStaging: staging, retentionCount: 1 },
+        join(work, "dump.sql.gz"),
+        join(work, "manifest.json"),
+        firstName,
+      );
+      expect(await readFile(join(output, "latest.sql.gz"), "utf8")).toBe("first");
+      expect(await readlink(join(output, "latest.sql.gz"))).toBe(firstName);
+      expect(await readFile(join(output, "manifest.json"), "utf8")).toBe('{"file":"first"}');
+
+      const secondName = "kino-catalog-public-20261229T080000Z.sql.gz";
+      await writeFile(join(work, "dump.sql.gz"), "second");
+      await writeFile(join(work, "manifest.json"), '{"file":"second"}');
+      await publishLocal(
+        { remoteDir: output, remoteStaging: staging, retentionCount: 1 },
+        join(work, "dump.sql.gz"),
+        join(work, "manifest.json"),
+        secondName,
+      );
+      expect(await readFile(join(output, secondName), "utf8")).toBe("second");
+      await expect(readFile(join(output, firstName), "utf8")).rejects.toThrow();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

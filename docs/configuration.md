@@ -92,6 +92,20 @@ workers:
     rps: 50
   kp-stills-sync:
     enabled: false
+  metadata-worker:
+    enabled: true
+    version: 2
+  tmdb-links-pages:
+    enabled: true
+    schedule: "11:00"
+    missing_limit: 5000
+    backfill_missing: true
+  tmdb-collections:
+    enabled: true
+    schedule: "12:30"
+    limit: 5000
+    rps: 10
+    recheck_days: 30
   catalog-sync-import:
     enabled: true
     every: 60m
@@ -221,6 +235,12 @@ DISABLE_API_AUTH=false
 | `TMDB_API_KEY` | Ключ TMDB |
 | `TMDB_API_BASE` | Базовый URL TMDB; можно указать прокси-совместимый адрес |
 | `TMDB_PROXY` | HTTP-прокси для TMDB; пусто — без прокси |
+| `TMDB_LINKS_MISSING_LIMIT` | Сколько отсутствующих `title_tmdb_links` добирать за запуск (по умолчанию `5000`) |
+| `TMDB_LINKS_BACKFILL_MISSING` | Добирать отсутствующие TMDB-связи для популярных тайтлов (по умолчанию `true`) |
+| `TMDB_COLLECTION_CACHE_TTL_SECONDS` | TTL ленивого кэша динамических списков TMDB в `api_response_cache` (по умолчанию `21600`) |
+| `TMDB_COLLECTIONS_LIMIT` | Лимит коллекций TMDB за запуск `tmdb-collections` (по умолчанию `5000`) |
+| `TMDB_COLLECTIONS_RPS` | Лимит запросов TMDB для `tmdb-collections` (по умолчанию `10`) |
+| `TMDB_COLLECTIONS_RECHECK_DAYS` | Через сколько дней перепроверять сохранённые франшизы (по умолчанию `30`) |
 | `KP_API_KEY` | Ключ Кинопоиска для основных воркеров |
 | `KP_API_KEYS` | Пул ключей для отдельных задач; через запятую |
 | `KP_API_BASE` | Базовый URL Кинопоиска |
@@ -260,6 +280,8 @@ DISABLE_API_AUTH=false
 | `UPDATER_RUN_AT` | `00:00` | Время запуска |
 | `UPDATER_RETRY_MINUTES` | `15` | Интервал повтора |
 | `METADATA_WORKER_RUN_AT` | `06:00,18:00` | Запуск TMDB-обогащения |
+| `TMDB_LINKS_RUN_AT` | `11:00` | Дополнительные страницы и backfill `title_tmdb_links` |
+| `TMDB_COLLECTIONS_RUN_AT` | `12:30` | Синхронизация франшиз TMDB в `kp_collections` |
 | `KP_DESCRIPTION_RUN_AT` | `09:00` | Русские описания Кинопоиска |
 | `KP_AUDIT_RUN_AT` | `04:00` | Аудит Кинопоиска |
 | `KP_RICH_RUN_AT` | `05:30` | Расширенные данные Кинопоиска |

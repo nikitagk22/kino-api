@@ -34,6 +34,7 @@ const ENV_MAP = {
   "public_dump.timezone": "PUBLIC_DUMP_TIMEZONE",
   "public_dump.dir": "PUBLIC_DUMP_DIR",
   "public_dump.tables": "PUBLIC_DUMP_TABLES",
+  "public_dump.publish_mode": "PUBLIC_DUMP_PUBLISH_MODE",
   "public_dump.remote_user": "PUBLIC_DUMP_REMOTE_USER",
   "public_dump.remote_host": "PUBLIC_DUMP_REMOTE_HOST",
   "public_dump.remote_dir": "PUBLIC_DUMP_REMOTE_DIR",

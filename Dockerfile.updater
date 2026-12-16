@@ -31,6 +31,7 @@ COPY scripts/imdb_graphql_audit.py ./scripts/imdb_graphql_audit.py
 COPY scripts/reconcile_tmdb_ids.py ./scripts/reconcile_tmdb_ids.py
 COPY scripts/catalog_sync_worker.py ./scripts/catalog_sync_worker.py
 COPY scripts/tmdb_reconcile.py ./scripts/tmdb_reconcile.py
+COPY scripts/tmdb_collections_sync.py ./scripts/tmdb_collections_sync.py
 COPY scripts/provider_budget.py ./scripts/provider_budget.py
 USER app
 ENTRYPOINT ["python", "scripts/daily_updater.py"]

@@ -44,7 +44,8 @@ TMDB_PROXY = os.environ["TMDB_PROXY"].strip() or None
 BATCH_SIZE = max(1, int(os.environ["METADATA_WORKER_BATCH"]))
 CONCURRENCY = max(1, int(os.environ["METADATA_WORKER_CONCURRENCY"]))
 RPS = max(0.1, float(os.environ["METADATA_WORKER_RPS"]))
-VERSION = max(1, int(os.environ["METADATA_WORKER_VERSION"]))
+# Version 2 refreshes titles once for migration 128 TMDB metadata/collections.
+VERSION = max(2, int(os.environ["METADATA_WORKER_VERSION"]))
 REFRESH_DAYS = max(1, int(os.environ["METADATA_WORKER_REFRESH_DAYS"]))
 NOT_FOUND_DAYS = max(1, int(os.environ["METADATA_WORKER_NOT_FOUND_DAYS"]))
 # Prioritize older, genuinely popular titles that still have no poster or no
@@ -59,7 +60,17 @@ RUN_AT = os.environ["METADATA_WORKER_RUN_AT"]
 JOB_NAME = "metadata-enrichment"
 DRY_RUN_SAMPLES = max(0, int(os.environ["METADATA_WORKER_DRY_RUN_SAMPLES"]))
 
-JSON_COLUMNS = {"tmdb_posters", "tmdb_backdrops", "tmdb_release_dates"}
+JSON_COLUMNS = {
+    "tmdb_posters",
+    "tmdb_backdrops",
+    "tmdb_release_dates",
+    "tmdb_collection",
+    "production_companies",
+    "networks",
+    "spoken_languages",
+    "keywords",
+    "creators",
+}
 ARRAY_COLUMNS = {"country_codes"}
 
 QUEUE_SQL = """
@@ -75,6 +86,8 @@ SELECT i.id, i.media_type,
        i.trailer_key_ru, i.trailer_key_en,
        i.budget, i.revenue, i.imdb_id,
        i.tmdb_release_dates, i.tmdb_release_dates_at,
+       i.tmdb_collection, i.production_companies, i.networks,
+       i.spoken_languages, i.original_language, i.keywords, i.creators,
        i.metadata_version, i.metadata_checked_at
 FROM titles i
 WHERE i.id > 0
@@ -163,6 +176,21 @@ ON CONFLICT (id) DO UPDATE SET
     ELSE COALESCE(NULLIF(EXCLUDED.name_ru, ''), cast_crew.name_ru)
   END,
   profile_path = COALESCE(NULLIF(cast_crew.profile_path, ''), NULLIF(EXCLUDED.profile_path, ''))
+WHERE cast_crew.name_en IS DISTINCT FROM (
+    CASE
+      WHEN NULLIF(cast_crew.name_en, '') IS NULL THEN NULLIF(EXCLUDED.name_en, '')
+      WHEN cast_crew.name_en !~ '[А-Яа-яЁё]' THEN cast_crew.name_en
+      ELSE COALESCE(NULLIF(EXCLUDED.name_en, ''), cast_crew.name_en)
+    END
+  )
+  OR cast_crew.name_ru IS DISTINCT FROM (
+    CASE
+      WHEN NULLIF(cast_crew.name_ru, '') IS NULL THEN NULLIF(EXCLUDED.name_ru, '')
+      WHEN cast_crew.name_ru ~ '[А-Яа-яЁё]' THEN cast_crew.name_ru
+      ELSE COALESCE(NULLIF(EXCLUDED.name_ru, ''), cast_crew.name_ru)
+    END
+  )
+  OR cast_crew.profile_path IS DISTINCT FROM COALESCE(NULLIF(cast_crew.profile_path, ''), NULLIF(EXCLUDED.profile_path, ''))
 """
 
 MOVIE_CAST_SQL = """
@@ -173,6 +201,9 @@ ON CONFLICT (movie_id, media_type, person_id, profession) DO UPDATE SET
   character_ru = COALESCE(NULLIF(EXCLUDED.character_ru, ''), movie_cast.character_ru),
   character_en = COALESCE(NULLIF(EXCLUDED.character_en, ''), movie_cast.character_en),
   order_index = COALESCE(EXCLUDED.order_index, movie_cast.order_index)
+WHERE movie_cast.character_ru IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.character_ru, ''), movie_cast.character_ru)
+   OR movie_cast.character_en IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.character_en, ''), movie_cast.character_en)
+   OR movie_cast.order_index IS DISTINCT FROM COALESCE(EXCLUDED.order_index, movie_cast.order_index)
 """
 
 TRIM_MOVIE_CAST_SQL = """
@@ -469,7 +500,10 @@ async def process_item(
             stats["stopped"] += 1
             return
         media_type = row["media_type"]
-        append_parts = ["translations", "external_ids", "images", "videos", "similar", "recommendations"]
+        append_parts = [
+            "translations", "external_ids", "images", "videos",
+            "similar", "recommendations", "keywords",
+        ]
         if INCLUDE_CREDITS:
             append_parts.append("credits")
             if media_type == "tv":

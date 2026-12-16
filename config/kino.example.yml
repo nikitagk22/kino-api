@@ -77,8 +77,11 @@ providers:
     links_pages: 3
     links_max_ids: 60
     links_limit: 30000
+    links_missing_limit: 5000
+    links_backfill_missing: true
     links_min_popularity: 0
     links_rps: 10
+    collection_cache_ttl_seconds: 21600
 
   kinopoisk:
     enabled: true
@@ -176,7 +179,7 @@ maintenance:
   backup_interval_days: 2
 
 public_dump:
-  # Публичный установочный дамп.  Включайте только на хосте-источнике.
+  # Публичный установочный дамп. На VPS включайте только public-dump.
   enabled: false
   interval_days: 14
   retry_hours: 6
@@ -184,6 +187,7 @@ public_dump:
   timezone: Europe/Minsk
   dir: /dumps
   tables: ""
+  publish_mode: ssh
   remote_user: deploy
   remote_host: public.example.com
   remote_dir: /srv/public-dumps
@@ -222,6 +226,7 @@ workers:
     batch: 30000
     concurrency: 8
     rps: 20
+    version: 2
     refresh_days: 90
     not_found_days: 180
     cast_limit: 40
@@ -293,6 +298,8 @@ workers:
     enabled: true
     schedule: "11:00"
     limit: 30000
+    missing_limit: 5000
+    backfill_missing: true
     rps: 10
     pages: 3
     max_ids: 60
@@ -319,6 +326,13 @@ workers:
   kp-collections:
     enabled: true
     schedule: "04:00"
+
+  tmdb-collections:
+    enabled: true
+    schedule: "12:30"
+    limit: 5000
+    rps: 10
+    recheck_days: 30
 
   alloha-kp-fallback:
     enabled: true

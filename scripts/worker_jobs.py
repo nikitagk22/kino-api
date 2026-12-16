@@ -41,6 +41,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "batch": "METADATA_WORKER_BATCH",
             "concurrency": "METADATA_WORKER_CONCURRENCY",
             "rps": "METADATA_WORKER_RPS",
+            "version": "METADATA_WORKER_VERSION",
             "refresh_days": "METADATA_WORKER_REFRESH_DAYS",
             "not_found_days": "METADATA_WORKER_NOT_FOUND_DAYS",
             "cast_limit": "METADATA_WORKER_CAST_LIMIT",
@@ -182,10 +183,24 @@ JOBS: dict[str, dict[str, Any]] = {
         "requires": ["tmdb"],
         "options": {
             "limit": "TMDB_LINKS_LIMIT",
+            "missing_limit": "TMDB_LINKS_MISSING_LIMIT",
+            "backfill_missing": "TMDB_LINKS_BACKFILL_MISSING",
             "rps": "TMDB_LINKS_RPS",
             "pages": "TMDB_LINKS_PAGES",
             "max_ids": "TMDB_LINKS_MAX_IDS",
             "min_popularity": "TMDB_LINKS_MIN_POPULARITY",
+        },
+    },
+    "tmdb-collections": {
+        "script": "scripts/tmdb_collections_sync.py",
+        "args": ["--daemon"],
+        "run_at_env": "TMDB_COLLECTIONS_RUN_AT",
+        "timezone_env": "TMDB_COLLECTIONS_TIMEZONE",
+        "requires": ["tmdb"],
+        "options": {
+            "limit": "TMDB_COLLECTIONS_LIMIT",
+            "rps": "TMDB_COLLECTIONS_RPS",
+            "recheck_days": "TMDB_COLLECTIONS_RECHECK_DAYS",
         },
     },
     "kp-rich-sync": {

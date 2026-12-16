@@ -280,6 +280,36 @@ describe("API catalog and OpenAPI", () => {
     expect(example.meta.collection).toBe("top250-movies");
   });
 
+  it("documents TMDB collections and dynamic lists without implementation details", async () => {
+    const document = await GET().json();
+    const collection = document.paths["/api/v1/collections/{source}/{id}"].get;
+    const lists = document.paths["/api/v1/collections/tmdb/lists/{list}"].get;
+    expect(collection).toBeDefined();
+    expect(lists).toBeDefined();
+    expect(collection.parameters.find((item: { name: string }) => item.name === "source")).toMatchObject({
+      in: "path", required: true,
+    });
+    expect(collection.parameters.find((item: { name: string }) => item.name === "id")).toMatchObject({
+      in: "path", required: true,
+    });
+    expect(collection.parameters.find((item: { name: string }) => item.name === "type")).toMatchObject({
+      in: "query",
+      "x-required-when": "source=tmdb",
+    });
+    expect(lists.parameters.find((item: { name: string }) => item.name === "list")).toMatchObject({
+      in: "path", required: true, schema: { type: "string" },
+    });
+    for (const operation of [collection, lists]) {
+      expect(operation.description).not.toContain("kp_collections");
+      expect(operation.description).not.toContain("api_response_cache");
+      expect(operation.description).not.toContain("catalog-sync");
+      expect(operation.parameters.some((item: { name: string }) => item.name === "lang")).toBe(true);
+    }
+    expect(lists.parameters.some((item: { name: string }) => item.name === "page")).toBe(true);
+    expect(responseExample(lists).meta.collection).toBe("trending-all-day");
+    expect(compactExample(collection).data[0].description).toBeUndefined();
+  });
+
   it("documents the current catalog filters and changes ids", async () => {
     const document = await GET().json();
     const titles = document.paths["/api/v1/titles"].get;

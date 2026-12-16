@@ -196,6 +196,8 @@ GET /api/v1/changes?cursor=<nextCursor>&limit=500
 | GET | `/api/v1/search/suggest` | Подсказки поиска; без ключа |
 | GET | `/api/v1/titles/latest` | Последние релизы |
 | GET | `/api/v1/collections/{collection}` | Подборки Кинопоиска |
+| GET | `/api/v1/collections/{source}/{id}` | Коллекция фильма (франшиза TMDB) |
+| GET | `/api/v1/collections/tmdb/lists/{list}` | Динамический список TMDB |
 | GET | `/api/v1/titles/by/{source}/{id}` | Карточка по внешнему ID |
 | GET | `/api/v1/titles/by/{source}/{id}/credits` | Актёры и съёмочная группа |
 | GET | `/api/v1/titles/by/{source}/{id}/skip-markers` | Тайминги фильма |
@@ -219,6 +221,11 @@ GET /api/v1/changes?cursor=<nextCursor>&limit=500
 Для `source=tmdb` параметр `type` обязателен: `movie` или `tv`. Для остальных источников его можно не передавать. В путях `/api/v1/titles/{type}/{id}` и `/api/v1/tv/{id}` используется TMDB ID.
 
 `collection`: `top250-movies`, `top250-tv`, `popular-movies`, `popular-tv`, `popular`.
+
+TMDB-подборки:
+
+- `/api/v1/collections/{source}/{id}` — коллекция (франшиза) фильма по внешнему идентификатору. Поддерживаются `source`: `tmdb`, `kinopoisk`, `imdb`, `shikimori`, `myanimelist`, `tvdb`, `anidb`, `anilist`. Для `source=tmdb` обязателен параметр `type=movie`; коллекции доступны только для фильмов. Возвращает упорядоченный список фильмов серии; для фильмов из каталога заполняются локальные названия, рейтинги, постеры, описание и идентификаторы.
+- `/api/v1/collections/tmdb/lists/{list}` — динамические списки `trending-*`, `popular-movies`, `top-rated-movies`, `now-playing-movies`, `upcoming-movies`, `popular-tv`, `top-rated-tv`, `on-the-air-tv`, `airing-today-tv`; параметр `page` — от 1 до 500.
 
 Для `GET /api/v1/titles` доступны фильтры `type`, `year`, `yearFrom`, `yearTo`, `genre`, `country`, `minRating`, `minVotes`, сортировка `sort`, направление `order` и пагинация `page`, `limit`. Полный список параметров с примерами — в `/docs`.
 
