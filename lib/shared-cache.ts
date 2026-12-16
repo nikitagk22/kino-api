@@ -8,6 +8,15 @@ export async function readSharedCache<T>(key: string, namespace: string): Promis
   return result.rows[0]?.payload ?? null;
 }
 
+/** Last known value even after expiry; used only as a stale-if-error fallback. */
+export async function readSharedCacheAny<T>(key: string, namespace: string): Promise<T | null> {
+  const result = await query<{ payload: T }>(
+    `SELECT payload FROM api_response_cache
+     WHERE cache_key=$1 AND namespace=$2`, [key, namespace],
+  );
+  return result.rows[0]?.payload ?? null;
+}
+
 export async function writeSharedCache(key: string, namespace: string, payload: unknown, ttlSeconds: number) {
   // Spread expirations by ±10% so a burst of writes does not all expire in
   // the same minute and produce a synchronized cold-miss wave.

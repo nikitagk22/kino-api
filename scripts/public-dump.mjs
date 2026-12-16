@@ -19,7 +19,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import {
-  mkdir, readdir, rename, rm, stat, writeFile,
+  chmod, copyFile, mkdir, readdir, rename, rm, stat, symlink, writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -454,7 +454,58 @@ function sshOptions(settings) {
   ];
 }
 
+async function moveOrCopy(source, target) {
+  try {
+    await rename(source, target);
+  } catch (cause) {
+    if (cause?.code !== "EXDEV") throw cause;
+    await copyFile(source, target);
+    await rm(source, { force: true });
+  }
+}
+
+export async function publishLocal(settings, localGz, localManifest, fileName) {
+  await mkdir(settings.remoteDir, { recursive: true, mode: 0o755 });
+  await mkdir(settings.remoteStaging, { recursive: true, mode: 0o755 });
+  const stagedGz = join(settings.remoteStaging, fileName);
+  const stagedManifest = join(settings.remoteStaging, "manifest.json");
+  await copyFile(localGz, stagedGz);
+  await chmod(stagedGz, 0o644);
+  await copyFile(localManifest, stagedManifest);
+  await chmod(stagedManifest, 0o644);
+
+  const targetGz = join(settings.remoteDir, fileName);
+  await moveOrCopy(stagedGz, targetGz);
+  await chmod(targetGz, 0o644);
+
+  const latest = join(settings.remoteDir, "latest.sql.gz");
+  const latestTmp = `${latest}.tmp-${process.pid}`;
+  await rm(latestTmp, { force: true });
+  await symlink(fileName, latestTmp);
+  await rename(latestTmp, latest);
+
+  const targetManifest = join(settings.remoteDir, "manifest.json");
+  await moveOrCopy(stagedManifest, targetManifest);
+  await chmod(targetManifest, 0o644);
+
+  const entries = await readdir(settings.remoteDir, { withFileTypes: true });
+  const dumps = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^kino-catalog-public-[0-9TZ]+\.sql\.gz$/.test(entry.name)) continue;
+    const details = await stat(join(settings.remoteDir, entry.name));
+    dumps.push({ name: entry.name, mtimeMs: details.mtimeMs });
+  }
+  dumps.sort((left, right) => right.mtimeMs - left.mtimeMs || right.name.localeCompare(left.name));
+  for (const dump of dumps.slice(settings.retentionCount)) {
+    await rm(join(settings.remoteDir, dump.name), { force: true });
+  }
+}
+
 async function uploadAndPublish(settings, localGz, localManifest, fileName) {
+  if (settings.publishMode === "local") {
+    await publishLocal(settings, localGz, localManifest, fileName);
+    return;
+  }
   const remote = `${settings.remoteUser}@${settings.remoteHost}`;
   await run("ssh", [
     ...sshOptions(settings),
@@ -528,6 +579,13 @@ async function databaseInfo(client, dataTables) {
   if (!state.rows[0]) {
     throw new Error("catalog_sync_state has no singleton row; refusing to publish a dump without base_seq/source_id");
   }
+  const applied = await client.query(
+    "SELECT COALESCE(max(export_seq), 0)::bigint AS last_export_seq FROM catalog_sync_applied",
+  );
+  const lastExportSeq = Math.max(
+    Number(state.rows[0].last_export_seq ?? 0),
+    Number(applied.rows[0]?.last_export_seq ?? 0),
+  );
   const rows = await client.query(
     `SELECT c.relname AS name, GREATEST(c.reltuples, 0)::bigint AS rows
        FROM pg_class c
@@ -550,7 +608,7 @@ async function databaseInfo(client, dataTables) {
     schemaVersion: version.rows[0]?.name ?? null,
     schemaColumns: columns.rows[0]?.count ?? null,
     catalogSync: state.rows[0]
-      ? { source_id: state.rows[0].source_id, base_seq: Number(state.rows[0].last_export_seq) }
+      ? { source_id: state.rows[0].source_id, base_seq: lastExportSeq }
       : null,
     estimatedRows,
     databaseVersion: (await client.query("SHOW server_version")).rows[0]?.server_version ?? null,
@@ -675,8 +733,30 @@ function settingsFromEnv() {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) throw new Error("DATABASE_URL is required");
   const runAt = parseRunAt(process.env.PUBLIC_DUMP_RUN_AT);
-  const sshKey = requirePath(process.env.PUBLIC_DUMP_SSH_KEY, "PUBLIC_DUMP_SSH_KEY");
-  const knownHosts = requirePath(process.env.PUBLIC_DUMP_KNOWN_HOSTS, "PUBLIC_DUMP_KNOWN_HOSTS");
+  const publishMode = String(process.env.PUBLIC_DUMP_PUBLISH_MODE || "ssh").trim().toLowerCase();
+  if (!["ssh", "local"].includes(publishMode)) {
+    throw new Error("PUBLIC_DUMP_PUBLISH_MODE must be ssh or local");
+  }
+  const remoteDir = requirePath(
+    process.env.PUBLIC_DUMP_REMOTE_DIR || (publishMode === "local" ? "/srv/public-dumps" : ""),
+    "PUBLIC_DUMP_REMOTE_DIR",
+  );
+  const remoteStaging = requirePath(
+    process.env.PUBLIC_DUMP_REMOTE_STAGING || (publishMode === "local" ? "/srv/public-dump-staging" : ""),
+    "PUBLIC_DUMP_REMOTE_STAGING",
+  );
+  const sshKey = publishMode === "ssh"
+    ? requirePath(process.env.PUBLIC_DUMP_SSH_KEY, "PUBLIC_DUMP_SSH_KEY")
+    : null;
+  const knownHosts = publishMode === "ssh"
+    ? requirePath(process.env.PUBLIC_DUMP_KNOWN_HOSTS, "PUBLIC_DUMP_KNOWN_HOSTS")
+    : null;
+  const remoteUser = publishMode === "ssh"
+    ? requireName(process.env.PUBLIC_DUMP_REMOTE_USER, "PUBLIC_DUMP_REMOTE_USER")
+    : null;
+  const remoteHost = publishMode === "ssh"
+    ? requireName(process.env.PUBLIC_DUMP_REMOTE_HOST, "PUBLIC_DUMP_REMOTE_HOST")
+    : null;
   const tables = parsePublicTables(process.env.PUBLIC_DUMP_TABLES);
   return {
     connectionString,
@@ -688,10 +768,11 @@ function settingsFromEnv() {
     dumpDir: requirePath(process.env.PUBLIC_DUMP_DIR, "PUBLIC_DUMP_DIR"),
     tables,
     dataTables: [...new Set([...tables, ...PUBLIC_DATA_EXTRA_TABLES])],
-    remoteUser: requireName(process.env.PUBLIC_DUMP_REMOTE_USER, "PUBLIC_DUMP_REMOTE_USER"),
-    remoteHost: requireName(process.env.PUBLIC_DUMP_REMOTE_HOST, "PUBLIC_DUMP_REMOTE_HOST"),
-    remoteDir: requirePath(process.env.PUBLIC_DUMP_REMOTE_DIR, "PUBLIC_DUMP_REMOTE_DIR"),
-    remoteStaging: requirePath(process.env.PUBLIC_DUMP_REMOTE_STAGING, "PUBLIC_DUMP_REMOTE_STAGING"),
+    publishMode,
+    remoteUser,
+    remoteHost,
+    remoteDir,
+    remoteStaging,
     sshKey,
     knownHosts,
     retentionCount: boundedInteger(process.env.PUBLIC_DUMP_RETENTION_COUNT, 1, 30),
@@ -815,7 +896,10 @@ async function main() {
       intervalDays: settings.intervalDays,
       dumpDir: settings.dumpDir,
       tables: settings.tables,
-      remote: `${settings.remoteUser}@${settings.remoteHost}:${settings.remoteDir}`,
+      publishMode: settings.publishMode,
+      remote: settings.publishMode === "ssh"
+        ? `${settings.remoteUser}@${settings.remoteHost}:${settings.remoteDir}`
+        : settings.remoteDir,
       downloadUrl: settings.downloadUrl,
     });
     return;

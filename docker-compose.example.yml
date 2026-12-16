@@ -1022,6 +1022,8 @@ services:
       TMDB_LINKS_PAGES: ${TMDB_LINKS_PAGES}
       TMDB_LINKS_MAX_IDS: ${TMDB_LINKS_MAX_IDS}
       TMDB_LINKS_LIMIT: ${TMDB_LINKS_LIMIT}
+      TMDB_LINKS_MISSING_LIMIT: ${TMDB_LINKS_MISSING_LIMIT}
+      TMDB_LINKS_BACKFILL_MISSING: ${TMDB_LINKS_BACKFILL_MISSING}
       TMDB_LINKS_MIN_POPULARITY: ${TMDB_LINKS_MIN_POPULARITY}
       TMDB_LINKS_RPS: ${TMDB_LINKS_RPS}
       TMDB_LINKS_RUN_AT: ${TMDB_LINKS_RUN_AT}
@@ -1225,6 +1227,54 @@ services:
       - ALL
     depends_on:
       app:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  tmdb-collections:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_tmdb_collections
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      TMDB_API_KEY: ${TMDB_API_KEY}
+      TMDB_API_BASE: ${TMDB_API_BASE}
+      TMDB_PROXY: ${TMDB_PROXY}
+      TMDB_IMAGE_BASE: ${TMDB_IMAGE_BASE}
+      TMDB_COLLECTIONS_LIMIT: ${TMDB_COLLECTIONS_LIMIT}
+      TMDB_COLLECTIONS_RPS: ${TMDB_COLLECTIONS_RPS}
+      TMDB_COLLECTIONS_RECHECK_DAYS: ${TMDB_COLLECTIONS_RECHECK_DAYS}
+      TMDB_COLLECTIONS_RUN_AT: ${TMDB_COLLECTIONS_RUN_AT}
+      TMDB_COLLECTIONS_TIMEZONE: ${TMDB_COLLECTIONS_TIMEZONE}
+    entrypoint: ["python", "scripts/worker_gate.py", "tmdb-collections"]
+    volumes:
+      - ./config:/app/config:ro
+      - ./scripts/tmdb_collections_sync.py:/app/scripts/tmdb_collections_sync.py:ro
+      - ./scripts/imdb_dataset.py:/app/scripts/imdb_dataset.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      db:
         condition: service_healthy
     logging:
       driver: json-file

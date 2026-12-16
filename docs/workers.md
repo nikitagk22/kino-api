@@ -71,7 +71,8 @@ docker compose --profile updater up -d
 | `kp-collections` | Подборки Кинопоиска | `04:00` |
 | `kp-collection-ids` | Идентификаторы подборок | `04:45` |
 | `tmdb-alias-backfill` | Альтернативные названия TMDB | `03:40` |
-| `tmdb-links-pages` | Дополнительные страницы похожих и рекомендаций | `11:00` |
+| `tmdb-links-pages` | Дополнительные страницы похожих/рекомендаций и заполнение отсутствующих `title_tmdb_links` | `11:00` |
+| `tmdb-collections` | Франшизы TMDB в `kp_collections` (`tmdb-collection-<id>`) | `12:30` |
 | `tmdb-reconcile` | Проверка подозрительных TMDB ID | `10:00` |
 | `anime-metadata-worker` | Shikimori и MyAnimeList: ID и рейтинги | каждые 3600 секунд |
 | `episode-backfill` | Недостающие эпизоды | `07:00` |
@@ -117,7 +118,7 @@ workers:
 
 ## TMDB-обогащение
 
-`metadata-worker` обрабатывает длинный хвост каталога и периодически обновляет старые карточки. Он не заменяет ежедневный updater: свежие релизы и текущие сериалы остаются за `updater`.
+`metadata-worker` обрабатывает длинный хвост каталога и периодически обновляет старые карточки. Он не заменяет ежедневный updater: свежие релизы и текущие сериалы остаются за `updater`. Версия метаданных 2 добавляет в очередь однократный проход для заполнения колонок TMDB из миграции 128 (компании, сети, языки, ключевые слова, создатели и ссылка на франшизу). `tmdb-collections` затем забирает детали найденных франшиз и сохраняет их страницы в `kp_collections`; `tmdb-links-pages` дополнительно заполняет отсутствующие строки `title_tmdb_links` для популярных тайтлов (до `TMDB_LINKS_MISSING_LIMIT` за запуск).
 
 Основные параметры:
 
@@ -125,9 +126,17 @@ workers:
 METADATA_WORKER_BATCH=30000
 METADATA_WORKER_CONCURRENCY=8
 METADATA_WORKER_RPS=20
+METADATA_WORKER_VERSION=2
 METADATA_WORKER_REFRESH_DAYS=90
 METADATA_WORKER_NOT_FOUND_DAYS=180
 METADATA_WORKER_RUN_AT=06:00,18:00
+TMDB_LINKS_MISSING_LIMIT=5000
+TMDB_LINKS_BACKFILL_MISSING=true
+TMDB_COLLECTIONS_LIMIT=5000
+TMDB_COLLECTIONS_RPS=10
+TMDB_COLLECTIONS_RECHECK_DAYS=30
+TMDB_COLLECTIONS_RUN_AT=12:30
+TMDB_COLLECTION_CACHE_TTL_SECONDS=21600
 ```
 
 Воркер не перезаписывает непустые значения пустыми и сохраняет только проверенные изменения.

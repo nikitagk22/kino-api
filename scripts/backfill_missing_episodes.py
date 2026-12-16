@@ -84,6 +84,17 @@ ON CONFLICT (season_id, episode_number) DO UPDATE SET
   rating_tmdb=COALESCE(EXCLUDED.rating_tmdb, episodes.rating_tmdb),
   runtime=COALESCE(EXCLUDED.runtime, episodes.runtime),
   still_path=COALESCE(EXCLUDED.still_path, episodes.still_path)
+WHERE (episodes.name_ru, episodes.name_en, episodes.overview_ru, episodes.overview_en,
+       episodes.air_date, episodes.rating_tmdb, episodes.runtime, episodes.still_path)
+      IS DISTINCT FROM
+      (COALESCE(EXCLUDED.name_ru, episodes.name_ru),
+       COALESCE(EXCLUDED.name_en, episodes.name_en),
+       COALESCE(EXCLUDED.overview_ru, episodes.overview_ru),
+       COALESCE(EXCLUDED.overview_en, episodes.overview_en),
+       COALESCE(EXCLUDED.air_date, episodes.air_date),
+       COALESCE(EXCLUDED.rating_tmdb, episodes.rating_tmdb),
+       COALESCE(EXCLUDED.runtime, episodes.runtime),
+       COALESCE(EXCLUDED.still_path, episodes.still_path))
 """
 
 MARK_SEASON_SQL = """

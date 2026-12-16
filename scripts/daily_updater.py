@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cache_invalidation import invalidate_title_caches
 from image_validation import clean_image_map, tmdb_image_url, valid_image_url
 from mapping_validation import kp_type_matches, normalize_title, title_similarity, titles_match, validate_kp_details
-from metadata_enrichment import people_from_payload, tmdb_link_ids, tmdb_premieres, translation_for
+from metadata_enrichment import people_from_payload, tmdb_extras_from_payload, tmdb_link_ids, tmdb_premieres, translation_for
 from omdb_season import parse_omdb_season
 from skip_marker_utils import build_introdb_markers, markers_for_sql
 from provider_quota import (
@@ -881,7 +881,7 @@ async def fetch_tmdb_full_item_meta(
     media_type: str,
     language: str,
 ) -> tuple[Optional[dict], Optional[int], Any]:
-    append = "alternative_titles,translations,videos,credits,images,external_ids,similar,recommendations"
+    append = "alternative_titles,translations,videos,credits,images,external_ids,similar,recommendations,keywords"
     if media_type == "movie":
         append += ",release_dates"
     else:
@@ -945,6 +945,21 @@ ON CONFLICT (id) DO UPDATE SET
     ELSE COALESCE(NULLIF(EXCLUDED.name_ru, ''), cast_crew.name_ru)
   END,
   profile_path = COALESCE(NULLIF(cast_crew.profile_path, ''), NULLIF(EXCLUDED.profile_path, ''))
+WHERE cast_crew.name_en IS DISTINCT FROM (
+    CASE
+      WHEN NULLIF(cast_crew.name_en, '') IS NULL THEN NULLIF(EXCLUDED.name_en, '')
+      WHEN cast_crew.name_en !~ '[А-Яа-яЁё]' THEN cast_crew.name_en
+      ELSE COALESCE(NULLIF(EXCLUDED.name_en, ''), cast_crew.name_en)
+    END
+  )
+  OR cast_crew.name_ru IS DISTINCT FROM (
+    CASE
+      WHEN NULLIF(cast_crew.name_ru, '') IS NULL THEN NULLIF(EXCLUDED.name_ru, '')
+      WHEN cast_crew.name_ru ~ '[А-Яа-яЁё]' THEN cast_crew.name_ru
+      ELSE COALESCE(NULLIF(EXCLUDED.name_ru, ''), cast_crew.name_ru)
+    END
+  )
+  OR cast_crew.profile_path IS DISTINCT FROM COALESCE(NULLIF(cast_crew.profile_path, ''), NULLIF(EXCLUDED.profile_path, ''))
 """
 
 MOVIE_CAST_UPSERT_SQL = """
@@ -955,6 +970,9 @@ ON CONFLICT (movie_id, media_type, person_id, profession) DO UPDATE SET
   character_ru = COALESCE(NULLIF(EXCLUDED.character_ru, ''), movie_cast.character_ru),
   character_en = COALESCE(NULLIF(EXCLUDED.character_en, ''), movie_cast.character_en),
   order_index = COALESCE(EXCLUDED.order_index, movie_cast.order_index)
+WHERE movie_cast.character_ru IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.character_ru, ''), movie_cast.character_ru)
+   OR movie_cast.character_en IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.character_en, ''), movie_cast.character_en)
+   OR movie_cast.order_index IS DISTINCT FROM COALESCE(EXCLUDED.order_index, movie_cast.order_index)
 """
 
 TRIM_MOVIE_CAST_SQL = """
@@ -1020,6 +1038,29 @@ async def update_tmdb_release_dates(conn, tmdb_id: int, media_type: str, payload
         tmdb_id,
         media_type,
         json.dumps(summary, ensure_ascii=False),
+    )
+
+
+async def update_tmdb_extras(conn, tmdb_id: int, media_type: str, payload: dict) -> None:
+    extras = tmdb_extras_from_payload(payload, media_type)
+    if not extras:
+        return
+    assignments: List[str] = []
+    values: List[Any] = []
+    index = 1
+    for column, value in extras.items():
+        if column == "original_language":
+            assignments.append(f"{column} = ${index}")
+            values.append(value)
+        else:
+            assignments.append(f"{column} = ${index}::jsonb")
+            values.append(json.dumps(value, ensure_ascii=False))
+        index += 1
+    values.extend([tmdb_id, media_type])
+    await conn.execute(
+        f"UPDATE titles SET {', '.join(assignments)}, updated_at = NOW() "
+        f"WHERE id = ${index} AND media_type = ${index + 1}",
+        *values,
     )
 
 
@@ -1325,6 +1366,7 @@ async def enrich_tmdb_item_added_by_apbugall(
             people = people_from_payload(data_ru, media_type, cast_limit=TMDB_CAST_LIMIT)
             await upsert_tmdb_people(conn, tmdb_id, media_type, people)
             await update_tmdb_release_dates(conn, tmdb_id, media_type, data_ru)
+            await update_tmdb_extras(conn, tmdb_id, media_type, data_ru)
             await update_tmdb_links(conn, tmdb_id, media_type, data_ru)
     return True
 
@@ -1721,6 +1763,12 @@ async def process_single_ongoing_tv(pool: asyncpg.Pool, session: aiohttp.ClientS
                                 name_ru=EXCLUDED.name_ru, name_en=EXCLUDED.name_en, overview_ru=EXCLUDED.overview_ru,
                                 overview_en=EXCLUDED.overview_en, air_date=EXCLUDED.air_date, rating_tmdb=EXCLUDED.rating_tmdb,
                                 runtime=EXCLUDED.runtime, still_path=COALESCE(EXCLUDED.still_path, episodes.still_path)
+                            WHERE (episodes.name_ru, episodes.name_en, episodes.overview_ru, episodes.overview_en,
+                                   episodes.air_date, episodes.rating_tmdb, episodes.runtime)
+                                  IS DISTINCT FROM
+                                  (EXCLUDED.name_ru, EXCLUDED.name_en, EXCLUDED.overview_ru, EXCLUDED.overview_en,
+                                   EXCLUDED.air_date, EXCLUDED.rating_tmdb, EXCLUDED.runtime)
+                               OR episodes.still_path IS DISTINCT FROM COALESCE(EXCLUDED.still_path, episodes.still_path)
                             RETURNING (xmax = 0)
                         """, season_db_id, ep_num, ep_name_ru, ep_name_en, ep_overview_ru, ep_overview_en,
                              ep_ru.get("air_date"), ep_ru.get("vote_average"), ep_runtime, ep_still)
@@ -1751,6 +1799,9 @@ async def process_single_ongoing_tv(pool: asyncpg.Pool, session: aiohttp.ClientS
                                     name_en=COALESCE(EXCLUDED.name_en, cast_crew.name_en), 
                                     name_ru=COALESCE(cast_crew.name_ru, EXCLUDED.name_ru),
                                     profile_path=COALESCE(EXCLUDED.profile_path, cast_crew.profile_path)
+                                WHERE cast_crew.name_en IS DISTINCT FROM COALESCE(EXCLUDED.name_en, cast_crew.name_en)
+                                   OR cast_crew.name_ru IS DISTINCT FROM COALESCE(cast_crew.name_ru, EXCLUDED.name_ru)
+                                   OR cast_crew.profile_path IS DISTINCT FROM COALESCE(EXCLUDED.profile_path, cast_crew.profile_path)
                             """, g_id, g_en, g_ru, g_pic)
 
             if idx % 10 == 0 or added > 0:
@@ -4051,6 +4102,7 @@ async def refresh_recent_release_ratings(pool: asyncpg.Pool, session: aiohttp.Cl
                     imdb_changed = result == "UPDATE 1"
 
                 await update_tmdb_release_dates(conn, tmdb_id, media_type, data)
+                await update_tmdb_extras(conn, tmdb_id, media_type, data)
                 await update_tmdb_links(conn, tmdb_id, media_type, data)
 
                 if not (tmdb_changed or kp_changed or imdb_changed):

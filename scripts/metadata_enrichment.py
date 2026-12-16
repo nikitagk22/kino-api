@@ -90,14 +90,17 @@ def _would_lose_cyrillic(current: Any, candidate: Any) -> bool:
     )
 
 
-def _json_list(value: Any) -> List[str]:
-    if value is None:
-        return []
+def _json_value(value: Any) -> Any:
     if isinstance(value, str):
         try:
-            value = json.loads(value)
+            return json.loads(value)
         except (TypeError, ValueError):
-            return []
+            return None
+    return value
+
+
+def _json_list(value: Any) -> List[str]:
+    value = _json_value(value)
     if not isinstance(value, list):
         return []
     return [str(item).strip() for item in value if isinstance(item, str) and item.strip()]
@@ -171,7 +174,11 @@ def _changed(current: Any, new: Any) -> bool:
     if isinstance(new, list):
         if not new:
             return False
-        return _json_list(current) != new
+        return _json_value(current) != new
+    if isinstance(new, Mapping):
+        if not new:
+            return False
+        return _json_value(current) != dict(new)
     if isinstance(new, float):
         try:
             return abs(float(current) - new) > 1e-6
@@ -560,6 +567,157 @@ def tmdb_premieres(payload: Mapping[str, Any]) -> Dict[str, Any]:
     return _tmdb_premieres(payload)
 
 
+def _tmdb_collection(payload: Mapping[str, Any], media_type: str) -> Optional[Dict[str, Any]]:
+    if media_type != "movie":
+        return None
+    block = payload.get("belongs_to_collection")
+    if not isinstance(block, Mapping):
+        return None
+    collection_id = _positive_int(block.get("id"))
+    name = _text(block.get("name"))
+    if not collection_id or not name:
+        return None
+    poster = _image_url(block.get("poster_path"))
+    backdrop = _image_url(block.get("backdrop_path"))
+    result: Dict[str, Any] = {"id": collection_id, "name": name}
+    if poster:
+        result["poster"] = poster
+    if backdrop:
+        result["backdrop"] = backdrop
+    return result
+
+
+def _tmdb_companies_or_networks(items: Any, limit: int = 30) -> List[Dict[str, Any]]:
+    result: List[Dict[str, Any]] = []
+    seen: set[int] = set()
+    if not isinstance(items, list):
+        return result
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        company_id = _positive_int(item.get("id"))
+        name = _text(item.get("name"))
+        if not company_id or not name or company_id in seen:
+            continue
+        seen.add(company_id)
+        entry: Dict[str, Any] = {"id": company_id, "name": name}
+        logo = _image_url(item.get("logo_path"))
+        if logo:
+            entry["logo"] = logo
+        origin = _text(item.get("origin_country"))
+        if origin:
+            entry["originCountry"] = origin
+        result.append(entry)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _tmdb_spoken_languages(items: Any) -> List[Dict[str, Any]]:
+    result: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    if not isinstance(items, list):
+        return result
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        code = _text(item.get("iso_639_1"))
+        if not code or len(code) != 2 or not code.isalpha():
+            continue
+        code = code.lower()
+        if code in seen:
+            continue
+        seen.add(code)
+        name = _text(item.get("name")) or _text(item.get("english_name")) or code
+        entry: Dict[str, Any] = {"code": code, "name": name}
+        english_name = _text(item.get("english_name"))
+        if english_name and english_name != name:
+            entry["englishName"] = english_name
+        result.append(entry)
+    return result
+
+
+def _tmdb_keywords(payload: Mapping[str, Any], limit: int = 50) -> List[Dict[str, Any]]:
+    block = payload.get("keywords")
+    if isinstance(block, Mapping):
+        items = block.get("keywords")
+        if not isinstance(items, list):
+            items = block.get("results")
+    else:
+        items = block
+    result: List[Dict[str, Any]] = []
+    seen: set[int] = set()
+    if not isinstance(items, list):
+        return result
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        keyword_id = _positive_int(item.get("id"))
+        name = _text(item.get("name"))
+        if not keyword_id or not name or keyword_id in seen:
+            continue
+        seen.add(keyword_id)
+        result.append({"id": keyword_id, "name": name})
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _tmdb_creators(items: Any, limit: int = 20) -> List[Dict[str, Any]]:
+    result: List[Dict[str, Any]] = []
+    seen: set[int] = set()
+    if not isinstance(items, list):
+        return result
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        person_id = _positive_int(item.get("id"))
+        name = _text(item.get("name"))
+        if not person_id or not name or person_id in seen:
+            continue
+        seen.add(person_id)
+        entry: Dict[str, Any] = {"id": person_id, "name": name}
+        profile = _image_url(item.get("profile_path"))
+        if profile:
+            entry["profile"] = profile
+        result.append(entry)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def tmdb_extras_from_payload(
+    payload: Mapping[str, Any],
+    media_type: str,
+) -> Dict[str, Any]:
+    """Compact optional TMDB metadata blocks stored on ``titles``."""
+    if not isinstance(payload, Mapping):
+        return {}
+    extras: Dict[str, Any] = {}
+    collection = _tmdb_collection(payload, media_type)
+    if collection:
+        extras["tmdb_collection"] = collection
+    companies = _tmdb_companies_or_networks(payload.get("production_companies"))
+    if companies:
+        extras["production_companies"] = companies
+    networks = _tmdb_companies_or_networks(payload.get("networks"))
+    if networks:
+        extras["networks"] = networks
+    languages = _tmdb_spoken_languages(payload.get("spoken_languages"))
+    if languages:
+        extras["spoken_languages"] = languages
+    original_language = _text(payload.get("original_language"))
+    if original_language and re.fullmatch(r"[A-Za-z]{2,3}", original_language):
+        extras["original_language"] = original_language.lower()
+    keywords = _tmdb_keywords(payload)
+    if keywords:
+        extras["keywords"] = keywords
+    creators = _tmdb_creators(payload.get("created_by"))
+    if creators:
+        extras["creators"] = creators
+    return extras
+
+
 def build_metadata_changes(
     current: Mapping[str, Any],
     payload: Mapping[str, Any],
@@ -773,6 +931,9 @@ def build_metadata_changes(
 
     if media_type == "tv":
         result.seasons = _seasons(payload)
+
+    for column, value in tmdb_extras_from_payload(payload, media_type).items():
+        _put(result.changes, current, column, value)
 
     links = {
         "similar": _link_ids(payload, "similar"),

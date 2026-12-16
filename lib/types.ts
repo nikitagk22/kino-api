@@ -82,6 +82,13 @@ export interface TitleRow {
   kp_details_checked_at?: string | null;
   tmdb_release_dates?: Record<string, string | null> | null;
   tmdb_release_dates_at?: string | null;
+  tmdb_collection?: { id: number; name: string; poster?: string | null; backdrop?: string | null } | null;
+  production_companies?: Array<{ id: number; name: string; logo?: string; originCountry?: string }> | null;
+  networks?: Array<{ id: number; name: string; logo?: string; originCountry?: string }> | null;
+  spoken_languages?: Array<{ code: string; name: string; englishName?: string }> | null;
+  original_language?: string | null;
+  keywords?: Array<{ id: number; name: string }> | null;
+  creators?: Array<{ id: number; name: string; profile?: string }> | null;
 }
 
 const ASCII_TITLE_RE = /^[\x20-\x7E]+$/;
@@ -353,6 +360,15 @@ export function titleResource(row: TitleRow, include: Set<string> = new Set(), l
       stills: normalizeStills(row.kp_stills),
     },
     voiceovers: row.voiceovers ?? [],
+    ...(row.original_language ? { originalLanguage: row.original_language } : {}),
+    ...(row.production_companies?.length ? { productionCompanies: row.production_companies } : {}),
+    ...(row.networks?.length ? { networks: row.networks } : {}),
+    ...(row.spoken_languages?.length ? { spokenLanguages: row.spoken_languages } : {}),
+    ...(row.keywords?.length ? { keywords: row.keywords } : {}),
+    ...(row.creators?.length ? { creators: row.creators } : {}),
+    ...(row.tmdb_collection && typeof row.tmdb_collection === "object" && row.tmdb_collection.id
+      ? { collection: row.tmdb_collection }
+      : {}),
     anime: row.shikimori_id || row.myanimelist_id ? {
       genres: (row.anime_genres_ru ?? "").split(",").map((value) => value.trim()).filter(Boolean)
         .map((value) => localizeGenre(value, locale)),

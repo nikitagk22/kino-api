@@ -37,7 +37,11 @@ export function viewKindForPath(path: string[]): ViewKind | null {
   }
   if (path[0] === "people" && path.length === 3 && path[2] === "filmography") return "filmography";
   if (path.join("/") === "releases/calendar") return "calendar";
-  if (path[0] === "collections" && path.length === 2) return "collection";
+  if (path[0] === "collections" && (
+    path.length === 2
+    || path.length === 3
+    || (path.length === 4 && path[1] === "tmdb" && path[2] === "lists")
+  )) return "collection";
   if (path[0] === "tv" && path[1] === "by" && path.length === 5 && path[4] === "seasons") return "seasons";
   if (path[0] === "tv" && path[1] === "by" && path.length === 7 && path[6] === "episodes") return "episodes";
   if (path[0] === "anime" && path[1] === "mappings" && path[2] === "by" && path.length === 6 && path[5] === "episodes") {

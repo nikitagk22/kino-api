@@ -41,6 +41,8 @@ MIN_POPULARITY = float(os.environ["TMDB_LINKS_MIN_POPULARITY"])
 RPS = max(0.5, float(os.environ["TMDB_LINKS_RPS"]))
 RUN_AT = os.environ["TMDB_LINKS_RUN_AT"]
 TIMEZONE = os.environ["TMDB_LINKS_TIMEZONE"]
+MISSING_LIMIT = max(0, int(os.environ.get("TMDB_LINKS_MISSING_LIMIT", "5000")))
+BACKFILL_MISSING = os.environ.get("TMDB_LINKS_BACKFILL_MISSING", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 TARGETS_SQL = """
 SELECT l.item_id, l.media_type, l.similar_ids, l.recommendation_ids, i.popularity
@@ -66,7 +68,52 @@ SET similar_ids=$3::integer[],
 WHERE item_id=$1 AND media_type=$2
 """
 
+MISSING_SQL = """
+SELECT i.id AS item_id, i.media_type, i.popularity
+FROM titles i
+WHERE i.id > 0
+  AND i.tmdb_status='done'
+  AND i.media_type IN ('movie', 'tv')
+  AND i.popularity >= $1
+  AND NOT EXISTS (
+    SELECT 1 FROM title_tmdb_links l
+    WHERE l.item_id=i.id AND l.media_type=i.media_type
+  )
+ORDER BY i.popularity DESC NULLS LAST, i.id
+LIMIT $2
+"""
+
+INSERT_LINKS_SQL = """
+INSERT INTO title_tmdb_links
+  (item_id, media_type, similar_ids, recommendation_ids, checked_at)
+VALUES ($1, $2, $3::integer[], $4::integer[], NOW())
+ON CONFLICT (item_id, media_type) DO UPDATE SET
+  similar_ids = CASE
+    WHEN cardinality(EXCLUDED.similar_ids) >= cardinality(title_tmdb_links.similar_ids)
+    THEN EXCLUDED.similar_ids
+    ELSE title_tmdb_links.similar_ids
+  END,
+  recommendation_ids = CASE
+    WHEN cardinality(EXCLUDED.recommendation_ids) >= cardinality(title_tmdb_links.recommendation_ids)
+    THEN EXCLUDED.recommendation_ids
+    ELSE title_tmdb_links.recommendation_ids
+  END,
+  checked_at = NOW()
+"""
+
 CACHE_SQL = "DELETE FROM api_response_cache WHERE cache_key LIKE $1"
+
+
+def link_cache_patterns(media_type: str, item_id: int) -> tuple[str, str]:
+    return (
+        f"similar:v2:{media_type}:{item_id}:%",
+        f"recommendations:v2:{media_type}:{item_id}:%",
+    )
+
+
+async def invalidate_link_caches(pool: asyncpg.Pool, media_type: str, item_id: int) -> None:
+    for pattern in link_cache_patterns(media_type, item_id):
+        await pool.execute(CACHE_SQL, pattern)
 
 
 def merge_ids(existing: Sequence[int], extra: Iterable[int], limit: int) -> List[int]:
@@ -97,6 +144,24 @@ def page_numbers(existing: Sequence[int], pages: int) -> List[int]:
     return list(range(start, pages + 1))
 
 
+def ids_from_details(data: Any, key: str) -> List[int]:
+    """Extract ordered positive TMDB ids from a details ``similar`` block."""
+    if not isinstance(data, dict):
+        return []
+    block = data.get(key)
+    results = block.get("results") if isinstance(block, dict) else None
+    if not isinstance(results, list):
+        return []
+    ids: List[int] = []
+    seen: set[int] = set()
+    for item in results:
+        value = item.get("id") if isinstance(item, dict) else None
+        if isinstance(value, int) and value > 0 and value not in seen:
+            seen.add(value)
+            ids.append(value)
+    return ids
+
+
 class TmdbClient:
     def __init__(self, session: aiohttp.ClientSession) -> None:
         self.session = session
@@ -118,6 +183,40 @@ class TmdbClient:
             "language": "ru-RU",
             "page": page,
         }
+        return await self._get_ids(url, params)
+
+    async def details_links(self, media_type: str, tmdb_id: int) -> Optional[tuple[List[int], List[int]]]:
+        if not TMDB_API_KEY:
+            return None
+        url = f"{TMDB_API_BASE}/{media_type}/{tmdb_id}"
+        params = {
+            "api_key": TMDB_API_KEY,
+            "language": "ru-RU",
+            "append_to_response": "similar,recommendations",
+        }
+        for attempt in range(3):
+            await self._throttle()
+            try:
+                async with self.session.get(
+                    url, params=params, proxy=TMDB_PROXY, timeout=25,
+                ) as response:
+                    if response.status == 404:
+                        return ([], [])
+                    if response.status == 429:
+                        await asyncio.sleep(5 * (attempt + 1))
+                        continue
+                    if response.status != 200:
+                        await asyncio.sleep(2 * (attempt + 1))
+                        continue
+                    data = await response.json(content_type=None)
+                    if not isinstance(data, dict):
+                        return None
+                    return (ids_from_details(data, "similar"), ids_from_details(data, "recommendations"))
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                await asyncio.sleep(2 * (attempt + 1))
+        return None
+
+    async def _get_ids(self, url: str, params: Dict[str, Any]) -> Optional[List[int]]:
         for attempt in range(3):
             await self._throttle()
             try:
@@ -171,21 +270,49 @@ async def run(args: argparse.Namespace) -> int:
         database=DB_NAME, min_size=1, max_size=2,
         server_settings={"application_name": "tmdb-links-pages"},
     )
-    stats = {"rows": 0, "updated": 0, "similar_added": 0, "recommendation_added": 0, "errors": 0}
+    stats = {
+        "rows": 0, "updated": 0, "similar_added": 0, "recommendation_added": 0, "errors": 0,
+        "missing_targets": 0, "missing_filled": 0,
+    }
     try:
         max_ids = effective_limit(args.pages, args.max_ids)
         rows = [dict(row) for row in await pool.fetch(
             TARGETS_SQL, args.min_popularity, max_ids, args.limit,
         )]
         stats["rows"] = len(rows)
+        missing_rows: List[Dict[str, Any]] = []
+        if args.backfill_missing and args.missing_limit > 0:
+            missing_rows = [dict(row) for row in await pool.fetch(
+                MISSING_SQL, args.min_popularity, args.missing_limit,
+            )]
+        stats["missing_targets"] = len(missing_rows)
         print(
-            f"targets={len(rows)} pages={args.pages} max_ids={max_ids} "
+            f"targets={len(rows)} missing={len(missing_rows)} pages={args.pages} max_ids={max_ids} "
             f"min_popularity={args.min_popularity}",
             flush=True,
         )
         timeout = aiohttp.ClientTimeout(total=30)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             client = TmdbClient(session)
+            for position, row in enumerate(missing_rows, 1):
+                links = await client.details_links(row["media_type"], int(row["item_id"]))
+                if links is None:
+                    stats["errors"] += 1
+                else:
+                    similar_ids = merge_ids([], links[0], max_ids)
+                    recommendation_ids = merge_ids([], links[1], max_ids)
+                    if not args.dry_run:
+                        await pool.execute(
+                            INSERT_LINKS_SQL,
+                            int(row["item_id"]), row["media_type"],
+                            similar_ids, recommendation_ids,
+                        )
+                        await invalidate_link_caches(pool, row["media_type"], int(row["item_id"]))
+                    stats["missing_filled"] += 1
+                    stats["similar_added"] += len(similar_ids)
+                    stats["recommendation_added"] += len(recommendation_ids)
+                if position % 500 == 0:
+                    print(f"missing progress {position}/{len(missing_rows)}: {stats}", flush=True)
             for position, row in enumerate(rows, 1):
                 similar = row["similar_ids"] or []
                 recommendations = row["recommendation_ids"] or []
@@ -210,12 +337,7 @@ async def run(args: argparse.Namespace) -> int:
                                 UPDATE_SQL, row["item_id"], row["media_type"],
                                 merged_similar, merged_recommendations,
                             )
-                            await pool.execute(
-                                CACHE_SQL, f"similar:v2:{row['media_type']}:{row['item_id']}:%",
-                            )
-                            await pool.execute(
-                                CACHE_SQL, f"recommendations:v2:{row['media_type']}:{row['item_id']}:%",
-                            )
+                            await invalidate_link_caches(pool, row["media_type"], int(row["item_id"]))
                         stats["updated"] += 1
                         stats["similar_added"] += added_similar
                         stats["recommendation_added"] += added_recommendations
@@ -248,10 +370,14 @@ def main() -> None:
     parser.add_argument("--pages", type=int, default=PAGES)
     parser.add_argument("--max-ids", type=int, default=MAX_IDS)
     parser.add_argument("--min-popularity", type=float, default=MIN_POPULARITY)
+    parser.add_argument("--missing-limit", type=int, default=MISSING_LIMIT)
+    parser.add_argument("--skip-missing", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    args.backfill_missing = BACKFILL_MISSING and not args.skip_missing
     if args.dry_run:
         args.limit = min(args.limit, 20)
+        args.missing_limit = min(args.missing_limit, 20)
     sys.exit(asyncio.run(daemon(args) if args.daemon else run(args)))
 
 

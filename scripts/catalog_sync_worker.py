@@ -69,6 +69,23 @@ DEFAULT_TABLES: tuple[str, ...] = (
 # default, NOT NULL) and must be applied before importing catalog changes.
 DATA_UNRELATED_MIGRATIONS = frozenset({"124", "127"})
 
+# Additive columns and their migration are omitted from the legacy manifest
+# schema.  Targets that have not applied the migration keep validating and
+# importing the old table shape; newer targets accept payloads both with and
+# without the optional keys and never null out local values from old files.
+OPTIONAL_MIGRATIONS = frozenset({"128"})
+OPTIONAL_SYNC_COLUMNS: dict[str, frozenset[str]] = {
+    "titles": frozenset({
+        "tmdb_collection",
+        "production_companies",
+        "networks",
+        "spoken_languages",
+        "original_language",
+        "keywords",
+        "creators",
+    }),
+}
+
 # Technical tables must never be configured for catalog sync, even if an
 # operator supplies an explicit CATALOG_SYNC_TABLES list.
 TECHNICAL_SYNC_TABLES = frozenset({
@@ -376,9 +393,24 @@ def check_missing_migrations(
     return missing
 
 
+def manifest_migrations(migrations: Iterable[str]) -> list[str]:
+    return [
+        name for name in migrations
+        if migration_number(name) not in OPTIONAL_MIGRATIONS
+    ]
+
+
+def sync_columns(table: str, info: Mapping[str, Any]) -> list[dict[str, Any]]:
+    optional = OPTIONAL_SYNC_COLUMNS.get(table, frozenset())
+    return [
+        column for column in info["columns"]
+        if column["name"] not in optional
+    ]
+
+
 def schema_snapshot(meta: Mapping[str, TableMeta], migrations: Iterable[str]) -> dict[str, Any]:
     return {
-        "migrations": list(migrations),
+        "migrations": manifest_migrations(migrations),
         "tables": schema_tables(meta),
     }
 
@@ -414,7 +446,7 @@ def validate_manifest_schema(
             raise RuntimeError(f"sync manifest is missing table {table}")
         local_columns = [
             [column["name"], column["data_type"], bool(column["generated"])]
-            for column in meta[table]["columns"]
+            for column in sync_columns(table, meta[table])
         ]
         if remote.get("columns") != local_columns:
             raise RuntimeError(f"sync schema mismatch for {table}; apply the same migrations on both databases")
@@ -427,7 +459,7 @@ def schema_tables(meta: Mapping[str, TableMeta]) -> dict[str, Any]:
         table: {
             "columns": [
                 [column["name"], column["data_type"], bool(column["generated"])]
-                for column in info["columns"]
+                for column in sync_columns(table, info)
             ],
             "primary_key": list(info["primary_key"]),
         }
@@ -719,6 +751,19 @@ def build_upsert(
     policy: str = "source_wins",
 ) -> tuple[str, str]:
     columns = [column for column in meta["columns"] if not column["generated"]]
+    optional = OPTIONAL_SYNC_COLUMNS.get(table, frozenset())
+    if optional and rows:
+        # Mixed exports can appear around a migration.  Only write an optional
+        # column when every row in this batch carries the key; old files then
+        # never overwrite newer target values with NULL.
+        present = {
+            name for name in optional
+            if all(name in row for row in rows)
+        }
+        columns = [
+            column for column in columns
+            if column["name"] not in optional or column["name"] in present
+        ]
     column_names = [column["name"] for column in columns]
     column_sql = ", ".join(quote_ident(name) for name in column_names)
     identity = any(column["identity"] for column in columns)
@@ -1678,7 +1723,12 @@ def validate_payload(payload: Mapping[str, Any], meta: Mapping[str, TableMeta], 
     for table, table_data in data.items():
         if not isinstance(table_data, dict):
             raise RuntimeError(f"invalid catalog sync payload for {table}")
-        required = {column["name"] for column in meta[table]["columns"] if not column["generated"]}
+        optional = OPTIONAL_SYNC_COLUMNS.get(table, frozenset())
+        required = {
+            column["name"]
+            for column in meta[table]["columns"]
+            if not column["generated"] and column["name"] not in optional
+        }
         for row in table_data.get("upserts") or []:
             if not isinstance(row, dict):
                 raise RuntimeError(f"invalid upsert row for {table}")
