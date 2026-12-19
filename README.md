@@ -27,6 +27,8 @@
 - локализация ответов на русский и английский язык;
 - публичный PostgreSQL-дамп и инкрементальные обновления каталога;
 - фоновые воркеры TMDB, Кинопоиска, IMDb, OMDb, IntroDB, SkipDB, AniSkip и Alloha;
+- расширенный ID-маппинг: TVDB/TVmaze из TMDB/DINS/Wikidata и аниме-оверлеи animeApi/Kitsu/Trakt с проверкой конфликтов;
+- устойчивый общий HTTP-слой и многоуровневая политика кеша (TTL ±10%, stale-if-error/stale-while-revalidate, refresh-ahead, отрицательный кеш, общий single-flight и версия namespace);
 - Telegram-авторизация; API-ключи в личном кабинете; админ-панель `/account` и `/admin/ips`.
 
 ## Документация

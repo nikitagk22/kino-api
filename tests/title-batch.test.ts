@@ -45,7 +45,16 @@ describe("batch title direct resolver", () => {
     expect(directBatchId("imdb", "tt0137523x")).toBeNull();
     expect(directBatchId("tmdb", "abc")).toBeNull();
     expect(isDirectBatchSource("tmdb")).toBe(true);
-    expect(isDirectBatchSource("tvdb")).toBe(false);
+    expect(isDirectBatchSource("tvdb")).toBe(true);
+    expect(isDirectBatchSource("tvmaze")).toBe(true);
+    expect(directBatchId("tvdb", "2344")).toBe("2344");
+    expect(directBatchId("tvmaze", " 123 ")).toBe("123");
+
+    const tvmaze = buildDirectBatchQuery([
+      { index: 0, source: "tvmaze", rawId: "44716", type: null },
+    ]);
+    expect(tvmaze!.text).toContain("i.media_type = 'tv'");
+    expect(tvmaze!.text).toContain("i.tvmaze_id = inp.raw_id::bigint");
   });
 });
 

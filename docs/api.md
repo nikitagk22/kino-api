@@ -216,7 +216,7 @@ GET /api/v1/changes?cursor=<nextCursor>&limit=500
 
 `/similar` и `/recommendations` сначала используют список TMDB, сохранённый в `title_tmdb_links`. Если TMDB вернул меньше `limit`, недостающие позиции добираются локальным скорингом по каталогу — максимум 60. Повторы исключаются, исходный тайтл в выдачу не попадает. `meta.source` показывает `tmdb`, `tmdb+local` или `local`; `meta.scoring` — использованную формулу. Параметр `limit` — от 1 до 60, по умолчанию 20.
 
-`source`: `tmdb`, `kinopoisk`, `imdb`, `shikimori`, `myanimelist`, `tvdb`, `anidb`, `anilist`.
+`source`: `tmdb`, `kinopoisk`, `imdb`, `shikimori`, `myanimelist`, `tvdb`, `tvmaze`, `anidb`, `anilist`. Для `tvmaze` колонка `type` допускает только `tv` (и без `type` источник всегда ищет только сериалы). У TheTVDB числовые ID фильмов и сериалов — независимые пространства, поэтому один и тот же номер может существовать и у фильма, и у сериала; для `source=tvdb` передавайте `type=movie|tv` при неоднозначности, иначе будет выбран более популярный тайтл.
 
 Для `source=tmdb` параметр `type` обязателен: `movie` или `tv`. Для остальных источников его можно не передавать. В путях `/api/v1/titles/{type}/{id}` и `/api/v1/tv/{id}` используется TMDB ID.
 
@@ -224,8 +224,20 @@ GET /api/v1/changes?cursor=<nextCursor>&limit=500
 
 TMDB-подборки:
 
-- `/api/v1/collections/{source}/{id}` — коллекция (франшиза) фильма по внешнему идентификатору. Поддерживаются `source`: `tmdb`, `kinopoisk`, `imdb`, `shikimori`, `myanimelist`, `tvdb`, `anidb`, `anilist`. Для `source=tmdb` обязателен параметр `type=movie`; коллекции доступны только для фильмов. Возвращает упорядоченный список фильмов серии; для фильмов из каталога заполняются локальные названия, рейтинги, постеры, описание и идентификаторы.
-- `/api/v1/collections/tmdb/lists/{list}` — динамические списки `trending-*`, `popular-movies`, `top-rated-movies`, `now-playing-movies`, `upcoming-movies`, `popular-tv`, `top-rated-tv`, `on-the-air-tv`, `airing-today-tv`; параметр `page` — от 1 до 500.
+- `/api/v1/collections/{source}/{id}` — коллекция (франшиза) фильма по внешнему идентификатору. Поддерживаются `source`: `tmdb`, `kinopoisk`, `imdb`, `shikimori`, `myanimelist`, `tvdb`, `tvmaze`, `anidb`, `anilist`. Для `source=tmdb` обязателен параметр `type=movie`; коллекции доступны только для фильмов. Возвращает упорядоченный список фильмов серии; для фильмов из каталога заполняются локальные названия, рейтинги, постеры, описание и идентификаторы. Названия, описания и постеры карточек локализуются по `Accept-Language`; для английского языка коллекция TMDB дополнительно кэшируется в английском варианте, а при недоступности TMDB используется сохранённая страница.
+- `/api/v1/collections/tmdb/lists/{list}` — динамические списки `trending-*`, `popular-movies`, `top-rated-movies`, `now-playing-movies`, `upcoming-movies`, `popular-tv`, `top-rated-tv`, `on-the-air-tv`, `airing-today-tv`; параметр `page` — от 1 до 500. Списки кэшируются с учётом языка запроса и поддерживают stale-if-error/stale-while-revalidate, refresh-ahead и отрицательный кэш; локальные карточки каталога и их постеры выбираются под язык запроса.
+
+В ответе карточки `id` может дополнительно содержать `tvdb` и `tvmaze` (если соответствующий идентификатор подтверждён). `tvdb` доступен и для аниме через `anime_mappings`; для остальных тайтлов используется подтверждённый `titles.tvdb_id`/`tvmaze_id`.
+
+### Изображения и арт
+
+Поля `images` сохраняют обратную совместимость (`poster`, `posterW342`, `posterOriginal`, `backdrop`, `logo`, `cover`, `posters`, `backdrops`, `kinopoisk`, `stills`) и дополнены:
+
+- `posterW600` — постер TMDB `w600_and_h900_bestv2`;
+- `backdropW1280` — фон TMDB `w1280`;
+- `tmdbLogo`, `tmdbLogoW500` — логотип TMDB и его вариант `w500`.
+
+При наличии `Accept-Language`/`lang` постер, фон и логотип выбираются из сохранённых TMDB-вариантов по `vote_average` с цепочкой языков `язык запроса → en → оригинальный язык → нейтральный → любой`. Без языкового заголовка используются прежние поля TMDB, поэтому старые клиенты не меняют поведение.
 
 Для `GET /api/v1/titles` доступны фильтры `type`, `year`, `yearFrom`, `yearTo`, `genre`, `country`, `minRating`, `minVotes`, сортировка `sort`, направление `order` и пагинация `page`, `limit`. Полный список параметров с примерами — в `/docs`.
 
@@ -285,7 +297,7 @@ TMDB-подборки:
 | GET | `/api/v1/catalog-sync/manifest.json` | Манифест изменений |
 | GET | `/api/v1/catalog-sync/files/{name}` | Файл изменений |
 
-Маршруты `/api/v1/catalog-sync/*` предназначены для служебной синхронизации. Они требуют `X-Sync-Key` (`CATALOG_SYNC_EXPORT_KEY`); при пустом или placeholder-ключе доступ запрещён. `/version` и `/manifest.json` возвращают JSON, а `/files/{name}` отдаёт gzip-файл без `Content-Encoding`.
+Служебные маршруты синхронизации каталога требуют `X-Sync-Key`; подробности — в разделе [Данные и обновления](data.md).
 
 ## Примеры
 

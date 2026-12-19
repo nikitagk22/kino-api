@@ -450,7 +450,7 @@ services:
       METADATA_WORKER_BATCH: ${METADATA_WORKER_BATCH}
       METADATA_WORKER_CONCURRENCY: ${METADATA_WORKER_CONCURRENCY}
       METADATA_WORKER_RPS: ${METADATA_WORKER_RPS}
-      METADATA_WORKER_VERSION: ${METADATA_WORKER_VERSION}
+      METADATA_WORKER_VERSION: ${METADATA_WORKER_VERSION:-3}
       METADATA_WORKER_REFRESH_DAYS: ${METADATA_WORKER_REFRESH_DAYS}
       METADATA_WORKER_NOT_FOUND_DAYS: ${METADATA_WORKER_NOT_FOUND_DAYS}
       METADATA_WORKER_OLD_YEARS: ${METADATA_WORKER_OLD_YEARS}
@@ -1040,6 +1040,105 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  id-mappings-sync:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_id_mappings_sync
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      HOME: /tmp
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
+      DB_NAME: ${DB_NAME:-movies}
+      ID_MAPPINGS_DINS_BASE_URL: ${ID_MAPPINGS_DINS_BASE_URL:-https://raw.githubusercontent.com/0xConstant1/dins-mappings/main}
+      ID_MAPPINGS_WIKIDATA_BASE_URL: ${ID_MAPPINGS_WIKIDATA_BASE_URL:-https://raw.githubusercontent.com/0xConstant1/Wikidata-Fetcher/refs/heads/main/data}
+      ID_MAPPINGS_SYNC_TIMEOUT_SECONDS: ${ID_MAPPINGS_SYNC_TIMEOUT_SECONDS:-20}
+      ID_MAPPINGS_SYNC_MAX_BYTES: ${ID_MAPPINGS_SYNC_MAX_BYTES:-20000000}
+      ID_MAPPINGS_SYNC_RETRIES: ${ID_MAPPINGS_SYNC_RETRIES:-4}
+      ID_MAPPINGS_CACHE_TTL_DAYS: ${ID_MAPPINGS_CACHE_TTL_DAYS:-30}
+      ID_MAPPINGS_SYNC_RUN_AT: ${ID_MAPPINGS_SYNC_RUN_AT:-02:30}
+      ID_MAPPINGS_SYNC_TIMEZONE: ${ID_MAPPINGS_SYNC_TIMEZONE:-Europe/Minsk}
+    entrypoint: ["python", "scripts/worker_gate.py", "id-mappings-sync"]
+    volumes:
+      - ./config:/app/config:ro
+      - ./scripts/id_mappings_sync.py:/app/scripts/id_mappings_sync.py:ro
+      - ./scripts/id_mapping_data.py:/app/scripts/id_mapping_data.py:ro
+      - ./scripts/http_client.py:/app/scripts/http_client.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  anime-mappings-overlay:
+    env_file:
+      - .env
+    profiles:
+      - updater
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: kino_api_anime_mappings_overlay
+    restart: unless-stopped
+    init: true
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    environment:
+      HOME: /tmp
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
+      DB_NAME: ${DB_NAME:-movies}
+      ANIME_OVERLAY_API_URL: ${ANIME_OVERLAY_API_URL:-https://raw.githubusercontent.com/nattadasu/animeApi/refs/heads/v3/database/animeapi.tsv}
+      ANIME_OVERLAY_KITSU_URL: ${ANIME_OVERLAY_KITSU_URL:-https://raw.githubusercontent.com/TheBeastLT/stremio-kitsu-anime/master/static/data/imdb_mapping.json}
+      ANIME_OVERLAY_TRAKT_URL: ${ANIME_OVERLAY_TRAKT_URL:-https://github.com/rensetsu/db.trakt.extended-anitrakt/releases/download/latest/movies_ex.json}
+      ANIME_OVERLAY_TIMEOUT_SECONDS: ${ANIME_OVERLAY_TIMEOUT_SECONDS:-20}
+      ANIME_OVERLAY_MAX_BYTES: ${ANIME_OVERLAY_MAX_BYTES:-20000000}
+      ANIME_OVERLAY_RETRIES: ${ANIME_OVERLAY_RETRIES:-4}
+      ANIME_OVERLAY_CACHE_TTL_DAYS: ${ANIME_OVERLAY_CACHE_TTL_DAYS:-30}
+      ANIME_OVERLAY_SYNC_RUN_AT: ${ANIME_OVERLAY_SYNC_RUN_AT:-03:00}
+      ANIME_OVERLAY_SYNC_TIMEZONE: ${ANIME_OVERLAY_SYNC_TIMEZONE:-Europe/Minsk}
+    entrypoint: ["python", "scripts/worker_gate.py", "anime-mappings-overlay"]
+    volumes:
+      - ./config:/app/config:ro
+      - ./scripts/anime_mappings_overlay.py:/app/scripts/anime_mappings_overlay.py:ro
+      - ./scripts/anime_mapping_overlays.py:/app/scripts/anime_mapping_overlays.py:ro
+      - ./scripts/http_client.py:/app/scripts/http_client.py:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     logging:
       driver: json-file
       options:

@@ -11,14 +11,14 @@ Fallbacks are used only where they are useful and are reported separately.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from image_validation import IMAGE_PLACEHOLDER_RE
 
-import os
 TMDB_IMAGE_BASE = os.environ["TMDB_IMAGE_BASE"]
 CAST_LIMIT_DEFAULT = 40
 
@@ -337,6 +337,111 @@ def _image_list(items: Any, limit: int = 5) -> List[str]:
         if len(urls) >= limit:
             break
     return urls
+
+
+def _artwork_language(item: Mapping[str, Any]) -> Optional[str]:
+    raw = _text(item.get("iso_639_1"))
+    if not raw:
+        return None
+    code = raw.lower()
+    if code in {"xx", "und", "null"} or not re.fullmatch(r"[a-z]{2}", code):
+        return None
+    return code
+
+
+def _artwork_list(
+    items: Any,
+    limit: int,
+    preferred: Optional[Iterable[Optional[str]]] = None,
+) -> List[Dict[str, Any]]:
+    """Pick compact, vote-ranked TMDB artwork metadata for locale-aware output.
+
+    Keep at most one best image per preferred language plus the highest-voted
+    rest, capped tightly: storing every TMDB image on every title would add
+    several gigabytes to the catalog for very little API value.
+    """
+    if not isinstance(items, list):
+        return []
+    by_url: Dict[str, Dict[str, Any]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        url = _image_url(item.get("file_path"))
+        if not url:
+            continue
+        entry: Dict[str, Any] = {"url": url, "language": _artwork_language(item)}
+        votes = item.get("vote_average")
+        if isinstance(votes, (int, float)) and not isinstance(votes, bool) and votes > 0:
+            entry["votes"] = round(float(votes), 3)
+        width = _positive_int(item.get("width"))
+        height = _positive_int(item.get("height"))
+        if width:
+            entry["width"] = width
+        if height:
+            entry["height"] = height
+        previous = by_url.get(url)
+        if previous is None or float(entry.get("votes") or 0) > float(previous.get("votes") or 0):
+            by_url[url] = entry
+
+    candidates = sorted(
+        by_url.values(),
+        key=lambda entry: (
+            -float(entry.get("votes") or 0),
+            0 if entry.get("language") in {"ru", "en"} else 1,
+            entry["url"],
+        ),
+    )
+    if not preferred:
+        return candidates[:limit]
+    chosen: List[Dict[str, Any]] = []
+    chosen_urls: set[str] = set()
+    # One best item per important language first, keeping the response compact.
+    for language in preferred:
+        for entry in candidates:
+            if entry.get("language") == language and entry["url"] not in chosen_urls:
+                chosen.append(entry)
+                chosen_urls.add(entry["url"])
+                break
+        if len(chosen) >= limit:
+            break
+    for entry in candidates:
+        if len(chosen) >= limit:
+            break
+        if entry["url"] not in chosen_urls:
+            chosen.append(entry)
+            chosen_urls.add(entry["url"])
+    chosen.sort(key=lambda entry: (-float(entry.get("votes") or 0), entry["url"]))
+    return chosen
+
+
+def _tmdb_artwork(payload: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    images = payload.get("images")
+    if not isinstance(images, Mapping):
+        return None
+    original = (_text(payload.get("original_language")) or "").lower()
+    preferred: List[Optional[str]] = ["ru", "en", None]
+    if original and re.fullmatch(r"[a-z]{2}", original) and original not in preferred:
+        preferred.insert(2, original)
+    result: Dict[str, Any] = {}
+    posters = _artwork_list(images.get("posters"), 6, preferred)
+    if posters:
+        result["posters"] = posters
+    backdrops = _artwork_list(images.get("backdrops"), 4, preferred)
+    if backdrops:
+        result["backdrops"] = backdrops
+    logos = _artwork_list(images.get("logos"), 4, preferred)
+    if logos:
+        result["logos"] = logos
+    return result or None
+
+
+def tmdb_external_tvdb_id(payload: Mapping[str, Any]) -> Optional[int]:
+    """Extract a positive TheTVDB id from TMDB ``external_ids``."""
+    external = payload.get("external_ids") if isinstance(payload.get("external_ids"), Mapping) else {}
+    value = _positive_int(external.get("tvdb_id"))
+    if value is not None and value > 2 ** 63 - 1:
+        return None
+    return value
 
 
 def _trailer_key(videos: Any, lang: str) -> Optional[str]:
@@ -715,6 +820,9 @@ def tmdb_extras_from_payload(
     creators = _tmdb_creators(payload.get("created_by"))
     if creators:
         extras["creators"] = creators
+    artwork = _tmdb_artwork(payload)
+    if artwork:
+        extras["tmdb_artwork"] = artwork
     return extras
 
 
@@ -928,6 +1036,14 @@ def build_metadata_changes(
             result.changes["imdb_id"] = imdb_id
         elif current_imdb.casefold() != imdb_id.casefold():
             result.notes.append(f"imdb_mismatch:{current_imdb}!={imdb_id}")
+
+    tvdb_id = tmdb_external_tvdb_id(payload)
+    if tvdb_id is not None:
+        current_tvdb = _positive_int(current.get("tvdb_id"))
+        if current_tvdb is None:
+            result.changes["tvdb_id"] = tvdb_id
+        elif current_tvdb != tvdb_id:
+            result.notes.append(f"tvdb_mismatch:{current_tvdb}!={tvdb_id}")
 
     if media_type == "tv":
         result.seasons = _seasons(payload)

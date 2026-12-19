@@ -73,6 +73,8 @@ docker compose --profile updater up -d
 | `tmdb-alias-backfill` | Альтернативные названия TMDB | `03:40` |
 | `tmdb-links-pages` | Дополнительные страницы похожих/рекомендаций и заполнение отсутствующих `title_tmdb_links` | `11:00` |
 | `tmdb-collections` | Франшизы TMDB в `kp_collections` (`tmdb-collection-<id>`) | `12:30` |
+| `id-mappings-sync` | DINS/Wikidata → недостающие `tvdb_id`/`tvmaze_id` | `02:30` |
+| `anime-mappings-overlay` | animeApi/Kitsu/Trakt → пустые поля `anime_mappings` | `03:00` |
 | `tmdb-reconcile` | Проверка подозрительных TMDB ID | `10:00` |
 | `anime-metadata-worker` | Shikimori и MyAnimeList: ID и рейтинги | каждые 3600 секунд |
 | `episode-backfill` | Недостающие эпизоды | `07:00` |
@@ -118,7 +120,7 @@ workers:
 
 ## TMDB-обогащение
 
-`metadata-worker` обрабатывает длинный хвост каталога и периодически обновляет старые карточки. Он не заменяет ежедневный updater: свежие релизы и текущие сериалы остаются за `updater`. Версия метаданных 2 добавляет в очередь однократный проход для заполнения колонок TMDB из миграции 128 (компании, сети, языки, ключевые слова, создатели и ссылка на франшизу). `tmdb-collections` затем забирает детали найденных франшиз и сохраняет их страницы в `kp_collections`; `tmdb-links-pages` дополнительно заполняет отсутствующие строки `title_tmdb_links` для популярных тайтлов (до `TMDB_LINKS_MISSING_LIMIT` за запуск).
+`metadata-worker` обрабатывает длинный хвост каталога и периодически обновляет старые карточки. Он не заменяет ежедневный updater: свежие релизы и текущие сериалы остаются за `updater`. Версия метаданных 3 добавляет в очередь однократный проход для заполнения колонок TMDB из миграций 128–129 (компании, сети, языки, ключевые слова, создатели, ссылка на франшизу, `tvdb_id` из `external_ids` и локализованный `tmdb_artwork`). `tmdb-collections` затем забирает детали найденных франшиз и сохраняет их страницы в `kp_collections`; `tmdb-links-pages` дополнительно заполняет отсутствующие строки `title_tmdb_links` для популярных тайтлов (до `TMDB_LINKS_MISSING_LIMIT` за запуск).
 
 Основные параметры:
 
@@ -126,7 +128,7 @@ workers:
 METADATA_WORKER_BATCH=30000
 METADATA_WORKER_CONCURRENCY=8
 METADATA_WORKER_RPS=20
-METADATA_WORKER_VERSION=2
+METADATA_WORKER_VERSION=3
 METADATA_WORKER_REFRESH_DAYS=90
 METADATA_WORKER_NOT_FOUND_DAYS=180
 METADATA_WORKER_RUN_AT=06:00,18:00
@@ -140,6 +142,67 @@ TMDB_COLLECTION_CACHE_TTL_SECONDS=21600
 ```
 
 Воркер не перезаписывает непустые значения пустыми и сохраняет только проверенные изменения.
+
+### ID-маппинг: `id-mappings-sync`
+
+Воркер `id-mappings-sync` (`scripts/id_mappings_sync.py`) раз в сутки скачивает:
+
+- DINS-маппинги (`tv_mappings.csv`, `movie_mappings.csv`);
+- Wikidata-Fetcher (`tv_mappings.csv`, только сериалы).
+
+Файлы кэшируются в `api_response_cache` (namespace `id-mapping-source`) вместе с `ETag`/`Last-Modified`; при `304` или временной недоступности используется последний валидный файл. CSV валидируется до записи, DINS считается основным источником для фильмов и сериалов, Wikidata используется только для сериалов и заполняет лишь пустые `tvdb_id`/`tvmaze_id`; конфликтующие/неоднозначные строки (включая расхождение TMDB/IMDb и конфликт с уже сохранённым TVDB/TVmaze) отклоняются и учитываются в `conflicting_matches`; при расхождении DINS и Wikidata спорное поле `tvdb_id`/`tvmaze_id` не попадает в итог ни из одного источника и считается в `quarantined_tvdb`/`quarantined_tvmaze`. В БД обновляются только пустые `titles.tvdb_id`/`tvmaze_id`; уже заполненные значения и строки с противоречиями не меняются. При ошибке загрузки или разбора без валидного кэша источник получает состояние `error`. Запуск можно выполнить вручную:
+
+```bash
+docker compose --profile updater run --rm --no-deps id-mappings-sync --once --dry-run
+docker compose --profile updater run --rm --no-deps id-mappings-sync --once
+```
+
+В `config/kino.yml` для воркера доступны `enabled`, `schedule`, `timeout`, `max_bytes`, `retries` и `cache_ttl_days`.
+
+Параметры:
+
+```dotenv
+ID_MAPPINGS_DINS_BASE_URL=https://raw.githubusercontent.com/0xConstant1/dins-mappings/main
+ID_MAPPINGS_WIKIDATA_BASE_URL=https://raw.githubusercontent.com/0xConstant1/Wikidata-Fetcher/refs/heads/main/data
+ID_MAPPINGS_SYNC_TIMEOUT_SECONDS=20
+ID_MAPPINGS_SYNC_MAX_BYTES=20000000
+ID_MAPPINGS_SYNC_RETRIES=4
+ID_MAPPINGS_SYNC_RUN_AT=02:30
+ID_MAPPINGS_SYNC_TIMEZONE=Europe/Minsk
+ID_MAPPINGS_CACHE_TTL_DAYS=30
+```
+
+Результат (число строк, обновлений, конфликтов и HTTP-статистика) пишется в `scheduled_job_runs.details` под именем `id-mappings-sync`.
+
+### Аниме-оверлеи: `anime-mappings-overlay`
+
+Воркер `anime-mappings-overlay` (`scripts/anime_mappings_overlay.py`) раз в сутки сверяет существующие строки `anime_mappings` с:
+
+- `animeApi` TSV (AniDB/AniList/Kitsu/MAL/TMDB/TVDB/IMDb);
+- Kitsu→IMDb (`stremio-kitsu-anime`);
+- Trakt anime movies (`movies_ex.json`).
+
+Он заполняет только пустые `anidb_id`, `anilist_id`, `kitsu_id`, `tvdb_id`; при совпадении с несколькими строками, несовпадении типа TMDB (`movie`/`tv`) или противоречии любого общего идентификатора строка пропускается и учитывается в конфликтах. Исходные `mal_id`/`tmdb_id` строк не меняются; новые строки воркер не создаёт. Источники кэшируются в `api_response_cache` (namespace `anime-mapping-source`) с ETag/Last-Modified; при ошибке загрузки или разбора используется последний успешный файл, а повреждённый ответ не перезаписывает кэш. В `config/kino.yml` доступны те же поля воркера: `enabled`, `schedule`, `timeout`, `max_bytes`, `retries` и `cache_ttl_days`.
+
+Параметры:
+
+```dotenv
+ANIME_OVERLAY_API_URL=https://raw.githubusercontent.com/nattadasu/animeApi/refs/heads/v3/database/animeapi.tsv
+ANIME_OVERLAY_KITSU_URL=https://raw.githubusercontent.com/TheBeastLT/stremio-kitsu-anime/master/static/data/imdb_mapping.json
+ANIME_OVERLAY_TRAKT_URL=https://github.com/rensetsu/db.trakt.extended-anitrakt/releases/download/latest/movies_ex.json
+ANIME_OVERLAY_TIMEOUT_SECONDS=20
+ANIME_OVERLAY_MAX_BYTES=20000000
+ANIME_OVERLAY_RETRIES=4
+ANIME_OVERLAY_SYNC_RUN_AT=03:00
+ANIME_OVERLAY_SYNC_TIMEZONE=Europe/Minsk
+ANIME_OVERLAY_CACHE_TTL_DAYS=30
+```
+
+Статистика источников/конфликтов пишется в `scheduled_job_runs.details` под именем `anime-mappings-overlay`.
+
+### Общий HTTP-клиент воркеров
+
+`scripts/http_client.py` задаёт единые правила для внешних загрузок: таймауты, лимит размера ответа, ретраи только для сетевых ошибок/429/5xx, разбор `Retry-After` (секунды и HTTP-дата), jitter-backoff, отсутствие ретраев для 400/401/403/404/422, опциональный прокси и минимальный интервал между запросами. Клиент возвращает статистику `requests/attempts/retries/status_counts/transport_errors` для диагностики. Более подробно — в [Архитектура](architecture.md).
 
 ## Кинопоиск
 

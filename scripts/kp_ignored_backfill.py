@@ -234,7 +234,7 @@ async def run(args: argparse.Namespace) -> int:
                 )
                 await apply_kp_media(pool, row, details)
                 await pool.execute(
-                    "DELETE FROM api_response_cache WHERE namespace='title' AND cache_key LIKE $1",
+                    "DELETE FROM api_response_cache WHERE (namespace='title' OR namespace LIKE 'title@e%') AND cache_key LIKE $1",
                     f"title:{row['media_type']}:{row['id']}:%",
                 )
                 emit({**item, "action": "filled"})

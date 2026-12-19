@@ -118,7 +118,7 @@ async def merge_one(pool: asyncpg.Pool, positive: Dict[str, Any], negative: Dict
                         raise MergeConflict("positive_lost_kp")
                     for cache_id in (positive["id"], negative["id"]):
                         await conn.execute(
-                            "DELETE FROM api_response_cache WHERE namespace='title' AND cache_key LIKE $1",
+                            "DELETE FROM api_response_cache WHERE (namespace='title' OR namespace LIKE 'title@e%') AND cache_key LIKE $1",
                             f"title:{positive['media_type']}:{cache_id}:%",
                         )
         except MergeConflict as error:

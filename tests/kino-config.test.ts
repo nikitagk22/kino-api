@@ -32,13 +32,14 @@ function write(name: string, content: string): string {
 describe("kino config", () => {
   it("maps structured values to environment names", () => {
     const { applied } = buildKinoConfigEnv({
-      app: { public_url: "https://config.example", api: { rate_limit_per_second: 12, keys: ["a", "b"] } },
+      app: { public_url: "https://config.example", api: { rate_limit_per_second: 12, keys: ["a", "b"], cache_epoch: 7 } },
       database: { host: "db", port: 5432, user: "postgres", password: "p@ss", name: "movies" },
       providers: { kinopoisk: { api_key: "kp" } },
       env: { CUSTOM_SETTING: 42 },
     });
     expect(applied.PUBLIC_BASE_URL).toBe("https://config.example");
     expect(applied.API_RATE_LIMIT_PER_SECOND).toBe("12");
+    expect(applied.CACHE_EPOCH).toBe("7");
     expect(applied.API_KEYS).toBe("a,b");
     expect(applied.KP_API_KEY).toBe("kp");
     expect(applied.CUSTOM_SETTING).toBe("42");
@@ -112,6 +113,7 @@ describe("kino config", () => {
     expect(applied.API_KEYS).toBe("test-key");
     expect(applied.KP_API_KEY).toBeDefined();
     expect(applied.CATALOG_SYNC_SERVER_ENABLED).toBe("false");
+    expect(applied.CACHE_EPOCH).toBe("1");
   });
 
   it("provides safe defaults for missing settings", () => {

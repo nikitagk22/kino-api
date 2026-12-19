@@ -123,6 +123,8 @@ docker compose config >/dev/null && echo OK
 | `TELEGRAM_BOT_TOKEN` | Токен бота |
 | `TMDB_API_KEY`, `KP_API_KEY`, `OMDB_API_KEY`, `INTRODB_API_KEYS` | Ключи провайдеров |
 
+Для новых воркеров `id-mappings-sync` и `anime-mappings-overlay` нужен доступ к GitHub raw/release URL (или прокси через ваш HTTP-слой/сеть); ключи провайдеров им не требуются. Миграция `129` добавляет `titles.tvdb_id`, `titles.tvmaze_id`, `titles.tmdb_artwork` и `scheduled_job_runs.details`. Она additive и, как `128`, скрыта из legacy-манифеста catalog-sync: старые цели без неё продолжают импортировать известные колонки, но перед запуском нового API/воркеров на узле применяйте миграцию (релизный образ делает это при старте). После включения новых воркеров проверьте `scheduled_job_runs.details` и `GET /api/v1/stats`/`/openapi.json`.
+
 Сгенерируйте мастер-ключ и пароль:
 
 ```bash

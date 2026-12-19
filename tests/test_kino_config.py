@@ -314,6 +314,15 @@ workers:
         self.assertEqual(missing, [])
         errors, _ = validate_config(config, JOBS)
         self.assertEqual(errors, [])
+        self.assertEqual(config.service_env().get("CACHE_EPOCH"), "1")
+        idm = worker_state(config, JOBS["id-mappings-sync"])
+        self.assertTrue(idm["enabled"])
+        self.assertEqual(idm["env"]["ID_MAPPINGS_SYNC_RUN_AT"], "02:30")
+        self.assertEqual(idm["env"]["ID_MAPPINGS_CACHE_TTL_DAYS"], "30")
+        anime = worker_state(config, JOBS["anime-mappings-overlay"])
+        self.assertTrue(anime["enabled"])
+        self.assertEqual(anime["env"]["ANIME_OVERLAY_SYNC_RUN_AT"], "03:00")
+        self.assertEqual(anime["env"]["ANIME_OVERLAY_CACHE_TTL_DAYS"], "30")
 
     def test_load_into_env_uses_config(self) -> None:
         self.write(

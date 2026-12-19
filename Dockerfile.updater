@@ -16,6 +16,11 @@ COPY scripts/mapping_validation.py ./scripts/mapping_validation.py
 COPY scripts/image_validation.py ./scripts/image_validation.py
 COPY scripts/omdb_season.py ./scripts/omdb_season.py
 COPY scripts/metadata_enrichment.py ./scripts/metadata_enrichment.py
+COPY scripts/http_client.py ./scripts/http_client.py
+COPY scripts/id_mapping_data.py ./scripts/id_mapping_data.py
+COPY scripts/id_mappings_sync.py ./scripts/id_mappings_sync.py
+COPY scripts/anime_mapping_overlays.py ./scripts/anime_mapping_overlays.py
+COPY scripts/anime_mappings_overlay.py ./scripts/anime_mappings_overlay.py
 COPY scripts/metadata_worker.py ./scripts/metadata_worker.py
 COPY scripts/imdb_dataset.py ./scripts/imdb_dataset.py
 COPY scripts/imdb_dataset_worker.py ./scripts/imdb_dataset_worker.py
