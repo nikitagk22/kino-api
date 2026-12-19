@@ -330,6 +330,7 @@ class OptionalSync129Tests(unittest.TestCase):
         import catalog_sync_worker as sync
 
         self.assertIn("129", sync.OPTIONAL_MIGRATIONS)
+        self.assertIn("130", sync.OPTIONAL_MIGRATIONS)
         for column in ("tvdb_id", "tvmaze_id", "tmdb_artwork"):
             self.assertIn(column, sync.OPTIONAL_SYNC_COLUMNS["titles"])
         old_cols = [
@@ -343,7 +344,12 @@ class OptionalSync129Tests(unittest.TestCase):
         ]
         old_meta = {"titles": {"columns": old_cols, "primary_key": ["id", "media_type"], "dependencies": set()}}
         new_meta = {"titles": {"columns": new_cols, "primary_key": ["id", "media_type"], "dependencies": set()}}
-        migrations = ["127_drop_users_is_admin.sql", "128_tmdb_collections_metadata.sql", "129_external_ids_and_artwork.sql"]
+        migrations = [
+            "127_drop_users_is_admin.sql",
+            "128_tmdb_collections_metadata.sql",
+            "129_external_ids_and_artwork.sql",
+            "130_cache_namespace_primary_key.sql",
+        ]
         old_snapshot = sync.schema_snapshot(old_meta, ["127_drop_users_is_admin.sql"])
         new_snapshot = sync.schema_snapshot(new_meta, migrations)
         self.assertEqual(new_snapshot, old_snapshot)
