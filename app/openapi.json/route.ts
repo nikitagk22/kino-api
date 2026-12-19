@@ -26,14 +26,14 @@ function bodySchema(endpointId: string): Record<string, unknown> {
           properties: {
             source: {
               type: "string",
-              enum: ["tmdb", "kinopoisk", "imdb", "shikimori", "myanimelist", "tvdb", "anidb", "anilist"],
+              enum: ["tmdb", "kinopoisk", "imdb", "shikimori", "myanimelist", "tvdb", "tvmaze", "anidb", "anilist"],
               description: "Система идентификаторов.",
             },
             id: { type: "string", description: "Внешний ID (числовой, для IMDb — формат tt..., для Кинопоиска допускается префикс kp)." },
             type: {
               type: "string",
               enum: ["movie", "tv"],
-              description: "Тип контента. Обязателен только для source=tmdb; для Kinopoisk, IMDb, Shikimori, MyAnimeList, TVDB, AniDB и AniList его можно не передавать.",
+              description: "Тип контента. Обязателен только для source=tmdb; для Kinopoisk, IMDb, Shikimori, MyAnimeList, TVDB, TVMaze, AniDB и AniList его можно не передавать.",
             },
           },
         },

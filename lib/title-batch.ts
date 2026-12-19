@@ -1,6 +1,6 @@
 import type { MediaType } from "./types";
 
-export type DirectBatchSource = "tmdb" | "kinopoisk" | "imdb" | "shikimori" | "myanimelist";
+export type DirectBatchSource = "tmdb" | "kinopoisk" | "imdb" | "shikimori" | "myanimelist" | "tvdb" | "tvmaze";
 
 export interface DirectBatchItem {
   index: number;
@@ -20,9 +20,11 @@ const SOURCE_COLUMNS: Record<DirectBatchSource, string> = {
   imdb: "i.imdb_id",
   shikimori: "i.shikimori_id",
   myanimelist: "i.myanimelist_id",
+  tvdb: "i.tvdb_id",
+  tvmaze: "i.tvmaze_id",
 };
 
-const NUMERIC_SOURCES = new Set<DirectBatchSource>(["tmdb", "kinopoisk", "shikimori", "myanimelist"]);
+const NUMERIC_SOURCES = new Set<DirectBatchSource>(["tmdb", "kinopoisk", "shikimori", "myanimelist", "tvdb", "tvmaze"]);
 
 /**
  * Resolve the common external identifiers in one query instead of one query
@@ -42,11 +44,12 @@ export function buildDirectBatchQuery(items: readonly DirectBatchItem[]): Direct
     const idExpression = NUMERIC_SOURCES.has(source)
       ? `inp.raw_id::bigint`
       : `inp.raw_id`;
+    const tvOnly = source === "tvmaze" ? " AND i.media_type = 'tv'" : "";
     return `SELECT inp.idx, i.id, i.media_type, i.imdb_id, i.popularity
       FROM input inp
       JOIN titles i
         ON ${SOURCE_COLUMNS[source]} = ${idExpression}
-       AND (inp.media_type IS NULL OR i.media_type = inp.media_type)
+       AND (inp.media_type IS NULL OR i.media_type = inp.media_type)${tvOnly}
       WHERE inp.source = '${source}' AND i.tmdb_status <> 'failed'`;
   });
 

@@ -94,7 +94,7 @@ workers:
     enabled: false
   metadata-worker:
     enabled: true
-    version: 2
+    version: 3
   tmdb-links-pages:
     enabled: true
     schedule: "11:00"
@@ -106,6 +106,20 @@ workers:
     limit: 5000
     rps: 10
     recheck_days: 30
+  id-mappings-sync:
+    enabled: true
+    schedule: "02:30"
+    timeout: 20
+    max_bytes: 20000000
+    retries: 4
+    cache_ttl_days: 30
+  anime-mappings-overlay:
+    enabled: true
+    schedule: "03:00"
+    timeout: 20
+    max_bytes: 20000000
+    retries: 4
+    cache_ttl_days: 30
   catalog-sync-import:
     enabled: true
     every: 60m
@@ -238,6 +252,24 @@ DISABLE_API_AUTH=false
 | `TMDB_LINKS_MISSING_LIMIT` | Сколько отсутствующих `title_tmdb_links` добирать за запуск (по умолчанию `5000`) |
 | `TMDB_LINKS_BACKFILL_MISSING` | Добирать отсутствующие TMDB-связи для популярных тайтлов (по умолчанию `true`) |
 | `TMDB_COLLECTION_CACHE_TTL_SECONDS` | TTL ленивого кэша динамических списков TMDB в `api_response_cache` (по умолчанию `21600`) |
+| `ID_MAPPINGS_DINS_BASE_URL` | Базовый URL DINS-маппингов (`tv_mappings.csv`, `movie_mappings.csv`) |
+| `ID_MAPPINGS_WIKIDATA_BASE_URL` | Базовый URL Wikidata-Fetcher маппингов (используется только `tv_mappings.csv`) |
+| `ID_MAPPINGS_SYNC_TIMEOUT_SECONDS` | Таймаут запроса датасета ID-маппинга (`20`) |
+| `ID_MAPPINGS_SYNC_MAX_BYTES` | Максимальный размер файла ID-маппинга (`20000000`) |
+| `ID_MAPPINGS_SYNC_RETRIES` | Число попыток загрузки ID-маппинга (`4`) |
+| `ID_MAPPINGS_SYNC_RUN_AT` | Время запуска `id-mappings-sync` (`02:30`) |
+| `ID_MAPPINGS_SYNC_TIMEZONE` | Часовой пояс `id-mappings-sync` (`Europe/Minsk`) |
+| `ID_MAPPINGS_CACHE_TTL_DAYS` | Срок хранения кэша загруженных ID-датасетов (`30`) |
+| `ANIME_OVERLAY_API_URL` | URL animeApi TSV для `anime-mappings-overlay` |
+| `ANIME_OVERLAY_KITSU_URL` | URL Kitsu→IMDb JSON |
+| `ANIME_OVERLAY_TRAKT_URL` | URL Trakt anime movies JSON |
+| `ANIME_OVERLAY_TIMEOUT_SECONDS` | Таймаут загрузки аниме-оверлея (`20`) |
+| `ANIME_OVERLAY_MAX_BYTES` | Максимальный размер файла аниме-оверлея (`20000000`) |
+| `ANIME_OVERLAY_RETRIES` | Число попыток загрузки аниме-оверлея (`4`) |
+| `ANIME_OVERLAY_SYNC_RUN_AT` | Время запуска `anime-mappings-overlay` (`03:00`) |
+| `ANIME_OVERLAY_SYNC_TIMEZONE` | Часовой пояс `anime-mappings-overlay` (`Europe/Minsk`) |
+| `ANIME_OVERLAY_CACHE_TTL_DAYS` | Срок хранения кэша аниме-датасетов (`30`) |
+| `CACHE_EPOCH` | Версия namespace общего кеша `api_response_cache` (по умолчанию `1`; в `kino.yml` — `app.api.cache_epoch`) |
 | `TMDB_COLLECTIONS_LIMIT` | Лимит коллекций TMDB за запуск `tmdb-collections` (по умолчанию `5000`) |
 | `TMDB_COLLECTIONS_RPS` | Лимит запросов TMDB для `tmdb-collections` (по умолчанию `10`) |
 | `TMDB_COLLECTIONS_RECHECK_DAYS` | Через сколько дней перепроверять сохранённые франшизы (по умолчанию `30`) |
@@ -279,9 +311,12 @@ DISABLE_API_AUTH=false
 | `UPDATER_TIMEZONE` | `Europe/Minsk` | Часовой пояс ежедневного обновления |
 | `UPDATER_RUN_AT` | `00:00` | Время запуска |
 | `UPDATER_RETRY_MINUTES` | `15` | Интервал повтора |
+| `METADATA_WORKER_VERSION` | `3` | Версия метаданных для однократного добора новых полей |
 | `METADATA_WORKER_RUN_AT` | `06:00,18:00` | Запуск TMDB-обогащения |
 | `TMDB_LINKS_RUN_AT` | `11:00` | Дополнительные страницы и backfill `title_tmdb_links` |
 | `TMDB_COLLECTIONS_RUN_AT` | `12:30` | Синхронизация франшиз TMDB в `kp_collections` |
+| `ID_MAPPINGS_SYNC_RUN_AT` | `02:30` | Заполнение TVDB/TVmaze ID из DINS/Wikidata |
+| `ANIME_OVERLAY_SYNC_RUN_AT` | `03:00` | Оверлеи аниме-маппингов animeApi/Kitsu/Trakt |
 | `KP_DESCRIPTION_RUN_AT` | `09:00` | Русские описания Кинопоиска |
 | `KP_AUDIT_RUN_AT` | `04:00` | Аудит Кинопоиска |
 | `KP_RICH_RUN_AT` | `05:30` | Расширенные данные Кинопоиска |

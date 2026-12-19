@@ -202,7 +202,7 @@ class OptionalSyncCompatibilityTests(unittest.TestCase):
             new, ["titles"],
         )
 
-    def test_upsert_skips_optional_columns_when_a_batch_does_not_have_them(self):
+    def test_upsert_skips_optional_columns_only_when_no_row_has_them(self):
         meta = self.meta(True)["titles"]
         old_row = {"id": 603, "media_type": "movie", "title_ru": "Матрица"}
         new_row = {**old_row, "tmdb_collection": {"id": 10}}
@@ -211,7 +211,8 @@ class OptionalSyncCompatibilityTests(unittest.TestCase):
         self.assertNotIn('"tmdb_collection"', old_sql)
         self.assertIn('"tmdb_collection"', new_sql)
         mixed_sql, _ = sync.build_upsert(meta, "titles", [old_row, new_row], frozenset(), "source_wins")
-        self.assertNotIn('"tmdb_collection"', mixed_sql)
+        self.assertIn('"tmdb_collection"', mixed_sql)
+        self.assertIn('COALESCE(EXCLUDED."tmdb_collection", t."tmdb_collection")', mixed_sql)
 
 
 if __name__ == "__main__":

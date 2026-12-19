@@ -240,6 +240,7 @@ ENV_MAP: dict[str, str] = {
     "app.api.lazy_cache_enabled": "LAZY_CACHE_ENABLED",
     "app.api.lazy_cache_timeout_ms": "LAZY_CACHE_TIMEOUT_MS",
     "app.api.lazy_enrich_timeout_ms": "LAZY_ENRICH_TIMEOUT_MS",
+    "app.api.cache_epoch": "CACHE_EPOCH",
     # database
     "database.host": "DB_HOST",
     "database.port": "DB_PORT",

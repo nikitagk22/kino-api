@@ -89,6 +89,23 @@ export interface TitleRow {
   original_language?: string | null;
   keywords?: Array<{ id: number; name: string }> | null;
   creators?: Array<{ id: number; name: string; profile?: string }> | null;
+  tvdb_id?: number | null;
+  tvmaze_id?: number | null;
+  tmdb_artwork?: TmdbArtwork | null;
+}
+
+export interface TmdbArtworkItem {
+  url: string;
+  language?: string | null;
+  votes?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface TmdbArtwork {
+  posters?: TmdbArtworkItem[];
+  backdrops?: TmdbArtworkItem[];
+  logos?: TmdbArtworkItem[];
 }
 
 const ASCII_TITLE_RE = /^[\x20-\x7E]+$/;
@@ -157,13 +174,61 @@ function actualImdbId(value: string | null): string | null {
  * both bare file paths and already-expanded `image.tmdb.org` URLs over time,
  * so accept both instead of concatenating a second origin onto a full URL.
  */
-function tmdbPosterVariant(value: string | null, size: "w342" | "original"): string | null {
+function tmdbImageVariant(value: string | null | undefined, size: string): string | null {
   const text = value?.trim() || null;
   if (!text) return null;
   if (/^https?:\/\//i.test(text)) {
     return text.replace(/\/t\/p\/[^/]+\//i, `/t/p/${size}/`);
   }
   return `https://image.tmdb.org/t/p/${size}${text.startsWith("/") ? text : `/${text}`}`;
+}
+
+function tmdbPosterVariant(
+  value: string | null | undefined,
+  size: "w342" | "w600_and_h900_bestv2" | "original",
+): string | null {
+  return tmdbImageVariant(value, size);
+}
+
+function positiveId(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Pick artwork matching the request locale with a language fallback chain:
+ * requested language -> English -> original language -> neutral -> any.
+ * Within one language, the highest TMDB vote_average wins, matching the
+ * artwork selection strategy used by mature metadata aggregators.
+ */
+function pickLocalizedArtwork(
+  items: TmdbArtworkItem[] | null | undefined,
+  locale: RequestLocale | null,
+  originalLanguage?: string | null,
+): string | null {
+  if (!locale || !Array.isArray(items) || items.length === 0) return null;
+  const wanted = [
+    locale.language.toLowerCase(),
+    "en",
+    originalLanguage?.trim().toLowerCase() || null,
+    null,
+  ];
+  for (const language of wanted) {
+    const candidates = items.filter((item) => {
+      const itemLanguage = item?.language?.trim().toLowerCase() || null;
+      if (language === null) return itemLanguage === null || itemLanguage === "xx";
+      return itemLanguage === language;
+    });
+    const best = candidates
+      .filter((item) => typeof item?.url === "string" && item.url.trim())
+      .sort((left, right) => (right.votes ?? 0) - (left.votes ?? 0) || left.url.localeCompare(right.url))[0];
+    if (best) return best.url;
+  }
+  const any = items
+    .filter((item) => typeof item?.url === "string" && item.url.trim())
+    .sort((left, right) => (right.votes ?? 0) - (left.votes ?? 0) || left.url.localeCompare(right.url))[0];
+  return any?.url ?? null;
 }
 
 function rating(value: number | null, votes: number | null) {
@@ -313,8 +378,28 @@ export function titleResource(row: TitleRow, include: Set<string> = new Set(), l
     ? { value: row.rating_good_review, votes: row.rating_good_review_votes ?? 0, scale: 100 }
     : null;
 
+  const tvdbId = positiveId(row.tvdb_id);
+  const tvmazeId = positiveId(row.tvmaze_id);
+  const artwork = row.tmdb_artwork && typeof row.tmdb_artwork === "object"
+    ? row.tmdb_artwork
+    : null;
+  const localizedPoster = pickLocalizedArtwork(artwork?.posters, locale, row.original_language);
+  const localizedBackdrop = pickLocalizedArtwork(artwork?.backdrops, locale, row.original_language);
+  const tmdbLogoSource = pickLocalizedArtwork(artwork?.logos, locale, row.original_language)
+    ?? artwork?.logos?.find((item) => typeof item?.url === "string" && item.url.trim())?.url
+    ?? null;
+  const posterSource = localizedPoster ?? row.tmdb_poster_path;
+  const backdropSource = localizedBackdrop ?? row.tmdb_backdrop_path;
   const base = {
-    id: { tmdb: row.id > 0 ? row.id : null, kinopoisk: kpId, imdb: actualImdbId(row.imdb_id), shikimori: row.shikimori_id, myAnimeList: row.myanimelist_id },
+    id: {
+      tmdb: row.id > 0 ? row.id : null,
+      kinopoisk: kpId,
+      imdb: actualImdbId(row.imdb_id),
+      shikimori: row.shikimori_id,
+      myAnimeList: row.myanimelist_id,
+      ...(tvdbId !== null ? { tvdb: tvdbId } : {}),
+      ...(tvmazeId !== null ? { tvmaze: tvmazeId } : {}),
+    },
     type: row.media_type,
     title,
     ...(description ? { description } : {}),
@@ -348,12 +433,16 @@ export function titleResource(row: TitleRow, include: Set<string> = new Set(), l
       omdb: row.omdb_ratings ?? [],
     },
     images: {
-      poster: row.tmdb_poster_path ?? row.apbugall_poster_path ?? kpTextImage("poster"),
-      posterW342: tmdbPosterVariant(row.tmdb_poster_path, "w342"),
-      posterOriginal: tmdbPosterVariant(row.tmdb_poster_path, "original"),
-      backdrop: row.tmdb_backdrop_path,
+      poster: localizedPoster ?? row.tmdb_poster_path ?? row.apbugall_poster_path ?? kpTextImage("poster"),
+      posterW342: tmdbPosterVariant(posterSource, "w342"),
+      posterW600: tmdbPosterVariant(posterSource, "w600_and_h900_bestv2"),
+      posterOriginal: tmdbPosterVariant(posterSource, "original"),
+      backdrop: localizedBackdrop ?? row.tmdb_backdrop_path,
+      backdropW1280: tmdbImageVariant(backdropSource, "w1280"),
       cover: kpAvailable ? (row.cover_url ?? kpTextImage("cover")) : null,
       logo: kpAvailable ? (row.logo_url ?? kpTextImage("logo")) : null,
+      tmdbLogo: tmdbLogoSource,
+      tmdbLogoW500: tmdbImageVariant(tmdbLogoSource, "w500"),
       posters: row.tmdb_posters ?? [],
       backdrops: row.tmdb_backdrops ?? [],
       kinopoisk: kpImages,

@@ -17,6 +17,36 @@ describe("API catalog and OpenAPI", () => {
     expect(new Set(endpoints.map((endpoint) => `${endpoint.method} ${endpoint.path}`)).size).toBe(endpoints.length);
   });
 
+  it("contains only public API documentation without technical implementation details", async () => {
+    const document = await GET().json();
+    expect(document.paths["/api/v1/catalog-sync/version"]).toBeUndefined();
+    expect(document.paths["/api/v1/catalog-sync/manifest.json"]).toBeUndefined();
+    expect(document.paths["/api/v1/catalog-sync/files/{name}"]).toBeUndefined();
+    const serialized = JSON.stringify(document);
+    for (const forbidden of [
+      "catalog-sync",
+      "kp_collections",
+      "api_response_cache",
+      "schema_hash",
+      "X-Sync-Key",
+      "CATALOG_SYNC",
+      "export-dir",
+      "symlink",
+      "export_seq",
+      "prev_seq",
+      "personResource",
+      "aggregate_credits",
+      "DATABASE_URL",
+      "PostgreSQL",
+      "миграц",
+      "в БД",
+      "кэшируется",
+      "кешируется",
+    ]) {
+      expect(serialized, forbidden).not.toContain(forbidden);
+    }
+  });
+
   it("documents every path placeholder as a required path parameter", () => {
     for (const endpoint of endpoints) {
       const placeholders = [...endpoint.path.matchAll(/\{([^}]+)\}/g)].map((match) => match[1]).sort();
@@ -55,7 +85,7 @@ describe("API catalog and OpenAPI", () => {
     expect(sourceParam.example).toBe("kinopoisk");
     expect(sourceParam.description).toContain('meta.source="tmdb"');
     expect(sourceParam.description).toContain('meta.source="kinopoisk"');
-    expect(operation.description).toContain("personResource");
+    expect(operation.description).not.toContain("personResource");
     expect(responseExample(operation).meta.source).toBe("kinopoisk");
     const person = document.paths["/api/v1/people/{id}"].get;
     expect(responseExample(person).meta).toEqual({ source: "tmdb" });

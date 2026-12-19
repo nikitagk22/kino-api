@@ -46,6 +46,7 @@ app:
     lazy_cache_enabled: false
     lazy_cache_timeout_ms: 15000
     lazy_enrich_timeout_ms: 2000
+    cache_epoch: 1
 
 telegram:
   bot_username: "${TELEGRAM_BOT_USERNAME:-}"
@@ -226,7 +227,7 @@ workers:
     batch: 30000
     concurrency: 8
     rps: 20
-    version: 2
+    version: 3
     refresh_days: 90
     not_found_days: 180
     cast_limit: 40
@@ -333,6 +334,29 @@ workers:
     limit: 5000
     rps: 10
     recheck_days: 30
+
+  id-mappings-sync:
+    enabled: true
+    schedule: "02:30"
+    timeout: 20
+    max_bytes: 20000000
+    retries: 4
+    cache_ttl_days: 30
+    env:
+      ID_MAPPINGS_DINS_BASE_URL: "https://raw.githubusercontent.com/0xConstant1/dins-mappings/main"
+      ID_MAPPINGS_WIKIDATA_BASE_URL: "https://raw.githubusercontent.com/0xConstant1/Wikidata-Fetcher/refs/heads/main/data"
+
+  anime-mappings-overlay:
+    enabled: true
+    schedule: "03:00"
+    timeout: 20
+    max_bytes: 20000000
+    retries: 4
+    cache_ttl_days: 30
+    env:
+      ANIME_OVERLAY_API_URL: "https://raw.githubusercontent.com/nattadasu/animeApi/refs/heads/v3/database/animeapi.tsv"
+      ANIME_OVERLAY_KITSU_URL: "https://raw.githubusercontent.com/TheBeastLT/stremio-kitsu-anime/master/static/data/imdb_mapping.json"
+      ANIME_OVERLAY_TRAKT_URL: "https://github.com/rensetsu/db.trakt.extended-anitrakt/releases/download/latest/movies_ex.json"
 
   alloha-kp-fallback:
     enabled: true

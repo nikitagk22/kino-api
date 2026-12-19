@@ -73,7 +73,7 @@ DATA_UNRELATED_MIGRATIONS = frozenset({"124", "127"})
 # schema.  Targets that have not applied the migration keep validating and
 # importing the old table shape; newer targets accept payloads both with and
 # without the optional keys and never null out local values from old files.
-OPTIONAL_MIGRATIONS = frozenset({"128"})
+OPTIONAL_MIGRATIONS = frozenset({"128", "129"})
 OPTIONAL_SYNC_COLUMNS: dict[str, frozenset[str]] = {
     "titles": frozenset({
         "tmdb_collection",
@@ -83,6 +83,9 @@ OPTIONAL_SYNC_COLUMNS: dict[str, frozenset[str]] = {
         "original_language",
         "keywords",
         "creators",
+        "tvdb_id",
+        "tvmaze_id",
+        "tmdb_artwork",
     }),
 }
 
@@ -752,12 +755,16 @@ def build_upsert(
 ) -> tuple[str, str]:
     columns = [column for column in meta["columns"] if not column["generated"]]
     optional = OPTIONAL_SYNC_COLUMNS.get(table, frozenset())
+    uniform_optional: set[str] = set()
     if optional and rows:
-        # Mixed exports can appear around a migration.  Only write an optional
-        # column when every row in this batch carries the key; old files then
-        # never overwrite newer target values with NULL.
+        # Mixed exports can appear around a migration.  Include an optional
+        # column when any row carries it; rows missing the key populate NULL.
         present = {
             name for name in optional
+            if any(name in row for row in rows)
+        }
+        uniform_optional = {
+            name for name in present
             if all(name in row for row in rows)
         }
         columns = [
@@ -780,9 +787,17 @@ def build_upsert(
         raise RuntimeError(f"newer_wins requires an updated_at column on {table}")
     conflict = f"ON CONFLICT ({', '.join(quote_ident(name) for name in primary_key)}) DO "
     if updates:
-        conflict += "UPDATE SET " + ", ".join(
-            f"{quote_ident(name)} = EXCLUDED.{quote_ident(name)}" for name in updates
-        )
+        assignments = []
+        for name in updates:
+            if name in optional and name not in uniform_optional:
+                # A legacy row without this optional key must not null out a
+                # newer target value; rows that carry the key still upsert it.
+                assignments.append(
+                    f"{quote_ident(name)} = COALESCE(EXCLUDED.{quote_ident(name)}, t.{quote_ident(name)})"
+                )
+            else:
+                assignments.append(f"{quote_ident(name)} = EXCLUDED.{quote_ident(name)}")
+        conflict += "UPDATE SET " + ", ".join(assignments)
         if policy == "newer_wins":
             conflict += (
                 ' WHERE EXCLUDED."updated_at" IS NOT NULL'

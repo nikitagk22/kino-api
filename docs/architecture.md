@@ -88,9 +88,17 @@ flowchart LR
 В проекте используется несколько уровней кеша:
 
 - in-process кеш Next.js для повторяющихся запросов;
-- общий кеш в PostgreSQL для карточек, подборок и рекомендаций;
+- общий кеш в PostgreSQL (`api_response_cache`) для карточек, подборок, рекомендаций и ленивых провайдеров;
 - nginx-кеш для статических файлов и подсказок поиска;
 - кеш ответов провайдеров и ленивого обогащения.
+
+Политика общего кеша:
+
+- namespace версионируется через `CACHE_EPOCH` (`namespace@eN`), поэтому смена формата ответа не требует ручной очистки всего кеша; инвалидация по `cache_key` остаётся совместимой;
+- запись получает TTL с разбросом ±10%, чтобы волна запросов не протухала одновременно;
+- `getCachedEndpoint` поддерживает stale-if-error, stale-while-revalidate, refresh-ahead (фоновое обновление у границы TTL) и отрицательное кеширование пустых/404-ответов (`negativeTtlSeconds`);
+- холодная загрузка схлопывается single-flight внутри процесса, а для дорогих внешних запросов — также через Postgres advisory lock между репликами (`sharedSingleflight`);
+- исходы кеша (`hit`, `miss`, `stale`, `negative`, `refresh`, `refreshError`, `staleError`, `error`, `write`) пишутся в `api_metrics_hourly` с `key_prefix=cache`; `write`/`negative` относятся к записи, `refresh*`/`staleError` — к фоновому обновлению и fallback.
 
 Кеши не входят в публичный дамп и не синхронизируются между узлами. После восстановления базы они заполняются по мере запросов.
 
@@ -105,6 +113,15 @@ API может дополнять карточку данными провайд
 - `provider_usage` и `provider_rate_limits` — учёт квот.
 
 Если провайдер недоступен или квота исчерпана, API возвращает уже сохранённые данные, а не ошибку.
+
+## HTTP-клиент провайдеров
+
+Серверные запросы к провайдерам идут через общий слой:
+
+- TypeScript `lib/provider-http.ts`: таймаут, лимит размера ответа, ретраи только для transport/429/5xx, разбор `Retry-After`, отсутствие ретраев для 400/401/403/404/422; URL с ключами не попадают в текст ошибок; длительность и статус пишутся в `api_metrics_hourly` (`key_prefix=provider`).
+- Python `scripts/http_client.py`: keep-alive, connect/read timeout, ограничение тела, `Retry-After` (секунды и HTTP-дата), jitter backoff, опциональный proxy/интервал, статистика запросов для `scheduled_job_runs.details`.
+
+Воркеры `id-mappings-sync` и `anime-mappings-overlay` используют Python-клиент для условных ETag-загрузок и сохраняют счётчики источников/конфликтов в `scheduled_job_runs.details`.
 
 ## Внешние зависимости
 

@@ -319,7 +319,7 @@ async def mark_conflict(pool: asyncpg.Pool, row: Dict[str, Any], reason: str) ->
 
 async def clear_cache(pool: asyncpg.Pool, media_type: str, tmdb_id: int) -> None:
     await pool.execute(
-        "DELETE FROM api_response_cache WHERE namespace='title' AND cache_key LIKE $1",
+        "DELETE FROM api_response_cache WHERE (namespace='title' OR namespace LIKE 'title@e%') AND cache_key LIKE $1",
         f"title:{media_type}:{tmdb_id}:%",
     )
 

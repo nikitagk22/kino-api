@@ -70,6 +70,19 @@ curl -s "$API_BASE/api/admin/ips" \
 
 `/api/admin/provider-usage` требует мастер-ключ. `/api/admin/ips` доступен по мастер-ключу или административной сессии. Веб-панель: `/account` (ключи) и `/admin/ips` (IP); доступ дают только `ADMIN_TELEGRAM_IDS`/`ADMIN_USERNAMES`.
 
+## Наблюдаемость маппинга, кеша и провайдеров
+
+- `id-mappings-sync` и `anime-mappings-overlay` записывают структурированные счётчики (источники, строки, конфликты, обновления, HTTP-статистика) в `scheduled_job_runs.details`: (колонка добавлена миграцией `129`; старые воркеры могут её не заполнять)
+  ```sql
+  SELECT job_name, run_date, status, details
+  FROM scheduled_job_runs
+  WHERE job_name IN ('id-mappings-sync', 'anime-mappings-overlay')
+  ORDER BY started_at DESC LIMIT 10;
+  ```
+- Кеш и внешние HTTP-вызовы пишутся в `api_metrics_hourly`: `key_prefix='cache'` с endpoint `cache:<namespace>:<hit|miss|stale|negative|refresh|write|staleError|refreshError|error>`; `key_prefix='provider'` с endpoint `provider:<provider>` (статус 0 — транспортная ошибка). `scripts/export-metrics.mjs` включает их в общую сводку.
+- `CACHE_EPOCH` меняет namespace общего кеша (`namespace@eN`) без ручной очистки; старые строки удаляются maintenance по `expires_at`.
+- У `id-mappings-sync`/`anime-mappings-overlay` при `304`/ошибке источника используется последний валидный файл из `api_response_cache`; при проблемах смотрите `details.sources.*.state` и `details.http`.
+
 ## Состояние базы
 
 Размер базы:

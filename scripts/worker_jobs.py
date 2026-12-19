@@ -191,6 +191,32 @@ JOBS: dict[str, dict[str, Any]] = {
             "min_popularity": "TMDB_LINKS_MIN_POPULARITY",
         },
     },
+    "id-mappings-sync": {
+        "script": "scripts/id_mappings_sync.py",
+        "args": ["--daemon"],
+        "run_at_env": "ID_MAPPINGS_SYNC_RUN_AT",
+        "timezone_env": "ID_MAPPINGS_SYNC_TIMEZONE",
+        "requires": [],
+        "options": {
+            "timeout": "ID_MAPPINGS_SYNC_TIMEOUT_SECONDS",
+            "max_bytes": "ID_MAPPINGS_SYNC_MAX_BYTES",
+            "retries": "ID_MAPPINGS_SYNC_RETRIES",
+            "cache_ttl_days": "ID_MAPPINGS_CACHE_TTL_DAYS",
+        },
+    },
+    "anime-mappings-overlay": {
+        "script": "scripts/anime_mappings_overlay.py",
+        "args": ["--daemon"],
+        "run_at_env": "ANIME_OVERLAY_SYNC_RUN_AT",
+        "timezone_env": "ANIME_OVERLAY_SYNC_TIMEZONE",
+        "requires": [],
+        "options": {
+            "timeout": "ANIME_OVERLAY_TIMEOUT_SECONDS",
+            "max_bytes": "ANIME_OVERLAY_MAX_BYTES",
+            "retries": "ANIME_OVERLAY_RETRIES",
+            "cache_ttl_days": "ANIME_OVERLAY_CACHE_TTL_DAYS",
+        },
+    },
     "tmdb-collections": {
         "script": "scripts/tmdb_collections_sync.py",
         "args": ["--daemon"],

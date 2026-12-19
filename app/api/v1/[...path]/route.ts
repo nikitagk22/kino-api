@@ -11,7 +11,7 @@ import { countryCodeForName, genreNamesForDb, labelLocale, localeKey, localizeCo
 import { decodeRecommendationCache, encodeRecommendationCache, isLegacyRecommendationCache, mergeCachedRecommendationResources, type CachedRecommendation } from "@/lib/recommendation-cache";
 import { buildRecommendationQuery } from "@/lib/recommendation-query";
 import { readSharedCache, readSharedCacheAny, withSharedSingleflight, writeSharedCache } from "@/lib/shared-cache";
-import { cachedEndpoint } from "@/lib/endpoint-cache";
+import { cachedEndpoint, getCachedEndpoint } from "@/lib/endpoint-cache";
 import { buildTitleSearchQuery } from "@/lib/title-search";
 import { buildDirectBatchQuery, directBatchId, isDirectBatchSource, type DirectBatchRow } from "@/lib/title-batch";
 import { countryFilterClause, minVotesClause, parseMinVotes } from "@/lib/title-filters";
@@ -23,6 +23,7 @@ import { parseView, projectPayload, viewKindForPath, viewSupportsInclude } from 
 import { applySync, syncAuthorized, syncManifest, syncSchema } from "@/lib/database-sync";
 import { catalogSyncAuthorized, catalogSyncFile, catalogSyncManifest, catalogSyncServerEnabled, catalogSyncVersion } from "@/lib/catalog-sync";
 import { extractKeyPrefix, normalizeEndpoint, recordApiMetric } from "@/lib/metrics";
+import { ProviderRequestError, providerRequest } from "@/lib/provider-http";
 
 export const dynamic = "force-dynamic";
 
@@ -45,7 +46,8 @@ const titleColumns = `i.id, i.media_type, i.title_ru, i.title_en, i.original_tit
   to_char(i.kp_premiere_bluray, 'YYYY-MM-DD') AS kp_premiere_bluray,
   i.kp_distributors, i.kp_details_checked_at, i.tmdb_release_dates,
   i.tmdb_collection, i.production_companies, i.networks, i.spoken_languages,
-  i.original_language, i.keywords, i.creators`;
+  i.original_language, i.keywords, i.creators,
+  i.tvdb_id, i.tvmaze_id, i.tmdb_artwork`;
 
 const RECOMMENDATION_SCORING = "genre+people+ratings+type+year+country+popularity";
 const richFamilies = new Set(["facts", "awards", "box-office", "premieres", "relations", "videos", "staff"]);
@@ -56,15 +58,16 @@ const CREDITS_ACTOR_LIMIT = 40;
 // never been fetched yet.
 const collectionFailureUntil = new Map<string, number>();
 
-type DirectIdentifierSource = "tmdb" | "kinopoisk" | "imdb" | "shikimori" | "myanimelist";
+type DirectIdentifierSource = "tmdb" | "kinopoisk" | "imdb" | "shikimori" | "myanimelist" | "tvdb" | "tvmaze";
 const identifierFields: Record<DirectIdentifierSource, string> = {
   tmdb: "i.id", kinopoisk: "i.kp_id", imdb: "i.imdb_id",
   shikimori: "i.shikimori_id", myanimelist: "i.myanimelist_id",
+  tvdb: "i.tvdb_id", tvmaze: "i.tvmaze_id",
 };
 
-type IdentifierSource = DirectIdentifierSource | "tvdb" | "anidb" | "anilist";
+type IdentifierSource = DirectIdentifierSource | "anidb" | "anilist";
 const allIdentifierSources = new Set<string>([
-  "tmdb", "kinopoisk", "imdb", "shikimori", "myanimelist", "tvdb", "anidb", "anilist",
+  "tmdb", "kinopoisk", "imdb", "shikimori", "myanimelist", "tvdb", "tvmaze", "anidb", "anilist",
 ]);
 
 function identifierSource(value: string): IdentifierSource | null {
@@ -78,15 +81,17 @@ async function resolveTitle(source: IdentifierSource, rawId: string, requestedTy
   if (!numericId) return null;
   const type = requestedType ? mediaType(requestedType) : null;
   if (source === "tmdb" && !type) return null;
+  if (source === "tvmaze" && requestedType && type !== "tv") return null;
 
   if (source in identifierFields) {
     const directSource = source as DirectIdentifierSource;
     const values: unknown[] = [numericId];
     const typeClause = type ? ` AND i.media_type=$2` : "";
+    const tvOnlyClause = directSource === "tvmaze" ? " AND i.media_type='tv'" : "";
     if (type) values.push(type);
     const result = await query<{ id: number; media_type: MediaType; imdb_id: string | null }>(
       `SELECT i.id,i.media_type,i.imdb_id FROM titles i
-       WHERE ${identifierFields[directSource]}=$1${typeClause}
+       WHERE ${identifierFields[directSource]}=$1${typeClause}${tvOnlyClause}
          AND i.tmdb_status <> 'failed'
        ORDER BY i.popularity DESC NULLS LAST LIMIT 1`, values,
     );
@@ -3041,20 +3046,32 @@ async function fetchTmdbJson(path: string, params: Record<string, string>, timeo
   const url = new URL(`${tmdbApiBase()}/${path.replace(/^\/+/, "")}`);
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   url.searchParams.set("api_key", apiKey);
-  let response: Response;
+  let response: Awaited<ReturnType<typeof providerRequest>>;
   try {
-    response = await fetch(url, {
+    response = await providerRequest(url.toString(), {
+      provider: "tmdb",
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
-      cache: "no-store",
+      timeoutMs,
+      maxAttempts: 3,
+      backoffMs: 400,
+      maxBackoffMs: 4000,
+      maxBytes: 4 * 1024 * 1024,
     });
   } catch (cause) {
-    throw new TmdbRequestError(503, `TMDB request failed: ${String(cause)}`);
+    if (cause instanceof ProviderRequestError && cause.status >= 400) {
+      throw new TmdbRequestError(cause.status, `TMDB HTTP ${cause.status}`);
+    }
+    throw new TmdbRequestError(503, "TMDB request failed");
   }
   if (!response.ok) {
     throw new TmdbRequestError(response.status, `TMDB HTTP ${response.status}`);
   }
-  const payload = await response.json().catch(() => null);
+  let payload: unknown;
+  try {
+    payload = JSON.parse(response.body);
+  } catch {
+    payload = null;
+  }
   if (!payload || typeof payload !== "object") throw new TmdbRequestError(503, "Invalid TMDB payload");
   return payload as Record<string, unknown>;
 }
@@ -3068,7 +3085,7 @@ async function enrichTmdbCards(cards: TmdbCard[], locale: RequestLocale): Promis
   );
   const overlays = new Map<string, TmdbLocalOverlay>();
   for (const row of result.rows) {
-    const resource = titleResource(row, new Set(), null);
+    const resource = titleResource(row, new Set(), locale);
     const descriptions = resource.description && typeof resource.description === "object"
       ? resource.description as Record<string, string>
       : null;
@@ -3113,43 +3130,54 @@ async function tmdbList(request: NextRequest, alias: string) {
   const locale = requestLocale(request) ?? { requested: "ru", language: "ru" as const };
   const language = locale.language === "en" ? "en-US" : "ru-RU";
   const cacheKey = `list:${resolved.alias}:${language}:${page}`;
-  const cached = await readSharedCache<TmdbCollectionPayload>(cacheKey, TMDB_COLLECTION_CACHE_NAMESPACE);
-  if (cached) {
-    return json(cached, { headers: { "Cache-Control": "private, max-age=60" } });
-  }
-  let payload: TmdbCollectionPayload;
   try {
-    payload = await cachedEndpoint(cacheKey, TMDB_COLLECTION_CACHE_NAMESPACE, tmdbCacheTtlSeconds(), async () => {
-      const data = await fetchTmdbJson(resolved.path, { language, page: String(page) });
-      const rawResults = Array.isArray(data.results) ? data.results : [];
-      const cards = rawResults
-        .map((item) => item && typeof item === "object"
-          ? tmdbListCard(item as Record<string, unknown>, resolved.defaultType, tmdbImageBase())
-          : null)
-        .filter((card): card is TmdbCard => Boolean(card));
-      const enriched = await enrichTmdbCards(cards, locale);
-      return {
-        data: enriched,
-        meta: {
-          collection: resolved.alias,
-          source: "tmdb",
-          page,
-          count: enriched.length,
-          totalPages: typeof data.total_pages === "number" ? data.total_pages : null,
-          total: typeof data.total_results === "number" ? data.total_results : null,
-        },
-      };
-    });
-  } catch {
-    const stale = await readSharedCacheAny<TmdbCollectionPayload>(cacheKey, TMDB_COLLECTION_CACHE_NAMESPACE);
-    if (stale) {
-      return json({ ...stale, meta: { ...stale.meta, stale: true } }, {
-        headers: { "Cache-Control": "private, max-age=60" },
-      });
+    const result = await getCachedEndpoint<TmdbCollectionPayload>(
+      cacheKey,
+      TMDB_COLLECTION_CACHE_NAMESPACE,
+      tmdbCacheTtlSeconds(),
+      async () => {
+        const data = await fetchTmdbJson(resolved.path, { language, page: String(page) });
+        const rawResults = Array.isArray(data.results) ? data.results : [];
+        const cards = rawResults
+          .map((item) => item && typeof item === "object"
+            ? tmdbListCard(item as Record<string, unknown>, resolved.defaultType, tmdbImageBase())
+            : null)
+          .filter((card): card is TmdbCard => Boolean(card));
+        const enriched = await enrichTmdbCards(cards, locale);
+        return {
+          data: enriched,
+          meta: {
+            collection: resolved.alias,
+            source: "tmdb",
+            page,
+            count: enriched.length,
+            totalPages: typeof data.total_pages === "number" ? data.total_pages : null,
+            total: typeof data.total_results === "number" ? data.total_results : null,
+          },
+        };
+      },
+      undefined,
+      {
+        staleIfError: true,
+        staleWhileRevalidate: true,
+        refreshAheadFraction: 0.2,
+        negativeTtlSeconds: 300,
+        sharedSingleflight: true,
+      },
+    );
+    if (!result.value) {
+      return error(503, "UPSTREAM_UNAVAILABLE", "TMDB collection is temporarily unavailable");
+    }
+    const payload = result.stale
+      ? { ...result.value, meta: { ...result.value.meta, stale: true } }
+      : result.value;
+    return json(payload, { headers: { "Cache-Control": "private, max-age=60" } });
+  } catch (cause) {
+    if (cause instanceof TmdbRequestError && cause.status === 404) {
+      return error(404, "NOT_FOUND", "TMDB list not found");
     }
     return error(503, "UPSTREAM_UNAVAILABLE", "TMDB collection is temporarily unavailable");
   }
-  return json(payload, { headers: { "Cache-Control": "private, max-age=60" } });
 }
 
 async function tmdbCollectionById(request: NextRequest, collectionId: number, selectedLocale?: RequestLocale) {
@@ -3164,26 +3192,57 @@ async function tmdbCollectionById(request: NextRequest, collectionId: number, se
   let base = stored?.payload ?? null;
   let fetchedAt = stored?.fetched_at ? new Date(stored.fetched_at).toISOString() : null;
   let stale = false;
-  if (!base || !Array.isArray(base.data) || !base.data.length) {
-    const cacheKey = `collection:${collectionId}:${language}`;
-    try {
-      base = await cachedEndpoint(cacheKey, TMDB_COLLECTION_CACHE_NAMESPACE, tmdbCacheTtlSeconds(), async () => {
-        const data = await fetchTmdbJson(`collection/${collectionId}`, { language });
+  const loadCollection = async (targetLanguage: string) => getCachedEndpoint<TmdbCollectionPayload | null>(
+    `collection:${collectionId}:${targetLanguage}`,
+    TMDB_COLLECTION_CACHE_NAMESPACE,
+    tmdbCacheTtlSeconds(),
+    async () => {
+      try {
+        const data = await fetchTmdbJson(`collection/${collectionId}`, { language: targetLanguage });
         const built = buildTmdbCollectionPayload(data, tmdbImageBase());
-        if (!built || !built.data.length) throw new TmdbRequestError(404, "TMDB collection not found");
-        return built;
-      });
-      fetchedAt = new Date().toISOString();
-    } catch (cause) {
-      const cached = await readSharedCacheAny<TmdbCollectionPayload>(cacheKey, TMDB_COLLECTION_CACHE_NAMESPACE);
-      if (cached && Array.isArray(cached.data) && cached.data.length) {
-        base = cached;
-        stale = true;
-      } else if (cause instanceof TmdbRequestError && cause.status === 404) {
-        return error(404, "NOT_FOUND", "Collection not found");
-      } else {
-        return error(503, "UPSTREAM_UNAVAILABLE", "TMDB collection is temporarily unavailable");
+        return built && built.data.length ? built : null;
+      } catch (cause) {
+        if (cause instanceof TmdbRequestError && cause.status === 404) return null;
+        throw cause;
       }
+    },
+    undefined,
+    {
+      staleIfError: true,
+      staleWhileRevalidate: true,
+      refreshAheadFraction: 0.2,
+      negativeTtlSeconds: 300,
+      sharedSingleflight: true,
+    },
+  );
+  if (!base || !Array.isArray(base.data) || !base.data.length) {
+    try {
+      const result = await loadCollection(language);
+      if (result.status === "negative" || !result.value) {
+        return error(404, "NOT_FOUND", "Collection not found");
+      }
+      base = result.value;
+      stale = result.stale;
+      fetchedAt = result.stale ? fetchedAt : new Date().toISOString();
+    } catch (cause) {
+      if (cause instanceof TmdbRequestError && cause.status === 404) {
+        return error(404, "NOT_FOUND", "Collection not found");
+      }
+      return error(503, "UPSTREAM_UNAVAILABLE", "TMDB collection is temporarily unavailable");
+    }
+  } else if (locale.language === "en") {
+    // Stored collection pages are fetched in ru-RU by the sync worker.  For
+    // English requests load the localized payload through the shared cache;
+    // if TMDB is unavailable keep serving the stored Russian base.
+    try {
+      const localized = await loadCollection(language);
+      if (localized.value) {
+        base = localized.value;
+        stale = localized.stale;
+        fetchedAt = localized.stale ? fetchedAt : new Date().toISOString();
+      }
+    } catch {
+      // Durable stored payload is still a valid fallback.
     }
   }
   if (!base || !Array.isArray(base.data) || !base.data.length) {
@@ -3208,7 +3267,7 @@ async function tmdbCollectionById(request: NextRequest, collectionId: number, se
 async function titleCollection(request: NextRequest, rawSource: string, rawId: string) {
   const source = identifierSource(rawSource);
   if (!source) {
-    return error(400, "INVALID_REQUEST", "source must be tmdb, kinopoisk, imdb, shikimori, myanimelist, tvdb, anidb or anilist");
+    return error(400, "INVALID_REQUEST", "source must be tmdb, kinopoisk, imdb, shikimori, myanimelist, tvdb, tvmaze, anidb or anilist");
   }
   const requestedType = request.nextUrl.searchParams.get("type");
   if (requestedType && !mediaType(requestedType)) {
@@ -3233,7 +3292,7 @@ async function titleCollection(request: NextRequest, rawSource: string, rawId: s
     : null;
   if (!collectionId && resolved.id > 0) {
     try {
-      const lookup = await cachedEndpoint(
+      const lookup = await getCachedEndpoint<{ id: number }>(
         `movie-collection:${resolved.id}:${language}`,
         TMDB_COLLECTION_CACHE_NAMESPACE,
         tmdbCacheTtlSeconds(),
@@ -3248,10 +3307,23 @@ async function titleCollection(request: NextRequest, rawSource: string, rawId: s
               : 0;
           return { id: parsed };
         },
+        undefined,
+        {
+          staleIfError: true,
+          staleWhileRevalidate: true,
+          refreshAheadFraction: 0.2,
+          negativeTtlSeconds: 300,
+          isNegative: (value) => !value.id,
+          sharedSingleflight: true,
+        },
       );
-      if (lookup.id > 0) collectionId = lookup.id;
-    } catch {
-      // The title exists locally but TMDB collection lookup is unavailable.
+      if (lookup.value && lookup.value.id > 0) collectionId = lookup.value.id;
+    } catch (cause) {
+      if (cause instanceof TmdbRequestError && cause.status === 404) {
+        // TMDB no longer has this movie: treat it as no collection.
+      } else {
+        return error(503, "UPSTREAM_UNAVAILABLE", "TMDB collection is temporarily unavailable");
+      }
     }
   }
   if (!collectionId) return error(404, "NOT_FOUND", "Collection not found");
@@ -3334,7 +3406,7 @@ async function dispatchGet(request: NextRequest, context: { params: Promise<{ pa
 
     if (path[0] === "titles" && path[1] === "by" && path.length >= 4) {
       const source = identifierSource(path[2]);
-      if (!source) return error(400, "INVALID_REQUEST", "source must be tmdb, kinopoisk, imdb, shikimori, myanimelist, tvdb, anidb or anilist");
+      if (!source) return error(400, "INVALID_REQUEST", "source must be tmdb, kinopoisk, imdb, shikimori, myanimelist, tvdb, tvmaze, anidb or anilist");
       const requestedType = request.nextUrl.searchParams.get("type");
       if (source === "tmdb" && !mediaType(requestedType ?? "")) {
         return error(400, "INVALID_REQUEST", "type=movie or type=tv is required for TMDB identifiers");

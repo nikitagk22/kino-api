@@ -6,6 +6,20 @@
 
 Дополнительные JSONB/скалярные поля TMDB (`tmdb_collection`, `production_companies`, `networks`, `spoken_languages`, `original_language`, `keywords`, `creators`) появляются миграцией `128`. Они additive: manifest catalog-sync скрывает эти колонки и саму миграцию, поэтому старые target-базы без 128 продолжают импортировать legacy-колонки, а новые цели принимают файлы как со старыми, так и с новыми ключами. При обновлении приложения/воркеров миграцию `128` нужно применить до их запуска: новый код читает эти колонки напрямую; на время обновления старые цели без миграции продолжают получать данные по legacy-колонкам.
 
+Миграция `129` добавляет ещё один additive-набор:
+
+- `titles.tvdb_id`, `titles.tvmaze_id` — подтверждённые внешние идентификаторы;
+- `titles.tmdb_artwork` — компактный JSONB с TMDB-постерами, фонами и логотипами (URL, язык, `vote_average`, размеры) для выбора арта под язык запроса;
+- `scheduled_job_runs.details` — диагностические счётчики фоновых задач (техническая таблица, не синхронизируется и не попадает в дамп данных).
+
+`tvdb_id`/`tvmaze_id` заполняются только из проверенных источников и не перезаписывают уже непустые значения:
+
+- `metadata-worker` и ежедневный updater берут `tvdb_id` из TMDB `external_ids.tvdb_id`;
+- `id-mappings-sync` раз в сутки забирает DINS-маппинги (`tv_mappings.csv`, `movie_mappings.csv`) и Wikidata-бэкфилл (`tv_mappings.csv`). DINS — основной источник для фильмов и сериалов; Wikidata используется только для сериалов и заполняет лишь пустые `tvdb_id`/`tvmaze_id`; конфликтующие и неоднозначные строки отклоняются и считаются в статистике. Если DINS и Wikidata дают разные `tvdb_id`/`tvmaze_id` для одного сериала, спорное поле не записывается ни из одного источника (quarantine, счётчики `quarantined_tvdb`/`quarantined_tvmaze`);
+- `anime-mappings-overlay` раз в сутки сверяет `anime_mappings` с animeApi TSV, Kitsu→IMDb и Trakt anime movies, заполняя только пустые `anidb_id`, `anilist_id`, `kitsu_id`, `tvdb_id` при отсутствии противоречий. Существующие подтверждённые поля не перезаписываются; конфликтные строки пропускаются.
+
+Оба воркера скачивают датасеты с ETag/Last-Modified в `api_response_cache` (namespace `id-mapping-source`/`anime-mapping-source`) и при сбое используют последний успешный валидный файл. Сырые данные не попадают в публичный дамп. Миграция `129` также скрыта из legacy-манифеста catalog-sync, как и `128`, поэтому старые цели продолжают импортировать только известные им колонки. Совместимость проверена в обе стороны: новые файлы и manifest (с `tvdb_id`/`tvmaze_id`/`tmdb_artwork` в строках) принимаются старым импортёром и старой схемой без 129; новые цели принимают старые файлы без optional-колонок и не затирают ими уже сохранённые значения. В смешанном батче старые строки без optional-ключей обновляют только legacy-колонки (`COALESCE` сохраняет существующие новые поля), а строки с ключами обновляют и их.
+
 Связанные таблицы:
 
 | Таблица | Содержимое |
@@ -42,7 +56,9 @@
 | IMDb | `titles.imdb_id` |
 | Shikimori | `titles.shikimori_id` |
 | MyAnimeList | `titles.myanimelist_id` |
-| TVDB, AniDB, AniList, Kitsu | `anime_mappings` |
+| TVDB | `titles.tvdb_id` (все тайтлы) и `anime_mappings.tvdb_id` |
+| TVMaze | `titles.tvmaze_id` (сериалы) |
+| AniDB, AniList, Kitsu | `anime_mappings` (и `anime_mappings`-оверлеи) |
 
 Для `source=tmdb` в API обязателен `type`: `movie` или `tv`. Для остальных источников тип можно не передавать.
 

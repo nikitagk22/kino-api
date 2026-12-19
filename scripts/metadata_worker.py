@@ -44,8 +44,9 @@ TMDB_PROXY = os.environ["TMDB_PROXY"].strip() or None
 BATCH_SIZE = max(1, int(os.environ["METADATA_WORKER_BATCH"]))
 CONCURRENCY = max(1, int(os.environ["METADATA_WORKER_CONCURRENCY"]))
 RPS = max(0.1, float(os.environ["METADATA_WORKER_RPS"]))
-# Version 2 refreshes titles once for migration 128 TMDB metadata/collections.
-VERSION = max(2, int(os.environ["METADATA_WORKER_VERSION"]))
+# Version 3 refreshes titles for migration 129 external ids and localized artwork.
+# (Version 2 filled migration 128 collections/companies/keywords.)
+VERSION = max(3, int(os.environ["METADATA_WORKER_VERSION"]))
 REFRESH_DAYS = max(1, int(os.environ["METADATA_WORKER_REFRESH_DAYS"]))
 NOT_FOUND_DAYS = max(1, int(os.environ["METADATA_WORKER_NOT_FOUND_DAYS"]))
 # Prioritize older, genuinely popular titles that still have no poster or no
@@ -70,6 +71,7 @@ JSON_COLUMNS = {
     "spoken_languages",
     "keywords",
     "creators",
+    "tmdb_artwork",
 }
 ARRAY_COLUMNS = {"country_codes"}
 
@@ -88,6 +90,7 @@ SELECT i.id, i.media_type,
        i.tmdb_release_dates, i.tmdb_release_dates_at,
        i.tmdb_collection, i.production_companies, i.networks,
        i.spoken_languages, i.original_language, i.keywords, i.creators,
+       i.tvdb_id, i.tvmaze_id, i.tmdb_artwork,
        i.metadata_version, i.metadata_checked_at
 FROM titles i
 WHERE i.id > 0

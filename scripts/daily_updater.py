@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cache_invalidation import invalidate_title_caches
 from image_validation import clean_image_map, tmdb_image_url, valid_image_url
 from mapping_validation import kp_type_matches, normalize_title, title_similarity, titles_match, validate_kp_details
-from metadata_enrichment import people_from_payload, tmdb_extras_from_payload, tmdb_link_ids, tmdb_premieres, translation_for
+from metadata_enrichment import people_from_payload, tmdb_external_tvdb_id, tmdb_extras_from_payload, tmdb_link_ids, tmdb_premieres, translation_for
 from omdb_season import parse_omdb_season
 from skip_marker_utils import build_introdb_markers, markers_for_sql
 from provider_quota import (
@@ -1043,7 +1043,8 @@ async def update_tmdb_release_dates(conn, tmdb_id: int, media_type: str, payload
 
 async def update_tmdb_extras(conn, tmdb_id: int, media_type: str, payload: dict) -> None:
     extras = tmdb_extras_from_payload(payload, media_type)
-    if not extras:
+    tvdb_id = tmdb_external_tvdb_id(payload)
+    if not extras and tvdb_id is None:
         return
     assignments: List[str] = []
     values: List[Any] = []
@@ -1055,6 +1056,10 @@ async def update_tmdb_extras(conn, tmdb_id: int, media_type: str, payload: dict)
         else:
             assignments.append(f"{column} = ${index}::jsonb")
             values.append(json.dumps(value, ensure_ascii=False))
+        index += 1
+    if tvdb_id is not None:
+        assignments.append(f"tvdb_id = COALESCE(tvdb_id, ${index}::bigint)")
+        values.append(tvdb_id)
         index += 1
     values.extend([tmdb_id, media_type])
     await conn.execute(
