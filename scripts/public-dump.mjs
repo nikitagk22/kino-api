@@ -387,11 +387,101 @@ export async function verifyPublicSql(
   }
 }
 
+/**
+ * Combine local catalog_sync_state with the applied source history.
+ *
+ * The public dump is published from a node that may itself be a sync target
+ * (for example the VPS mirror).  Its local catalog_sync_state has a random
+ * source_id and is not the source of published change files; the authoritative
+ * source_id and highest sequence are recorded in catalog_sync_applied.  On the
+ * original source, where catalog_sync_applied is empty, catalog_sync_state is
+ * used.  A mismatching local state sequence is ignored instead of inflating
+ * base_seq for an unrelated source.
+ */
+export function resolveCatalogSyncMetadata({ state, applied, snapshotAt }) {
+  const appliedRows = [...(applied ?? [])];
+  const appliedSourceIds = new Set(
+    appliedRows
+      .map((row) => (row?.source_id == null ? "" : String(row.source_id)))
+      .filter(Boolean),
+  );
+  if (appliedSourceIds.size > 1) {
+    throw new Error(
+      "catalog_sync_applied contains multiple source_id values; cannot publish catalog_sync metadata",
+    );
+  }
+  const appliedSourceId = [...appliedSourceIds][0] ?? null;
+  const stateSourceId = state?.source_id == null ? null : String(state.source_id);
+  const sourceId = appliedSourceId ?? stateSourceId;
+  if (!sourceId) {
+    throw new Error(
+      "catalog_sync_state has no singleton row and catalog_sync_applied has no source_id; "
+      + "refusing to publish a dump without base_seq/source_id",
+    );
+  }
+  const appliedMax = appliedRows.reduce((max, row) => {
+    const value = Number(row?.export_seq ?? 0);
+    if (!Number.isInteger(value) || value < 0) {
+      throw new Error(`invalid catalog_sync_applied export_seq: ${row?.export_seq}`);
+    }
+    return Math.max(max, value);
+  }, 0);
+  const stateSeq = Number(state?.last_export_seq ?? 0);
+  if (!Number.isInteger(stateSeq) || stateSeq < 0) {
+    throw new Error(`invalid catalog_sync_state last_export_seq: ${state?.last_export_seq}`);
+  }
+  const stateMatchesSource = !stateSourceId || stateSourceId === sourceId;
+  const baseSeq = Math.max(appliedMax, stateMatchesSource ? stateSeq : 0);
+  if (typeof snapshotAt !== "string" || !Number.isFinite(Date.parse(snapshotAt))) {
+    throw new Error("catalog_sync snapshotAt must be an ISO timestamp");
+  }
+  return {
+    source_id: sourceId,
+    base_seq: baseSeq,
+    base_date: new Date(snapshotAt).toISOString(),
+  };
+}
+
+export function validateCatalogSyncMetadata(catalogSync, generatedAt) {
+  if (catalogSync == null) return catalogSync;
+  if (typeof catalogSync !== "object" || Array.isArray(catalogSync)) {
+    throw new Error("manifest catalog_sync must be an object");
+  }
+  const sourceId = typeof catalogSync.source_id === "string"
+    ? catalogSync.source_id.trim()
+    : "";
+  if (!sourceId) {
+    throw new Error("manifest catalog_sync.source_id must be a non-empty string");
+  }
+  if (!Number.isInteger(catalogSync.base_seq) || catalogSync.base_seq < 0) {
+    throw new Error("manifest catalog_sync.base_seq must be a non-negative integer");
+  }
+  if (typeof catalogSync.base_date !== "string" || !catalogSync.base_date.trim()) {
+    throw new Error("manifest catalog_sync.base_date must be an ISO timestamp");
+  }
+  const baseDateMs = Date.parse(catalogSync.base_date);
+  if (!Number.isFinite(baseDateMs)) {
+    throw new Error("manifest catalog_sync.base_date must be an ISO timestamp");
+  }
+  if (generatedAt) {
+    const generatedMs = Date.parse(generatedAt);
+    if (!Number.isFinite(generatedMs)) {
+      throw new Error("manifest generated_at must be an ISO timestamp");
+    }
+    // Small tolerance covers clock skew between the database and Node host.
+    if (baseDateMs > generatedMs + 300_000) {
+      throw new Error("manifest catalog_sync.base_date cannot be later than generated_at");
+    }
+  }
+  return catalogSync;
+}
+
 export function buildManifest({
   file, sha256, bytes, uncompressedBytes, tables, dataTables, schemaTables,
   catalogSync, generatedAt, downloadUrl, manifestUrl, updatesUrl, intervalDays,
   schemaVersion, schemaColumns, estimatedRows, databaseVersion,
 }) {
+  validateCatalogSyncMetadata(catalogSync, generatedAt);
   let versionedDownloadUrl = downloadUrl;
   try {
     const url = new URL(downloadUrl);
@@ -610,6 +700,19 @@ async function uploadAndPublish(settings, localGz, localManifest, fileName) {
   await run("ssh", [...sshOptions(settings), remote, publish]);
 }
 
+export async function ensureCatalogSyncState(client) {
+  try {
+    await client.query(
+      "INSERT INTO catalog_sync_state (singleton) VALUES (TRUE) ON CONFLICT (singleton) DO NOTHING",
+    );
+  } catch (cause) {
+    if (cause?.code === "42P01") {
+      throw new Error("catalog_sync_state is missing; apply migration 123 before publishing");
+    }
+    throw cause;
+  }
+}
+
 async function databaseInfo(client, dataTables) {
   const sensitive = await client.query(
     `SELECT table_name, column_name
@@ -648,19 +751,21 @@ async function databaseInfo(client, dataTables) {
          ON t.table_schema=c.table_schema AND t.table_name=c.table_name
       WHERE c.table_schema='public' AND t.table_type='BASE TABLE'`,
   );
+  await ensureCatalogSyncState(client);
+  const snapshotRow = await client.query("SELECT clock_timestamp() AS snapshot_at");
+  const snapshotAt = new Date(snapshotRow.rows[0]?.snapshot_at ?? Date.now()).toISOString();
   const state = await client.query(
     "SELECT source_id::text AS source_id, last_export_seq FROM catalog_sync_state WHERE singleton",
   );
-  if (!state.rows[0]) {
-    throw new Error("catalog_sync_state has no singleton row; refusing to publish a dump without base_seq/source_id");
-  }
   const applied = await client.query(
-    "SELECT COALESCE(max(export_seq), 0)::bigint AS last_export_seq FROM catalog_sync_applied",
+    "SELECT source_id::text AS source_id, export_seq::bigint AS export_seq "
+      + "FROM catalog_sync_applied WHERE export_seq IS NOT NULL",
   );
-  const lastExportSeq = Math.max(
-    Number(state.rows[0].last_export_seq ?? 0),
-    Number(applied.rows[0]?.last_export_seq ?? 0),
-  );
+  const catalogSync = resolveCatalogSyncMetadata({
+    state: state.rows[0] ?? null,
+    applied: applied.rows,
+    snapshotAt,
+  });
   const rows = await client.query(
     `SELECT c.relname AS name, GREATEST(c.reltuples, 0)::bigint AS rows
        FROM pg_class c
@@ -682,9 +787,8 @@ async function databaseInfo(client, dataTables) {
     schemaTables,
     schemaVersion: version.rows[0]?.name ?? null,
     schemaColumns: columns.rows[0]?.count ?? null,
-    catalogSync: state.rows[0]
-      ? { source_id: state.rows[0].source_id, base_seq: lastExportSeq }
-      : null,
+    catalogSync,
+    snapshotAt,
     estimatedRows,
     databaseVersion: (await client.query("SHOW server_version")).rows[0]?.server_version ?? null,
   };
@@ -755,9 +859,7 @@ async function generateAndUpload(client, settings) {
     tables: settings.tables,
     dataTables: settings.dataTables,
     schemaTables: info.schemaTables,
-    catalogSync: info.catalogSync
-      ? { ...info.catalogSync, base_date: generatedAt }
-      : null,
+    catalogSync: info.catalogSync,
     generatedAt,
     downloadUrl: settings.downloadUrl,
     manifestUrl: settings.manifestUrl,

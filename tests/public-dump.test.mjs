@@ -11,12 +11,15 @@ import {
   PUBLIC_TOC_OBJECTS,
   PUBLIC_TRIGGER_NAMES,
   buildManifest,
+  ensureCatalogSyncState,
   filterToc,
   isDumpDue,
   localClock,
   missingPublicObjects,
   parsePublicTables,
   publishLocal,
+  resolveCatalogSyncMetadata,
+  validateCatalogSyncMetadata,
   verifyPublicSql,
   verifyPublicTocObjects,
 } from "../scripts/public-dump.mjs";
@@ -274,6 +277,70 @@ describe("public dump SQL guard", () => {
 describe("public dump manifest and schedule", () => {
   const sourceId = "11111111-1111-1111-1111-111111111111";
 
+  it("uses applied source_id/base_seq over an unrelated target state", () => {
+    const metadata = resolveCatalogSyncMetadata({
+      state: { source_id: "22222222-2222-2222-2222-222222222222", last_export_seq: 99 },
+      applied: [
+        { source_id: sourceId, export_seq: 40 },
+        { source_id: sourceId, export_seq: 42 },
+      ],
+      snapshotAt: "2026-12-10T08:00:00.000Z",
+    });
+    expect(metadata).toEqual({
+      source_id: sourceId,
+      base_seq: 42,
+      base_date: "2026-12-10T08:00:00.000Z",
+    });
+  });
+
+  it("uses state source_id and agrees base_seq on the source host", () => {
+    const metadata = resolveCatalogSyncMetadata({
+      state: { source_id: sourceId, last_export_seq: 42 },
+      applied: [{ source_id: sourceId, export_seq: 40 }],
+      snapshotAt: "2026-12-10T08:00:00.000Z",
+    });
+    expect(metadata.source_id).toBe(sourceId);
+    expect(metadata.base_seq).toBe(42);
+    const stateOnly = resolveCatalogSyncMetadata({
+      state: { source_id: sourceId, last_export_seq: 7 },
+      applied: [],
+      snapshotAt: "2026-12-10T08:00:00.000Z",
+    });
+    expect(stateOnly.source_id).toBe(sourceId);
+    expect(stateOnly.base_seq).toBe(7);
+  });
+
+  it("rejects conflicting applied source_id values and missing metadata", () => {
+    expect(() => resolveCatalogSyncMetadata({
+      state: null,
+      applied: [
+        { source_id: sourceId, export_seq: 1 },
+        { source_id: "33333333-3333-3333-3333-333333333333", export_seq: 2 },
+      ],
+      snapshotAt: "2026-12-10T08:00:00.000Z",
+    })).toThrow(/multiple source_id/);
+    expect(() => resolveCatalogSyncMetadata({
+      state: null,
+      applied: [],
+      snapshotAt: "2026-12-10T08:00:00.000Z",
+    })).toThrow(/no singleton row/);
+  });
+
+  it("validates catalog_sync manifest metadata", () => {
+    expect(() => validateCatalogSyncMetadata({
+      source_id: "", base_seq: 1, base_date: "2026-12-10T08:00:00.000Z",
+    }, "2026-12-10T09:00:00.000Z")).toThrow(/source_id/);
+    expect(() => validateCatalogSyncMetadata({
+      source_id: sourceId, base_seq: -1, base_date: "2026-12-10T08:00:00.000Z",
+    }, "2026-12-10T09:00:00.000Z")).toThrow(/base_seq/);
+    expect(() => validateCatalogSyncMetadata({
+      source_id: sourceId, base_seq: 1, base_date: "2026-12-10T10:00:00.000Z",
+    }, "2026-12-10T09:00:00.000Z")).toThrow(/cannot be later/);
+    expect(validateCatalogSyncMetadata({
+      source_id: sourceId, base_seq: 1, base_date: "2026-12-10T08:00:00.000Z",
+    }, "2026-12-10T09:00:00.000Z")).toBeTruthy();
+  });
+
   it("builds a manifest with checksum and public URLs", () => {
     const manifest = buildManifest({
       file: "kino-catalog-public-20261210T080000Z.sql.gz",
@@ -311,6 +378,56 @@ describe("public dump manifest and schedule", () => {
     expect(manifest.excluded).not.toContain("recommendation_features");
     expect(manifest).not.toHaveProperty("restore");
     expect(manifest).not.toHaveProperty("notes");
+  });
+
+  it("keeps base_date at snapshot time instead of dump completion time", () => {
+    const snapshot = resolveCatalogSyncMetadata({
+      state: { source_id: sourceId, last_export_seq: 2 },
+      applied: [],
+      snapshotAt: "2026-12-10T08:00:00.000Z",
+    });
+    const manifest = buildManifest({
+      file: "kino-catalog-public-20261210T100000Z.sql.gz",
+      sha256: "abc123",
+      bytes: 100,
+      uncompressedBytes: 500,
+      tables: ["titles"],
+      dataTables: ["titles"],
+      schemaTables: ["titles"],
+      catalogSync: snapshot,
+      generatedAt: "2026-12-10T10:00:00.000Z",
+      downloadUrl: "https://example.test/latest.sql.gz",
+      manifestUrl: "https://example.test/manifest.json",
+      updatesUrl: "https://example.test/updates",
+      intervalDays: 14,
+    });
+    expect(manifest.catalog_sync.base_date).toBe("2026-12-10T08:00:00.000Z");
+    expect(manifest.catalog_sync.base_date).not.toBe(manifest.generated_at);
+  });
+
+  it("initializes a missing singleton catalog_sync_state row after restore", async () => {
+    const queries = [];
+    const client = {
+      async query(sql) {
+        queries.push(sql);
+        return { rows: [] };
+      },
+    };
+    await ensureCatalogSyncState(client);
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain("INSERT INTO catalog_sync_state (singleton)");
+    expect(queries[0]).toContain("ON CONFLICT (singleton) DO NOTHING");
+  });
+
+  it("fails with a clear error when catalog_sync_state table is missing", async () => {
+    const client = {
+      async query() {
+        const error = new Error("relation does not exist");
+        error.code = "42P01";
+        throw error;
+      },
+    };
+    await expect(ensureCatalogSyncState(client)).rejects.toThrow(/migration 123/);
   });
 
   it("runs every 14 days and aligns to the local clock", () => {
