@@ -22,7 +22,7 @@ import {
   secondsUntilUtcMidnight,
 } from "./provider-quota";
 import { memoizeAsync } from "./memoize";
-import { tryAcquireAdvisoryLock } from "./shared-cache";
+import { tryAcquireAdvisoryLockDetailed } from "./shared-cache";
 import type { MediaType, TitleRow } from "./types";
 import {
   DEFAULT_SKIP_PROVIDERS,
@@ -164,15 +164,29 @@ function dbQueryable(): QueryClient {
   };
 }
 
+const localLazyLocks = new Set<string>();
+
 async function runLocked<T>(key: string, handler: (client: QueryClient) => Promise<T | null>) {
-  const session = await tryAcquireAdvisoryLock(`kino-lazy:${key}`);
-  if (!session) return null;
+  const lockName = `kino-lazy:${key}`;
+  const outcome = await tryAcquireAdvisoryLockDetailed(lockName);
+  if (outcome.status === "busy") return null;
+  if (outcome.status === "acquired") {
+    try {
+      // Query helpers use short pool statements instead of pinning a pool client
+      // across provider sleeps/fetches; only the advisory lock has its own slot.
+      return await handler(dbQueryable());
+    } finally {
+      await outcome.session.unlock();
+    }
+  }
+  // Auxiliary lock connection unavailable: still deduplicate inside this
+  // process instead of failing every lazy enrichment.
+  if (localLazyLocks.has(lockName)) return null;
+  localLazyLocks.add(lockName);
   try {
-    // Query helpers use short pool statements instead of pinning a pool client
-    // across provider sleeps/fetches; only the advisory lock has its own slot.
     return await handler(dbQueryable());
   } finally {
-    await session.unlock();
+    localLazyLocks.delete(lockName);
   }
 }
 

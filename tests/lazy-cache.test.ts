@@ -81,10 +81,10 @@ vi.mock("../lib/imdb", () => ({ resolveImdbId: imdbMock.resolveImdbId }));
 
 const lockMock = vi.hoisted(() => ({
   acquired: 0,
-  tryAcquireAdvisoryLock: vi.fn(),
+  tryAcquireAdvisoryLockDetailed: vi.fn(),
 }));
 vi.mock("../lib/shared-cache", () => ({
-  tryAcquireAdvisoryLock: (...args: unknown[]) => lockMock.tryAcquireAdvisoryLock(...args),
+  tryAcquireAdvisoryLockDetailed: (...args: unknown[]) => lockMock.tryAcquireAdvisoryLockDetailed(...args),
 }));
 
 function restoreEnv(name: string, value: string | undefined) {
@@ -125,10 +125,12 @@ beforeEach(() => {
   dbMock.state.locked = false;
   dbMock.query.mockClear();
   dbMock.withClient.mockClear();
-  lockMock.tryAcquireAdvisoryLock.mockReset();
-  lockMock.tryAcquireAdvisoryLock.mockImplementation(async () => {
+  lockMock.tryAcquireAdvisoryLockDetailed.mockReset();
+  lockMock.tryAcquireAdvisoryLockDetailed.mockImplementation(async () => {
     lockMock.acquired += 1;
-    return dbMock.state.locked ? { unlock: async () => undefined, end: async () => undefined } : null;
+    return dbMock.state.locked
+      ? { status: "acquired", session: { unlock: async () => undefined, end: async () => undefined } }
+      : { status: "busy" };
   });
   imdbMock.resolveImdbId.mockReset();
   imdbMock.resolveImdbId.mockResolvedValue("tt1234567");
@@ -483,13 +485,13 @@ describe("Kinopoisk image enrichment freshness", () => {
     try {
       const old = titleRow({ kp_details_checked_at: new Date(Date.now() - 91 * 86_400_000).toISOString() });
       await enrichTitleImages(old);
-      expect(lockMock.tryAcquireAdvisoryLock).toHaveBeenCalledTimes(1);
+      expect(lockMock.tryAcquireAdvisoryLockDetailed).toHaveBeenCalledTimes(1);
       expect(dbMock.withClient).not.toHaveBeenCalled();
 
-      lockMock.tryAcquireAdvisoryLock.mockClear();
+      lockMock.tryAcquireAdvisoryLockDetailed.mockClear();
       const missing = titleRow({ kp_details_checked_at: null });
       await enrichTitleImages(missing);
-      expect(lockMock.tryAcquireAdvisoryLock).toHaveBeenCalledTimes(1);
+      expect(lockMock.tryAcquireAdvisoryLockDetailed).toHaveBeenCalledTimes(1);
     } finally {
       delete process.env.KP_API_KEY;
     }
@@ -499,15 +501,15 @@ describe("Kinopoisk image enrichment freshness", () => {
     process.env.KP_API_KEY = "test-key";
     dbMock.state.locked = false;
     try {
-      lockMock.tryAcquireAdvisoryLock.mockClear();
+      lockMock.tryAcquireAdvisoryLockDetailed.mockClear();
       await enrichTitleImages(titleRow({ kp_status: "pending", kp_details_checked_at: new Date().toISOString() }));
-      expect(lockMock.tryAcquireAdvisoryLock).toHaveBeenCalledTimes(1);
+      expect(lockMock.tryAcquireAdvisoryLockDetailed).toHaveBeenCalledTimes(1);
 
       for (const status of ["not_found", "ignored", "processing"]) {
-        lockMock.tryAcquireAdvisoryLock.mockClear();
+        lockMock.tryAcquireAdvisoryLockDetailed.mockClear();
         const row = titleRow({ kp_status: status, kp_details_checked_at: new Date().toISOString() });
         expect(await enrichTitleImages(row)).toBe(row);
-        expect(lockMock.tryAcquireAdvisoryLock).not.toHaveBeenCalled();
+        expect(lockMock.tryAcquireAdvisoryLockDetailed).not.toHaveBeenCalled();
       }
     } finally {
       delete process.env.KP_API_KEY;

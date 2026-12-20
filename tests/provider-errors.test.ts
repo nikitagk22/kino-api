@@ -37,7 +37,7 @@ vi.mock("../lib/db", () => ({
 }));
 vi.mock("../lib/imdb", () => ({ resolveImdbId: vi.fn(async () => null) }));
 vi.mock("../lib/shared-cache", () => ({
-  tryAcquireAdvisoryLock: vi.fn(async () => ({ unlock: async () => undefined, end: async () => undefined })),
+  tryAcquireAdvisoryLockDetailed: vi.fn(async () => ({ status: "acquired", session: { unlock: async () => undefined, end: async () => undefined } })),
 }));
 vi.mock("../lib/cache-metrics", () => ({ recordCacheMetric: vi.fn() }));
 

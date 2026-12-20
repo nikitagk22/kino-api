@@ -119,26 +119,33 @@ export interface AdvisoryLockSession {
   end(): Promise<void>;
 }
 
+export type AdvisoryLockOutcome =
+  | { status: "acquired"; session: AdvisoryLockSession }
+  | { status: "busy" }
+  | { status: "unavailable" };
+
 /**
- * Try to acquire a session advisory lock on a dedicated connection. Returns
- * null immediately if the lock is held elsewhere or no lock slot/connection is
- * available; callers decide whether to retry or proceed locally.
+ * Try to acquire a session advisory lock on a dedicated connection. Distinguish
+ * a lock held elsewhere ("busy") from an unavailable lock connection/slot
+ * ("unavailable") so callers can deduplicate locally and still serve requests
+ * when the auxiliary lock connection cannot be established.
  */
-export async function tryAcquireAdvisoryLock(
+export async function tryAcquireAdvisoryLockDetailed(
   name: string,
   options: { connectionTimeoutMs?: number } = {},
-): Promise<AdvisoryLockSession | null> {
+): Promise<AdvisoryLockOutcome> {
   const connectionTimeoutMs = options.connectionTimeoutMs
-    ?? boundedEnvNumber("ADVISORY_LOCK_CONNECT_MS", 1_000, 100, 10_000);
+    ?? boundedEnvNumber("ADVISORY_LOCK_CONNECT_MS", 500, 100, 10_000);
   const maxLockClients = boundedEnvNumber("ADVISORY_LOCK_MAX_CONNECTIONS", 8, 1, 32);
-  if (activeLockClients >= maxLockClients) return null;
+  if (activeLockClients >= maxLockClients) return { status: "unavailable" };
   activeLockClients += 1;
   const client = await openLockClient(connectionTimeoutMs);
   if (!client) {
     activeLockClients = Math.max(0, activeLockClients - 1);
-    return null;
+    return { status: "unavailable" };
   }
   let locked = false;
+  let queryFailed = false;
   try {
     const result = await client.query<{ locked: boolean }>(
       "SELECT pg_try_advisory_lock(hashtext($1)) AS locked",
@@ -146,12 +153,12 @@ export async function tryAcquireAdvisoryLock(
     );
     locked = Boolean(result.rows[0]?.locked);
   } catch {
-    locked = false;
+    queryFailed = true;
   }
   if (!locked) {
     await client.end().catch(() => undefined);
     activeLockClients = Math.max(0, activeLockClients - 1);
-    return null;
+    return { status: queryFailed ? "unavailable" : "busy" };
   }
   let finished = false;
   const finish = async (unlock: boolean) => {
@@ -168,9 +175,20 @@ export async function tryAcquireAdvisoryLock(
     activeLockClients = Math.max(0, activeLockClients - 1);
   };
   return {
-    unlock: () => finish(true),
-    end: () => finish(false),
+    status: "acquired",
+    session: {
+      unlock: () => finish(true),
+      end: () => finish(false),
+    },
   };
+}
+
+export async function tryAcquireAdvisoryLock(
+  name: string,
+  options: { connectionTimeoutMs?: number } = {},
+): Promise<AdvisoryLockSession | null> {
+  const outcome = await tryAcquireAdvisoryLockDetailed(name, options);
+  return outcome.status === "acquired" ? outcome.session : null;
 }
 
 /**

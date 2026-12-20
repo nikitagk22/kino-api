@@ -46,7 +46,7 @@ vi.mock("../lib/db", () => ({
   closePool: vi.fn(),
 }));
 vi.mock("../lib/shared-cache", () => ({
-  tryAcquireAdvisoryLock: vi.fn(async () => ({ unlock: async () => undefined, end: async () => undefined })),
+  tryAcquireAdvisoryLockDetailed: vi.fn(async () => ({ status: "acquired", session: { unlock: async () => undefined, end: async () => undefined } })),
 }));
 
 const { getSeasonSkipMarkers } = await import("../lib/lazy-cache");
