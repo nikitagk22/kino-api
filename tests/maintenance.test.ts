@@ -2,18 +2,8 @@ import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import {
-  API_RESPONSE_CACHE_CLEANUP_SQL,
-  backupIsDue,
-  cleanupExpiredCaches,
-  createBackupAtomically,
-  latestBackupMtime,
-  parseTime,
-  pruneBackups,
-  resetOmdbRateLimited,
-  runCleanup,
-  shouldAttemptMaintenance,
-} from "../scripts/maintenance.mjs";
+// @ts-expect-error maintenance.mjs is a plain runtime script without type declarations
+import { API_RESPONSE_CACHE_CLEANUP_SQL, backupIsDue, cleanupExpiredCaches, createBackupAtomically, latestBackupMtime, parseTime, pruneBackups, resetOmdbRateLimited, runCleanup, shouldAttemptMaintenance } from "../scripts/maintenance.mjs";
 
 let directory: string;
 
