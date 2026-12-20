@@ -231,12 +231,9 @@ curl -fsS "http://127.0.0.1:3000/api/v1/stats" \
 
 ## TLS и внешний адрес
 
-Пример не содержит TLS-сертификатов. Рекомендуемая схема:
+Пример не содержит TLS-сертификатов. Публичной точкой входа должен быть только `nginx`: сервис `app` не публикует порт 3000 на хосте (`expose`, а не `ports`) и доверяет заголовкам `X-Real-IP`, `X-Forwarded-For` и `True-Client-IP`, которые выставляет nginx. Не публикуйте `app:3000` напрямую — иначе клиент сможет подделать IP и обойти лимиты.
 
-1. Внешний reverse proxy или балансировщик принимает HTTPS.
-2. Он передаёт запросы на `127.0.0.1:3000`.
-3. Передаются заголовки `Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`.
-4. В `.env` установлены:
+В `.env` установлены:
 
 ```dotenv
 PUBLIC_BASE_URL=https://example.com
@@ -245,6 +242,28 @@ ALLOW_INSECURE_HTTP=false
 ```
 
 Без HTTPS приложение не сможет корректно выставлять защищённые cookie сессии. `ALLOW_INSECURE_HTTP=true` допустим только для локальной разработки.
+
+### cloudflared / loopback (схема VPS)
+
+`nginx/nginx.conf` по умолчанию доверяет только loopback-адресам `127.0.0.1` и `::1` для `CF-Connecting-IP`. Это схема, когда `cloudflared` запущен в одном network namespace с nginx и подключается с loopback, передавая реальный адрес клиента в `CF-Connecting-IP`. Прямые клиенты не могут подделать этот заголовок, потому что их socket-адрес не loopback; для них используется собственный адрес.
+
+### Внешний reverse proxy
+
+Если TLS завершается на отдельном reverse proxy (другой контейнер или хост), nginx видит адрес прокси, а не loopback. Тогда все клиенты получили бы один IP прокси, а `X-Real-IP`/`X-Forwarded-For` от прокси игнорировались бы. Настройте доверенный прокси в `nginx/nginx.conf` (или смонтированном override):
+
+```nginx
+# Пример: доверяем только адресу/подсети вашего reverse proxy.
+set_real_ip_from 192.0.2.10;
+real_ip_header X-Forwarded-For;
+real_ip_recursive on;
+```
+
+При этом:
+
+1. Внешний reverse proxy принимает HTTPS и передаёт запросы в nginx (например, на `127.0.0.1:${NGINX_HTTP_PORT}`).
+2. Прокси должен перезаписывать `X-Forwarded-For` фактическим адресом клиента и передавать `Host` и `X-Forwarded-Proto`; не пропускайте клиентский `X-Forwarded-For` без очистки.
+3. Не оставляйте одновременно доверие к `CF-Connecting-IP` от произвольных адресов: `set_real_ip_from` должен содержать только адрес доверенного прокси (или loopback для cloudflared).
+4. Если прокси поддерживает передачу `CF-Connecting-IP` и подключается только по доверенному loopback/private-адресу, можно оставить `real_ip_header CF-Connecting-IP`, добавив его адрес в `set_real_ip_from`.
 
 ## Воркеры источника
 
@@ -315,6 +334,15 @@ docker compose --profile sync-export up -d
 
 Сервис публикует файлы в `CATALOG_SYNC_EXPORT_DIR`. nginx источника должен разрешать доступ к `/api/v1/catalog-sync/` только доверенной сети. В `nginx/nginx.conf` по умолчанию разрешены приватные сети `10.0.0.0/8`, `172.16.0.0/12` и `192.168.0.0/16`; другие адреса без правки получат `403`.
 
+`docker-compose.example.yml` по умолчанию **не монтирует** `./catalog-sync-exports` в nginx: на источнике статические `/downloads/catalog/updates/*` не должны обходить keyed-доступ `/api/v1/catalog-sync/`. Для публичного зеркала на целевом узле добавьте в сервис `nginx` volume:
+
+```yaml
+volumes:
+  - ./catalog-sync-exports:/srv/catalog-sync:ro
+```
+
+На источнике этот mount не добавляйте. Если нужно отдать файлы статикой внутри доверенной сети, используйте отдельный allowlist/deny в nginx и не публикуйте `/downloads/catalog/updates/` наружу.
+
 ### Целевой узел: публичное зеркало без ключа
 
 Если промежуточный узел публикует полученные файлы статически, ключ не нужен:
@@ -332,7 +360,7 @@ CATALOG_SYNC_BASE_SOURCE_ID=<source_id из манифеста>
 
 Публичный экземпляр проекта доступен по адресу `https://kinoapi.lampac.dev/downloads/catalog/updates` — без ключа.
 
-Импортёр сначала запрашивает `version`. У статического зеркала его нет (`404`), поэтому используется `manifest.json`; при каждом запуске манифест перепроверяется, а скачиваются только недостающие файлы. Публичная раздача идёт через nginx (`/downloads/catalog/updates/`), `CATALOG_SYNC_SERVER_ENABLED` на таком узле не требуется.
+Импортёр сначала запрашивает `version`. У статического зеркала его нет (`404`), поэтому используется `manifest.json`; при каждом запуске манифест перепроверяется, а скачиваются только недостающие файлы. Публичная раздача идёт через nginx (`/downloads/catalog/updates/`) из явно смонтированного `/srv/catalog-sync` (см. выше); `CATALOG_SYNC_SERVER_ENABLED` на таком узле не требуется.
 
 ### Целевой узел: приватный API по ключу
 

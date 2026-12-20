@@ -284,7 +284,9 @@ CATALOG_SYNC_EXCLUDED_COLUMNS={"titles":["local_note"]}
 
 Используйте осторожно: исключённый столбец не будет обновляться с источника.
 
-`CATALOG_SYNC_MIRROR_ENABLED` включает режим зеркала файлов на промежуточном узле. Узел-зеркало импортирует изменения и сохраняет полученные файлы в `CATALOG_SYNC_EXPORT_DIR`; nginx раздаёт их по `/downloads/catalog/updates/` без ключа. `CATALOG_SYNC_SERVER_ENABLED` на таком узле не нужен: публичная раздача идёт статикой, а не через API. Keyless-синк использует тот же манифест и файлы, что и API источника.
+`CATALOG_SYNC_MIRROR_ENABLED` включает режим зеркала файлов на промежуточном узле. Узел-зеркало импортирует изменения и сохраняет полученные файлы в `CATALOG_SYNC_EXPORT_DIR`; nginx раздаёт их по `/downloads/catalog/updates/` без ключа, если в сервис `nginx` явно смонтирован `./catalog-sync-exports:/srv/catalog-sync:ro`. `CATALOG_SYNC_SERVER_ENABLED` на таком узле не нужен: публичная раздача идёт статикой, а не через API. Keyless-синк использует тот же манифест и файлы, что и API источника.
+
+В `docker-compose.example.yml` этот mount намеренно закомментирован: на источнике статика обошла бы keyed-доступ `/api/v1/catalog-sync/`. Добавляйте его только на целевом/публичном узле-зеркале.
 
 ## Публикация дампа
 

@@ -317,7 +317,10 @@ services:
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./public-dumps:/srv/public-dumps:ro
-      - ./catalog-sync-exports:/srv/catalog-sync:ro
+      # Public keyless catalog mirror (target/VPS only). On the source node do
+      # not mount catalog-sync-exports here: the keyed /api/v1/catalog-sync/
+      # API is served by app, and a static mount would bypass its key.
+      # - ./catalog-sync-exports:/srv/catalog-sync:ro
       - nginx_cache:/var/cache/nginx
     read_only: true
     tmpfs:
