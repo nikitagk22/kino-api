@@ -17,7 +17,7 @@ import { buildDirectBatchQuery, directBatchId, isDirectBatchSource, type DirectB
 import { countryFilterClause, minVotesClause, parseMinVotes } from "../../../../lib/title-filters";
 import { creditsKey, groupCredits, type TitleCreditRow } from "../../../../lib/credits";
 import { applyExternalCollectionIds, applyLocalCollectionIds, collectionCard, collectionPayloadMeta, resolveCollection, type CollectionCard, type CollectionPayload, type ExternalCollectionIds } from "../../../../lib/collections";
-import { TMDB_LISTS, buildTmdbCollectionPayload, mergeTmdbCard, resolveTmdbList, tmdbCollectionAlias, tmdbListCard, type TmdbCard, type TmdbCollectionPayload, type TmdbLocalOverlay } from "../../../../lib/tmdb-collections";
+import { TMDB_LISTS, buildTmdbCollectionPayload, mergeTmdbCard, resolveTmdbList, tmdbCollectionAlias, tmdbListCard, validDate as isValidCalendarDate, type TmdbCard, type TmdbCollectionPayload, type TmdbLocalOverlay } from "../../../../lib/tmdb-collections";
 import { attachLocalRelationIds, boxOfficeForTitle, capActorCredits, cleanFactText, dedupeVideos, filterRelations, kpStaffPosterUrl, mergeStaffAndCredits, parseKpPerson, personResource, premieresForTitle, relationCounts, richIncludeValues, richMetadataForTitle, type KpPersonRow, type KpRelation, type RichMetadataRow } from "../../../../lib/rich-metadata";
 import { parseView, projectPayload, viewKindForPath, viewSupportsInclude } from "../../../../lib/resource-views";
 import { applySync, syncAuthorized, syncManifest, syncSchema } from "../../../../lib/database-sync";
@@ -174,8 +174,7 @@ function meta(page: number, limit: number, count: number, hasNext = count === li
 
 function validDate(value: string | null) {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
-  const parsed = new Date(`${value}T00:00:00.000Z`);
-  return Number.isNaN(parsed.getTime()) ? null : value;
+  return isValidCalendarDate(value);
 }
 
 const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:[Zz]|[+-](\d{2}):?(\d{2}))$/;
