@@ -373,7 +373,7 @@ DISABLE_API_AUTH=false
 | `CATALOG_SYNC_BASE_DATE` | `1970-01-01T00:00:00Z` | Дата базового дампа |
 | `CATALOG_SYNC_BASE_SEQ` | `0` | Номер базового изменения |
 | `CATALOG_SYNC_BASE_SOURCE_ID` | нулевой UUID | Идентификатор источника |
-| `CATALOG_SYNC_MAX_GAP_HOURS` | `4` | Допустимый разрыв истории |
+| `CATALOG_SYNC_MAX_GAP_HOURS` | `24` | Допустимый разрыв истории |
 | `CATALOG_SYNC_TABLES` | — | Список таблиц; пусто — встроенный |
 | `CATALOG_SYNC_EXCLUDED_COLUMNS` | — | JSON с исключёнными столбцами |
 | `CATALOG_SYNC_TABLE_POLICIES` | — | JSON с политиками таблиц |
