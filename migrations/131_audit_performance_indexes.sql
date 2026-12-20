@@ -15,3 +15,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_cast_crew_name_en_lower
 -- without a namespace predicate.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_api_response_cache_expires_at
   ON api_response_cache (expires_at);
+
+-- Expired recommendation-person cache rows are swept by maintenance too; the
+-- table has no secondary index on expires_at.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_recommendation_person_cache_expires_at
+  ON recommendation_person_cache (expires_at);
