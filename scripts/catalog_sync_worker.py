@@ -167,6 +167,17 @@ DEFAULT_MAX_GAP_HOURS = 24.0
 # requires a fresh seed instead of guessing.
 LEGACY_TABLE_RENAMES = {"items_minimal": "titles"}
 
+# Catalog sync invalidates only API-derived response cache namespaces.  Worker
+# technical caches (mapping source ETags, etc.) stay untouched.
+API_CACHE_NAMESPACE_PATTERNS = (
+    "title",
+    "title@e%",
+    "catalog",
+    "catalog@e%",
+    "tmdb-collection",
+    "tmdb-collection@e%",
+)
+
 TABLE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 FILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 RUN_AT_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -1929,6 +1940,21 @@ async def sync_sequences(conn: asyncpg.Connection, tables: Iterable[str]) -> Non
             )
 
 
+async def invalidate_api_response_cache(conn: asyncpg.Connection) -> str:
+    """Drop API response cache rows derived from catalog tables.
+
+    Only title/catalog namespaces (including epoch-suffixed variants) are
+    removed.  Technical namespaces such as mapping source ETags are not API
+    responses and stay intact.
+    """
+    patterns = list(API_CACHE_NAMESPACE_PATTERNS)
+    placeholders = ", ".join(f"${index}" for index in range(1, len(patterns) + 1))
+    return await conn.execute(
+        f"DELETE FROM api_response_cache WHERE namespace LIKE ANY(ARRAY[{placeholders}]::text[])",
+        *patterns,
+    )
+
+
 def plan_pending_files(
     files: Iterable[Mapping[str, Any]],
     applied_names: Iterable[str],
@@ -2268,6 +2294,8 @@ async def import_once(
                 totals["rows"] += operations
                 LOG.info("applied %s seq=%s operations=%s", name, file_seq, operations)
 
+            if not dry_run and totals["files"] > 0 and totals["rows"] > 0:
+                await invalidate_api_response_cache(target)
             if not dry_run:
                 await validate_no_scratch_values(target)
             if totals["files"] > 0 and not dry_run:

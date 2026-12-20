@@ -1350,5 +1350,52 @@ class PreflightSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(totals, {"files": 0, "rows": 0})
         self.assertFalse(any(url.endswith("/manifest.json") for url in session.requests))
 
+class ImportCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_import_invalidates_api_cache_after_applying_changes(self) -> None:
+        meta, manifest, routes, _ = _manifest_fixture()
+        source_id = manifest["source_id"]
+        # Only one pending file: target already applied seq 1.
+        manifest_one = {**manifest, "files": [manifest["files"][1]], "latest_seq": 2, "min_seq": 2}
+        routes = dict(routes)
+        routes["/manifest.json"] = (200, json.dumps(manifest_one).encode("utf-8"))
+        conn = _FakeConn(
+            columns=[("id", "integer"), ("media_type", "text"), ("title_ru", "text")],
+            migrations=["120_catalog_sync_applied_source_date.sql"],
+            applied=[{
+                "file_name": "catalog-a-1.json.gz",
+                "sha256": "x",
+                "source_id": source_id,
+                "export_seq": 1,
+                "source_created_at": datetime(2026, 12, 10, 9, tzinfo=timezone.utc),
+                "applied_at": datetime(2026, 12, 10, 10, tzinfo=timezone.utc),
+            }],
+        )
+        session = _FakeHttpSession(routes)
+        async def connect(*args, **kwargs):
+            return conn
+        async def fake_apply(*args, **kwargs):
+            return 3
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True), \
+                 mock.patch.object(worker.aiohttp, "ClientSession", lambda *a, **k: session, create=True), \
+                 mock.patch.object(worker, "apply_batch", fake_apply):
+                totals = await worker.import_once(
+                    "postgresql://example/test", "http://source.test", "",
+                    "2026-12-10T08:00:00Z", 24.0,
+                    ("titles",), {}, 5.0, False, None, False, str(Path(tmp) / "mirror"), 30, {},
+                    base_seq=0, base_source_id=source_id, fetch_interval=0.0,
+                )
+        self.assertEqual(totals["files"], 1)
+        self.assertEqual(totals["rows"], 3)
+        cache_deletes = [
+            (sql, args) for sql, args in conn.execute_calls
+            if "DELETE FROM api_response_cache" in sql
+        ]
+        self.assertEqual(len(cache_deletes), 1)
+        sql, args = cache_deletes[0]
+        self.assertIn("namespace LIKE ANY", sql)
+        self.assertEqual(tuple(args), ("title", "title@e%", "catalog", "catalog@e%", "tmdb-collection", "tmdb-collection@e%"))
+        self.assertTrue(any("INSERT INTO catalog_sync_applied" in sql for sql, _ in conn.execute_calls))
+
 if __name__ == "__main__":
     unittest.main()
