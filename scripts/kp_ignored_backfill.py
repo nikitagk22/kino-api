@@ -37,6 +37,7 @@ from kp_audit_worker import (  # noqa: E402
     resolve_candidate,
 )
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
 from mapping_validation import kp_candidate_confidence, kp_owner_action  # noqa: E402
 from provider_quota import (  # noqa: E402
     KP_LOCK_NAME,
@@ -266,23 +267,20 @@ async def run(args: argparse.Namespace) -> int:
 
 
 async def daemon() -> int:
-    while True:
-        now = datetime.now(timezone.utc)
-        next_at = next_run_at(now, RUN_AT, TIMEZONE)
-        print(f"next ignored backfill: {next_at.isoformat()} ({RUN_AT} {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run(argparse.Namespace(
-                min_year=DAILY_MIN_YEAR,
-                country=DAILY_COUNTRY,
-                exclude_country=DAILY_EXCLUDE_COUNTRY,
-                min_popularity=DAILY_MIN_POPULARITY,
-                limit=DAILY_LIMIT,
-                dry_run=False,
-                report=DAILY_REPORT,
-            ))
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
+    return await run_scheduled_daemon(
+        lambda: run(argparse.Namespace(
+            min_year=DAILY_MIN_YEAR,
+            country=DAILY_COUNTRY,
+            exclude_country=DAILY_EXCLUDE_COUNTRY,
+            min_popularity=DAILY_MIN_POPULARITY,
+            limit=DAILY_LIMIT,
+            dry_run=False,
+            report=DAILY_REPORT,
+        )),
+        run_at=RUN_AT,
+        timezone_name=TIMEZONE,
+        label="ignored backfill",
+    )
 
 
 def main() -> None:

@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cache_invalidation import invalidate_title_caches  # noqa: E402
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
 from text_validation import clean_text, has_cyrillic, russian_text  # noqa: E402
 
 DB_HOST = os.environ["DB_HOST"]
@@ -408,14 +409,12 @@ async def run_cycle(args: argparse.Namespace) -> int:
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
-        next_at = next_run_at(datetime.now(timezone.utc), RUN_AT, TIMEZONE)
-        print(f"next Alloha KP fallback: {next_at.isoformat()} ({RUN_AT} {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run_cycle(args)
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
-            print(f"Alloha KP fallback failed: {error!r}", flush=True)
+    return await run_scheduled_daemon(
+        lambda: run_cycle(args),
+        run_at=RUN_AT,
+        timezone_name=TIMEZONE,
+        label="Alloha KP fallback",
+    )
 
 
 def parse_ids(value: str) -> List[int]:

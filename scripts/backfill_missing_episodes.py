@@ -33,6 +33,7 @@ if str(ROOT) not in sys.path:
 
 from cache_invalidation import invalidate_title_caches  # noqa: E402
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
 from worker_runtime import env_limit  # noqa: E402
 from text_validation import clean_text, russian_text  # noqa: E402
 
@@ -304,14 +305,12 @@ async def run(args: argparse.Namespace) -> int:
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
-        next_at = next_run_at(datetime.now(timezone.utc), args.run_at, args.timezone)
-        print(f"next episode backfill: {next_at.isoformat()} ({args.run_at} {args.timezone})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run(args)
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
-            print(f"episode backfill failed: {error!r}", flush=True)
+    return await run_scheduled_daemon(
+        lambda: run(args),
+        run_at=args.run_at,
+        timezone_name=args.timezone,
+        label="episode backfill",
+    )
 
 
 def main() -> None:

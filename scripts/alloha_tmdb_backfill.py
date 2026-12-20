@@ -43,6 +43,8 @@ from scripts.alloha_bulk_import import (  # noqa: E402
     process_item,
 )
 
+from worker_runtime import run_scheduled_daemon  # noqa: E402
+
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.environ["DB_PORT"])
 DB_USER = os.environ["DB_USER"]
@@ -323,14 +325,14 @@ def next_run_at(now: datetime, hour: int, minute: int, timezone_name: str) -> da
 async def run_daemon(args: argparse.Namespace) -> int:
     hour, minute = parse_run_time(getattr(args, "run_at", None) or RUN_AT)
     timezone_name = getattr(args, "timezone", None) or TIMEZONE
-    while True:
-        target = next_run_at(datetime.now(timezone.utc), hour, minute, timezone_name)
-        logger.info("Next Alloha TMDB backfill: %s", target.isoformat())
-        await asyncio.sleep(max(1.0, (target - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run(args)
-        except Exception:  # noqa: BLE001
-            logger.exception("Alloha TMDB backfill failed; keeping the daemon alive")
+    return await run_scheduled_daemon(
+        lambda: run(args),
+        run_at=f"{hour:02d}:{minute:02d}",
+        timezone_name=timezone_name,
+        label="Alloha TMDB backfill",
+        emit=logger.info,
+        next_at_fn=lambda now: next_run_at(now, hour, minute, timezone_name),
+    )
 
 
 def main() -> None:

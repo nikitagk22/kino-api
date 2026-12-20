@@ -11,7 +11,7 @@ import asyncio
 import os
 import signal
 from datetime import date, datetime, timezone
-from typing import Any, Awaitable, Iterable, Sequence
+from typing import Any, Awaitable, Callable, Iterable, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -260,3 +260,70 @@ async def mark_stale_running_failed(
         job_name,
         error_message,
     )
+
+
+async def run_scheduled_daemon(
+    run_once: Callable[[], Awaitable[Any]],
+    *,
+    run_at: str,
+    timezone_name: str,
+    label: str,
+    weekday: int | None = None,
+    emit: Callable[[str], None] | None = None,
+    next_at_fn: Callable[[datetime], datetime] | None = None,
+    catch_up: bool = True,
+) -> int:
+    """Run a scheduled worker until SIGTERM/SIGINT with startup catch-up.
+
+    If today's scheduled time already passed (and the weekday matches for
+    weekly jobs), the job runs once immediately because there is no separate
+    successful-run log for these workers.  Their queues are idempotent.
+    """
+
+    def log(message: str) -> None:
+        if emit is not None:
+            emit(message)
+        else:
+            print(message, flush=True)
+
+    stop = install_stop_handlers()
+    times = parse_run_times(run_at)
+
+    async def invoke() -> bool:
+        try:
+            await await_with_stop(run_once(), stop)
+        except asyncio.CancelledError:
+            return False
+        except Exception as error:  # noqa: BLE001 - keep the daemon alive
+            log(f"{label} failed: {error!r}")
+        return not stop.is_set()
+
+    if catch_up and catch_up_due(
+        datetime.now(timezone.utc), times, timezone_name, None, weekday=weekday
+    ):
+        log(f"{label}: catch-up run is due")
+        if not await invoke():
+            return 0
+
+    while not stop.is_set():
+        now = datetime.now(timezone.utc)
+        if next_at_fn is not None:
+            target = next_at_fn(now)
+        elif weekday is not None:
+            from imdb_dataset import next_weekday_run_at
+
+            target = next_weekday_run_at(now, run_at, timezone_name, weekday)
+        else:
+            from imdb_dataset import next_run_at
+
+            target = next_run_at(now, run_at, timezone_name)
+        log(f"next {label}: {target.isoformat()} ({run_at} {timezone_name})")
+        if await sleep_or_stop(
+            max(1.0, (target - datetime.now(timezone.utc)).total_seconds()), stop
+        ):
+            break
+        if stop.is_set():
+            break
+        if not await invoke():
+            break
+    return 0

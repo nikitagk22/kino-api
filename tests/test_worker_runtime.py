@@ -30,6 +30,7 @@ from worker_runtime import (
     mark_stale_running_failed,
     optional_env_limit,
     positive_limit,
+    run_scheduled_daemon,
     scheduled_slot_today,
     sleep_or_stop,
 )
@@ -99,6 +100,82 @@ class LocalDateAndCatchUpTests(unittest.TestCase):
         now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
         self.assertTrue(catch_up_due(now, "09:00", "UTC", None, weekday=6))
         self.assertFalse(catch_up_due(now, "09:00", "UTC", None, weekday=0))
+
+
+class ScheduledDaemonTests(unittest.TestCase):
+    def test_catch_up_runs_immediately_after_missed_schedule(self) -> None:
+        import worker_runtime
+        from datetime import timedelta
+
+        fixed_now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)  # 15:00 Minsk
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        calls = []
+
+        async def scenario():
+            stop = asyncio.Event()
+
+            async def run_once():
+                calls.append("run")
+                stop.set()
+
+            with patch.object(worker_runtime, "datetime", FixedDateTime), \
+                 patch.object(worker_runtime, "install_stop_handlers", lambda: stop):
+                code = await run_scheduled_daemon(
+                    run_once,
+                    run_at="09:00",
+                    timezone_name="Europe/Minsk",
+                    label="test worker",
+                    emit=lambda _msg: None,
+                )
+            return code
+
+        code = asyncio.run(scenario())
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["run"])
+
+    def test_future_schedule_waits_without_catch_up(self) -> None:
+        import worker_runtime
+        from datetime import timedelta
+
+        fixed_now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)  # 15:00 Minsk
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        calls = []
+
+        async def scenario():
+            stop = asyncio.Event()
+
+            async def run_once():
+                calls.append("run")
+
+            async def fake_sleep(_seconds, stop_event):
+                stop_event.set()
+                return True
+
+            with patch.object(worker_runtime, "datetime", FixedDateTime), \
+                 patch.object(worker_runtime, "install_stop_handlers", lambda: stop), \
+                 patch.object(worker_runtime, "sleep_or_stop", fake_sleep):
+                code = await run_scheduled_daemon(
+                    run_once,
+                    run_at="18:00",
+                    timezone_name="Europe/Minsk",
+                    label="test worker",
+                    emit=lambda _msg: None,
+                )
+            return code
+
+        code = asyncio.run(scenario())
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [])
 
 
 class _Tx:

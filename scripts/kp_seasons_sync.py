@@ -49,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cache_invalidation import invalidate_title_caches  # noqa: E402
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
 from worker_runtime import env_limit  # noqa: E402
 from provider_keys import kp_api_key  # noqa: E402
 from provider_quota import (  # noqa: E402
@@ -663,14 +664,12 @@ async def main_async(args: argparse.Namespace) -> int:
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
-        next_at = next_run_at(datetime.now(timezone.utc), RUN_AT, TIMEZONE)
-        print(f"next KP seasons sync: {next_at.isoformat()} ({RUN_AT} {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await main_async(args)
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
-            print(f"KP seasons sync failed: {error!r}", flush=True)
+    return await run_scheduled_daemon(
+        lambda: main_async(args),
+        run_at=RUN_AT,
+        timezone_name=TIMEZONE,
+        label="KP seasons sync",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
