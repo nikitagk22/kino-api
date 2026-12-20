@@ -2174,13 +2174,14 @@ async function seasonSkipMarkers(
 async function people(request: NextRequest) {
   const { limit, page, offset } = pagination(request);
   const term = request.nextUrl.searchParams.get("q")?.trim();
-  const values = term ? [`${term}%`, limit + 1, offset] : [limit + 1, offset];
+  const values = term ? [term, limit + 1, offset] : [limit + 1, offset];
   const resultRows = await memoizeAsync(`people:${term?.toLocaleLowerCase() ?? "all"}:${page}:${limit}`, 30_000, async () => {
     const result = await query(
       `SELECT id, name_ru, name_en, profile_path, birth_date,
               death_date, place_of_birth, imdb_id, known_for_department, popularity
        FROM cast_crew
-       ${term ? "WHERE lower(name_ru) LIKE lower($1) OR lower(name_en) LIKE lower($1)" : ""}
+       ${term ? `WHERE (lower(name_ru) >= lower($1) AND lower(name_ru) < (lower($1) || E'\\uFFFF'))
+                   OR (lower(name_en) >= lower($1) AND lower(name_en) < (lower($1) || E'\\uFFFF'))` : ""}
        ORDER BY name_ru NULLS LAST, name_en NULLS LAST LIMIT $${term ? 2 : 1} OFFSET $${term ? 3 : 2}`, values,
     );
     return result.rows;

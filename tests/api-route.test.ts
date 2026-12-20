@@ -436,3 +436,19 @@ describe("catalog stats freshness", () => {
     expect(payload.meta).toMatchObject({ stale: true, source: "catalog_stats", updatedAt: old });
   });
 });
+
+describe("people prefix query", () => {
+  it("uses index-friendly lower(name) range predicates instead of OR LIKE", async () => {
+    dbMock.query.mockResolvedValueOnce({
+      rows: [{ id: 1, name_ru: "Иван", name_en: "Ivan" }],
+      rowCount: 1,
+    });
+    const response = await callGet("people?q=Ив&limit=10&page=1");
+    expect(response.status).toBe(200);
+    const sql = String(dbMock.query.mock.calls[0][0]);
+    expect(sql).toContain("lower(name_ru) >= lower($1)");
+    expect(sql).toContain("lower(name_en) >= lower($1)");
+    expect(sql).not.toContain("LIKE");
+    expect(dbMock.query.mock.calls[0][1]).toEqual(["Ив", 11, 0]);
+  });
+});
