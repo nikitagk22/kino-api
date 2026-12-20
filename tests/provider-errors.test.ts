@@ -54,7 +54,7 @@ process.env.LAZY_ENRICH_TIMEOUT_MS = "2000";
 process.env.INTRODB_API_KEYS = "";
 process.env.INTRODB_API_BASE = "https://introdb.test";
 
-const { enrichTitleOmdb, enrichTitleImages } = await import("../lib/lazy-cache");
+const { enrichTitleOmdb, enrichTitleImages, enrichTitleOmdbDetailed, enrichTitleImagesDetailed } = await import("../lib/lazy-cache");
 
 function omdbRow(overrides: Partial<TitleRow> = {}): TitleRow {
   return {
@@ -160,5 +160,37 @@ describe("Kinopoisk image provider failures", () => {
     await enrichTitleImages(imageRow());
     const cooldown = providerKeyCalls();
     expect(cooldown[0].values.slice(2, 4)).toEqual([3600, "forbidden"]);
+  });
+});
+
+describe("title enrichment degradation status", () => {
+  it("reports degraded when OMDb or Kinopoisk fails", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 500 })));
+    const omdb = await enrichTitleOmdbDetailed(omdbRow());
+    expect(omdb.status).toBe("degraded");
+    const images = await enrichTitleImagesDetailed(imageRow());
+    expect(images.status).toBe("degraded");
+  });
+
+  it("reports ok when OMDb returns ratings", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      Response: "True",
+      Ratings: [{ Source: "Rotten Tomatoes", Value: "79%" }],
+    }), { status: 200, headers: { "content-type": "application/json" } })));
+    const result = await enrichTitleOmdbDetailed(omdbRow());
+    expect(result.status).toBe("ok");
+    expect(result.row.omdb_ratings).toEqual([{ Source: "Rotten Tomatoes", Value: "79%" }]);
+  });
+
+  it("reports skipped when enrichment is not configured or already complete", async () => {
+    const result = await enrichTitleOmdbDetailed(omdbRow({
+      omdb_ratings: [{ Source: "Rotten Tomatoes", Value: "79%" }],
+      omdb_status: "done",
+    }));
+    expect(result.status).toBe("skipped");
+    const images = await enrichTitleImagesDetailed(imageRow({
+      mapping_status: "conflict",
+    }));
+    expect(images.status).toBe("skipped");
   });
 });

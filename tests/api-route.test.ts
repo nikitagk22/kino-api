@@ -40,8 +40,8 @@ const rateLimitMock = vi.hoisted(() => ({
 }));
 
 const lazyMock = vi.hoisted(() => ({
-  enrichTitleImages: vi.fn(async (row: unknown) => row),
-  enrichTitleOmdb: vi.fn(async (row: unknown) => row),
+  enrichTitleImagesDetailed: vi.fn(async (row: unknown) => ({ row, status: "skipped" })),
+  enrichTitleOmdbDetailed: vi.fn(async (row: unknown) => ({ row, status: "skipped" })),
   getOrFetchSkipMarkers: vi.fn(),
   getSeasonSkipMarkers: vi.fn(),
   parseSkipProviders: vi.fn(() => ({ mode: "auto", providers: [] })),
@@ -121,10 +121,10 @@ beforeEach(() => {
   dbMock.query.mockResolvedValue({ rows: [], rowCount: 0 });
   dbMock.queryPrepared.mockReset();
   dbMock.queryPrepared.mockResolvedValue({ rows: [], rowCount: 0 });
-  lazyMock.enrichTitleImages.mockClear();
-  lazyMock.enrichTitleImages.mockImplementation(async (row: unknown) => row);
-  lazyMock.enrichTitleOmdb.mockClear();
-  lazyMock.enrichTitleOmdb.mockImplementation(async (row: unknown) => row);
+  lazyMock.enrichTitleImagesDetailed.mockClear();
+  lazyMock.enrichTitleImagesDetailed.mockImplementation(async (row: unknown) => ({ row, status: "skipped" }));
+  lazyMock.enrichTitleOmdbDetailed.mockClear();
+  lazyMock.enrichTitleOmdbDetailed.mockImplementation(async (row: unknown) => ({ row, status: "skipped" }));
   lazyMock.acquireDistributedQuota.mockClear();
   lazyMock.acquireDistributedQuota.mockResolvedValue(true);
   cacheMock.write.mockClear();
@@ -181,5 +181,92 @@ describe("changes cursor precision", () => {
     expect(dbMock.query.mock.calls[0][1]?.[0]).toBe("2026-01-01T10:00:00.123456Z");
     const bad = await callGet("changes?since=2026-02-31T10:00:00Z");
     expect(bad.status).toBe(400);
+  });
+});
+
+function titleRowFixture(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 550,
+    media_type: "movie",
+    title_ru: "Бойцовский клуб",
+    title_en: "Fight Club",
+    original_title: "Fight Club",
+    overview_ru: null,
+    overview_en: null,
+    tagline_ru: null,
+    tagline_en: null,
+    short_description_ru: null,
+    year: 1999,
+    release_date: "1999-10-15",
+    runtime: 139,
+    genres_ru: "драма",
+    countries_ru: "США",
+    country_codes: ["US"],
+    age_rating: "18+",
+    rating_tmdb: 8.4,
+    votes_tmdb: 100,
+    rating_kp: null,
+    votes_kp: null,
+    rating_imdb: null,
+    votes_imdb: null,
+    tmdb_poster_path: "/poster.jpg",
+    tmdb_backdrop_path: null,
+    apbugall_poster_path: null,
+    cover_url: null,
+    logo_url: null,
+    tmdb_posters: null,
+    tmdb_backdrops: null,
+    kp_images: null,
+    kp_stills: null,
+    budget: null,
+    revenue: null,
+    popularity: 10,
+    voiceovers: [],
+    trailer_key_ru: null,
+    trailer_key_en: null,
+    kp_id: 361,
+    kp_year: null,
+    kp_release_date: null,
+    kp_status: "done",
+    mapping_status: "verified",
+    mapping_conflict: null,
+    imdb_id: "tt0137523",
+    status: "Released",
+    updated_at: "2026-01-01T00:00:00.000Z",
+    shikimori_id: null,
+    myanimelist_id: null,
+    rating_shikimori: null,
+    rating_mal: null,
+    anime_genres_ru: null,
+    anime_studios: null,
+    omdb_ratings: null,
+    omdb_status: null,
+    ...overrides,
+  };
+}
+
+describe("title card degraded enrichment caching", () => {
+  it("caches a degraded title response with a short TTL", async () => {
+    dbMock.queryPrepared.mockResolvedValueOnce({ rows: [titleRowFixture()], rowCount: 1 });
+    lazyMock.enrichTitleOmdbDetailed.mockImplementation(async (row: unknown) => ({ row, status: "degraded" }));
+    const response = await callGet("titles/by/tmdb/550?type=movie");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.meta.degraded).toBe(true);
+    expect(cacheMock.write).toHaveBeenCalledTimes(1);
+    expect(cacheMock.write.mock.calls[0][3]).toBe(60);
+  });
+
+  it("caches a complete title response for the full TTL", async () => {
+    dbMock.queryPrepared.mockResolvedValueOnce({ rows: [titleRowFixture()], rowCount: 1 });
+    lazyMock.enrichTitleOmdbDetailed.mockImplementation(async (row: unknown) => ({
+      row: { ...(row as object), omdb_status: "done" },
+      status: "ok",
+    }));
+    const response = await callGet("titles/by/tmdb/550?type=movie");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.meta).not.toHaveProperty("degraded");
+    expect(cacheMock.write.mock.calls[0][3]).toBe(21600);
   });
 });

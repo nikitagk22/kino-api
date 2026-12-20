@@ -306,16 +306,34 @@ export function kinopoiskDetailsAreRecent(
   return Number.isFinite(timestamp) && now - timestamp < KP_IMAGES_RECHECK_MS;
 }
 
-export async function enrichTitleImages(row: TitleRow) {
-  if (row.mapping_status !== null && row.mapping_status !== "verified") return row;
+export type EnrichmentStatus = "ok" | "skipped" | "degraded";
+
+export interface TitleEnrichmentResult {
+  row: TitleRow;
+  status: EnrichmentStatus;
+}
+
+export function shouldFetchKinopoiskImages(row: TitleRow): boolean {
+  if (row.mapping_status !== null && row.mapping_status !== "verified") return false;
+  if (!process.env.KP_API_KEY?.trim() || !row.kp_id) return false;
   if (!enabled || (row.kp_images && Object.keys(row.kp_images).length > 0)
-    || ["not_found", "ignored", "processing"].includes(row.kp_status ?? "")) return row;
+    || ["not_found", "ignored", "processing"].includes(row.kp_status ?? "")) return false;
   // A card whose Kinopoisk details were fetched recently is already known to
   // have no usable images. Retrying it on every request costs a ~2 s upstream
   // call and cannot change the result until the details are re-checked.
-  if (row.kp_status === "done" && kinopoiskDetailsAreRecent(row.kp_details_checked_at)) return row;
+  if (row.kp_status === "done" && kinopoiskDetailsAreRecent(row.kp_details_checked_at)) return false;
+  return true;
+}
+
+export async function enrichTitleImagesDetailed(row: TitleRow): Promise<TitleEnrichmentResult> {
+  if (!shouldFetchKinopoiskImages(row)) return { row, status: "skipped" };
   const images = await fetchKinopoiskImages(row);
-  return images ? { ...row, kp_images: images } : row;
+  if (!images) return { row, status: "degraded" };
+  return { row: { ...row, kp_images: images }, status: "ok" };
+}
+
+export async function enrichTitleImages(row: TitleRow) {
+  return (await enrichTitleImagesDetailed(row)).row;
 }
 
 export function parseIntroDbSegment(data: unknown, name: string): [number | null, number | null] {
@@ -2395,36 +2413,40 @@ export function omdbRateLimitExpired(updatedAt: string | Date | null | undefined
   return !Number.isFinite(timestamp) || now - timestamp >= omdbRateLimitCooldownMs;
 }
 
-export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
+export async function enrichTitleOmdbDetailed(row: TitleRow): Promise<TitleEnrichmentResult> {
   const key = process.env.OMDB_API_KEY?.trim();
   const imdbId = row.imdb_id;
-  if (!enabled || !key || !imdbId || !imdbId.startsWith("tt")) return row;
-  if (row.omdb_ratings && row.omdb_ratings.length > 0) return row;
-  if (["done", "not_found", "ignored", "processing"].includes(row.omdb_status ?? "")) return row;
+  if (!enabled || !key || !imdbId || !imdbId.startsWith("tt")) return { row, status: "skipped" };
+  if (row.omdb_ratings && row.omdb_ratings.length > 0) return { row, status: "skipped" };
+  if (["done", "not_found", "ignored", "processing"].includes(row.omdb_status ?? "")) return { row, status: "skipped" };
   if (row.omdb_status === "rate_limited" && !omdbRateLimitExpired(row.updated_at)) {
     const availableKey = await getAvailableProviderKey("omdb", [key]).catch(() => null);
-    if (!availableKey) return row;
+    if (!availableKey) return { row, status: "degraded" };
   }
-  if (Date.now() < omdbLazyBudgetExhaustedUntil) return row;
+  if (Date.now() < omdbLazyBudgetExhaustedUntil) return { row, status: "degraded" };
   const availableKey = await getAvailableProviderKey("omdb", [key]).catch(() => key);
-  if (!availableKey) return row;
+  if (!availableKey) return { row, status: "degraded" };
 
   const lockKey = `omdb:details:${imdbId}`;
-  const ratings = await runLocked<OmdbRating[]>(lockKey, async (client) => {
+  const outcome = await runLocked<{ status: EnrichmentStatus; ratings?: OmdbRating[] }>(lockKey, async (client) => {
     try {
       const current = await client.query<{ omdb_ratings: OmdbRating[] | null; omdb_status: string | null; updated_at: string | null }>(
         "SELECT omdb_ratings, omdb_status, updated_at FROM titles WHERE id=$1 AND media_type=$2",
         [row.id, row.media_type],
       );
       const stored = current.rows[0];
-      if (stored?.omdb_ratings && stored.omdb_ratings.length > 0) return stored.omdb_ratings;
-      if (["done", "not_found", "ignored", "processing"].includes(stored?.omdb_status ?? "")) return null;
+      if (stored?.omdb_ratings && stored.omdb_ratings.length > 0) {
+        return { status: "ok" as const, ratings: stored.omdb_ratings };
+      }
+      if (["done", "not_found", "ignored", "processing"].includes(stored?.omdb_status ?? "")) {
+        return { status: "skipped" as const };
+      }
       if (stored?.omdb_status === "rate_limited" && !omdbRateLimitExpired(stored.updated_at)) {
         const availableKey = await getAvailableProviderKey("omdb", [key]).catch(() => null);
-        if (!availableKey) return null;
+        if (!availableKey) return { status: "degraded" as const };
       }
-      if (Date.now() < omdbLazyBudgetExhaustedUntil) return null;
-      if (!(await getAvailableProviderKey("omdb", [key]).catch(() => key))) return null;
+      if (Date.now() < omdbLazyBudgetExhaustedUntil) return { status: "degraded" as const };
+      if (!(await getAvailableProviderKey("omdb", [key]).catch(() => key))) return { status: "degraded" as const };
 
       await omdbLimiter.acquire();
       const reservation = await reserveProviderRequest("omdb:lazy", { dailyLimit: omdbLazyDailyLimit });
@@ -2434,7 +2456,7 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
           console.warn("[lazy-enrichment] OMDb daily lazy budget exhausted");
           omdbLazyBudgetWarnedAt = Date.now();
         }
-        return null;
+        return { status: "degraded" as const };
       }
       const apiBaseUrl = apiBase(process.env.OMDB_API_BASE);
       const url = `${apiBaseUrl}/?apikey=${encodeURIComponent(key)}&i=${encodeURIComponent(imdbId)}`;
@@ -2449,7 +2471,7 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
         } else {
           await client.query("UPDATE titles SET omdb_status='error', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
         }
-        return null;
+        return { status: "degraded" as const };
       }
       if (response.status !== 200) throw new Error(`OMDb HTTP ${response.status}`);
 
@@ -2459,10 +2481,10 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
           console.warn("[lazy-enrichment] OMDb rate limit reached:", sanitizeSensitiveText(String(data.Error)));
           await markProviderKeyCooldown("omdb", key, omdbKeyCooldownSec, "rate_limited").catch(() => undefined);
           await client.query("UPDATE titles SET omdb_status='rate_limited', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
-          return null;
+          return { status: "degraded" as const };
         }
         await client.query("UPDATE titles SET omdb_status='not_found' WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
-        return null;
+        return { status: "skipped" as const };
       }
 
       const rawRatings = Array.isArray(data.Ratings) ? data.Ratings : [];
@@ -2471,12 +2493,20 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
         "UPDATE titles SET omdb_ratings=$1::jsonb, omdb_status='done' WHERE id=$2 AND media_type=$3",
         [JSON.stringify(ratingsList), row.id, row.media_type],
       );
-      return ratingsList;
+      return { status: "ok" as const, ratings: ratingsList };
     } catch (cause) {
       console.warn("[lazy-enrichment] OMDb request failed", sanitizeErrorText(cause));
-      return null;
+      return { status: "degraded" as const };
     }
   });
 
-  return ratings ? { ...row, omdb_ratings: ratings, omdb_status: "done" } : row;
+  if (!outcome) return { row, status: "degraded" };
+  if (outcome.ratings) {
+    return { row: { ...row, omdb_ratings: outcome.ratings, omdb_status: "done" }, status: "ok" };
+  }
+  return { row, status: outcome.status };
+}
+
+export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
+  return (await enrichTitleOmdbDetailed(row)).row;
 }

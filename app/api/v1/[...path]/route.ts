@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createHash, randomUUID } from "node:crypto";
 import { query, queryPrepared } from "../../../../lib/db";
 import { authorize, error, finiteNumber, integer, isMasterApiKey, json, splitList } from "../../../../lib/http";
-import { enrichTitleImages, enrichTitleOmdb, getOrFetchSkipMarkers, getSeasonSkipMarkers, parseSkipProviders, resolveSkipEpisode } from "../../../../lib/lazy-cache";
+import { enrichTitleImagesDetailed, enrichTitleOmdbDetailed, getOrFetchSkipMarkers, getSeasonSkipMarkers, parseSkipProviders, resolveSkipEpisode } from "../../../../lib/lazy-cache";
 import type { SkipProviderData } from "../../../../lib/skip-markers";
 import { type MediaType, type TitleRow, type SceneSeasonTitles, type AnimeFillerType, titleResource } from "../../../../lib/types";
 import { checkIpRateLimit } from "../../../../lib/rate-limit";
@@ -396,6 +396,8 @@ async function animeTitles(request: NextRequest) {
 }
 
 const titleInFlight = new Map<string, Promise<Response>>();
+const TITLE_CACHE_TTL_SECONDS = 21600;
+const DEGRADED_TITLE_CACHE_TTL_SECONDS = 60;
 
 async function getTitle(request: NextRequest, type: MediaType, tmdbId: number) {
   const includeKey = [...new Set(splitList(request.nextUrl.searchParams.get("include")))].sort().join(",") || "base";
@@ -413,7 +415,13 @@ async function getTitle(request: NextRequest, type: MediaType, tmdbId: number) {
     const response = await titleResponse(request, result.rows[0], locale);
     if (response.ok) {
       const payload = await response.clone().json();
-      await writeSharedCache(cacheKey, "title", payload, 21600);
+      const degraded = Boolean((payload as { meta?: { degraded?: boolean } })?.meta?.degraded);
+      await writeSharedCache(
+        cacheKey,
+        "title",
+        payload,
+        degraded ? DEGRADED_TITLE_CACHE_TTL_SECONDS : TITLE_CACHE_TTL_SECONDS,
+      );
     }
     return response;
   })();
@@ -459,12 +467,17 @@ async function titleResponse(request: NextRequest, title: TitleRow, locale = req
   // Images and OMDb update independent columns; the rich families and staff
   // are also independent read-only queries. Run them in parallel so a cold
   // card waits for the slowest provider, not the sum of all of them.
-  const [imageRow, omdbRow, richResult, staffCredits] = await Promise.all([
-    include.has("images") ? enrichTitleImages(title) : Promise.resolve(title),
-    enrichTitleOmdb(title),
+  const [imageResult, omdbResult, richResult, staffCredits] = await Promise.all([
+    include.has("images")
+      ? enrichTitleImagesDetailed(title)
+      : Promise.resolve({ row: title, status: "skipped" as const }),
+    enrichTitleOmdbDetailed(title),
     needsRich ? loadRichMetadata(title.id, title.media_type, kpRichId) : Promise.resolve(null),
     include.has("staff") ? creditsRows(title.id, title.media_type) : Promise.resolve([]),
   ]);
+  const imageRow = imageResult.row;
+  const omdbRow = omdbResult.row;
+  const degraded = imageResult.status === "degraded" || omdbResult.status === "degraded";
   let rich = richResult;
   if (rich && include.has("relations") && rich.relations?.length) {
     rich = { ...rich, relations: attachLocalRelationIds(rich.relations, await loadRelationLocalIds(rich.relations)) };
@@ -477,7 +490,7 @@ async function titleResponse(request: NextRequest, title: TitleRow, locale = req
   };
   return json({
     data: { ...titleResource(row, include, locale), ...richMetadataForTitle(row, rich, include, staffCredits) },
-    meta: { included: [...include] },
+    meta: { included: [...include], ...(degraded ? { degraded: true } : {}) },
   });
 }
 
