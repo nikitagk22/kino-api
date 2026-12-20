@@ -354,3 +354,19 @@ describe("rare genre validation", () => {
     expect(dbMock.query).not.toHaveBeenCalled();
   });
 });
+
+describe("changes 304 response headers", () => {
+  it("keeps CORS and Vary headers on not-modified responses", async () => {
+    const rows = [{ id: 1, media_type: "movie", updated_at: "2026-01-01T10:00:00.000001Z", kp_id: 1 }];
+    dbMock.query.mockResolvedValue({ rows, rowCount: rows.length });
+    const first = await callGet("changes?limit=10");
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const second = await callGet("changes?limit=10", { headers: { "if-none-match": etag! } });
+    expect(second.status).toBe(304);
+    expect(second.headers.get("access-control-allow-origin")).toBe("*");
+    expect(second.headers.get("vary")).toContain("Accept-Language");
+    expect(second.headers.get("access-control-expose-headers")).toContain("X-Request-Id");
+  });
+});

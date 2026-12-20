@@ -2417,7 +2417,16 @@ async function changes(request: NextRequest) {
   };
   const etag = `"${createHash("sha1").update(JSON.stringify(payload)).digest("hex")}"`;
   if (request.headers.get("if-none-match") === etag) {
-    return new NextResponse(null, { status: 304, headers: { ETag: etag, "Cache-Control": "private, no-store" } });
+    return new NextResponse(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": "private, no-store",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "X-Request-Id, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Scope, Retry-After",
+        "Vary": "Accept-Language",
+      },
+    });
   }
   return json(payload, { headers: { ETag: etag } });
 }
