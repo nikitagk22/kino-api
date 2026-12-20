@@ -5,6 +5,8 @@ export interface ApiMetricItem {
   endpoint: string;
   status: number;
   durationMs: number;
+  /** Epoch milliseconds when the request happened; defaults to record time. */
+  timestamp?: number;
 }
 
 export function normalizeEndpoint(pathSegments: string[]): string {
@@ -68,49 +70,52 @@ interface AggregatedMetric {
   maxDurationMs: number;
 }
 
+const MAX_PENDING_METRICS = 10_000;
+const FLUSH_INTERVAL_MS = 10_000;
 const pendingQueue: ApiMetricItem[] = [];
 let flushTimeout: NodeJS.Timeout | null = null;
-let isFlushing = false;
+let flushPromise: Promise<void> | null = null;
 
-function getHourBucket(date = new Date()): string {
-  const d = new Date(date);
+function getHourBucket(timestamp = Date.now()): string {
+  const d = new Date(timestamp);
   d.setMinutes(0, 0, 0);
   return d.toISOString();
 }
 
+function scheduleFlush(delayMs = FLUSH_INTERVAL_MS) {
+  if (flushTimeout) return;
+  flushTimeout = setTimeout(() => {
+    flushTimeout = null;
+    void flushMetrics();
+  }, delayMs);
+  flushTimeout.unref?.();
+}
+
 export function recordApiMetric(metric: ApiMetricItem) {
-  pendingQueue.push(metric);
+  pendingQueue.push({ ...metric, timestamp: metric.timestamp ?? Date.now() });
+  if (pendingQueue.length > MAX_PENDING_METRICS) {
+    pendingQueue.splice(0, pendingQueue.length - MAX_PENDING_METRICS);
+  }
 
   if (pendingQueue.length >= 100) {
     void flushMetrics();
   } else if (!flushTimeout) {
-    flushTimeout = setTimeout(() => {
-      flushTimeout = null;
-      void flushMetrics();
-    }, 10_000);
+    scheduleFlush();
   }
 }
 
-export async function flushMetrics(): Promise<void> {
-  if (isFlushing || pendingQueue.length === 0) return;
-  isFlushing = true;
-
+async function doFlushMetrics(): Promise<void> {
   if (flushTimeout) {
     clearTimeout(flushTimeout);
     flushTimeout = null;
   }
-
   const items = pendingQueue.splice(0, pendingQueue.length);
-  if (items.length === 0) {
-    isFlushing = false;
-    return;
-  }
+  if (items.length === 0) return;
 
   const map = new Map<string, AggregatedMetric>();
-  const defaultBucket = getHourBucket();
-
   for (const item of items) {
-    const key = `${defaultBucket}|${item.keyPrefix}|${item.endpoint}|${item.status}`;
+    const bucketHour = getHourBucket(item.timestamp ?? Date.now());
+    const key = `${bucketHour}|${item.keyPrefix}|${item.endpoint}|${item.status}`;
     const existing = map.get(key);
     if (existing) {
       existing.requests += 1;
@@ -120,7 +125,7 @@ export async function flushMetrics(): Promise<void> {
       }
     } else {
       map.set(key, {
-        bucketHour: defaultBucket,
+        bucketHour,
         keyPrefix: item.keyPrefix,
         endpoint: item.endpoint,
         status: item.status,
@@ -132,10 +137,7 @@ export async function flushMetrics(): Promise<void> {
   }
 
   const records = Array.from(map.values());
-  if (records.length === 0) {
-    isFlushing = false;
-    return;
-  }
+  if (records.length === 0) return;
 
   try {
     const bucketHours = records.map((r) => r.bucketHour);
@@ -162,8 +164,35 @@ export async function flushMetrics(): Promise<void> {
       [bucketHours, keyPrefixes, endpoints, statuses, requests, totals, maxes],
     );
   } catch (cause) {
+    // Keep the batch for the next retry instead of dropping metrics on a
+    // transient database error. Failed items go first, ahead of newer ones.
+    pendingQueue.unshift(...items);
+    if (pendingQueue.length > MAX_PENDING_METRICS) {
+      pendingQueue.length = MAX_PENDING_METRICS;
+    }
     console.warn("[metrics] Failed to flush api metrics to db", cause);
-  } finally {
-    isFlushing = false;
+    scheduleFlush();
   }
 }
+
+export function flushMetrics(): Promise<void> {
+  if (flushPromise) return flushPromise;
+  flushPromise = doFlushMetrics().finally(() => {
+    flushPromise = null;
+  });
+  return flushPromise;
+}
+
+let shutdownHooksInstalled = false;
+
+function installShutdownHooks() {
+  if (shutdownHooksInstalled) return;
+  shutdownHooksInstalled = true;
+  const flushOnShutdown = () => {
+    void flushMetrics();
+  };
+  process.once("SIGTERM", flushOnShutdown);
+  process.once("SIGINT", flushOnShutdown);
+}
+
+installShutdownHooks();
