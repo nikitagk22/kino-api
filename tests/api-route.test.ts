@@ -370,3 +370,25 @@ describe("changes 304 response headers", () => {
     expect(second.headers.get("access-control-expose-headers")).toContain("X-Request-Id");
   });
 });
+
+describe("TMDB list negative cache", () => {
+  it("caches a 404 negative result instead of refetching TMDB", async () => {
+    providerMock.providerRequest.mockResolvedValue({
+      status: 404,
+      ok: false,
+      headers: new Headers(),
+      body: "",
+    });
+    const first = await callGet("collections/tmdb/lists/trending-all-day");
+    expect(first.status).toBe(404);
+    const second = await callGet("collections/tmdb/lists/trending-all-day");
+    expect(second.status).toBe(404);
+    expect(providerMock.providerRequest).toHaveBeenCalledTimes(1);
+    expect(cacheMock.write).toHaveBeenCalledWith(
+      "list:trending-all-day:ru-RU:1",
+      "tmdb-collection",
+      expect.objectContaining({ __kino_cache_negative__: true }),
+      300,
+    );
+  });
+});

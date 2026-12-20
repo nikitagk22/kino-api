@@ -3189,7 +3189,13 @@ async function tmdbList(request: NextRequest, alias: string) {
       TMDB_COLLECTION_CACHE_NAMESPACE,
       tmdbCacheTtlSeconds(),
       async () => {
-        const data = await fetchTmdbJson(resolved.path, { language, page: String(page) });
+        let data: Record<string, unknown>;
+        try {
+          data = await fetchTmdbJson(resolved.path, { language, page: String(page) });
+        } catch (cause) {
+          if (cause instanceof TmdbRequestError && cause.status === 404) return null;
+          throw cause;
+        }
         const rawResults = Array.isArray(data.results) ? data.results : [];
         const cards = rawResults
           .map((item) => item && typeof item === "object"
@@ -3219,6 +3225,7 @@ async function tmdbList(request: NextRequest, alias: string) {
       },
     );
     if (!result.value) {
+      if (result.status === "negative") return error(404, "NOT_FOUND", "TMDB list not found");
       return error(503, "UPSTREAM_UNAVAILABLE", "TMDB collection is temporarily unavailable");
     }
     const payload = result.stale
