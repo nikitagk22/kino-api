@@ -22,13 +22,12 @@ export interface AccountUser {
  * Admin rights come only from ADMIN_TELEGRAM_IDS / ADMIN_USERNAMES.
  * There is no database flag for authorization.
  */
-export function isAdminUser(user: { id?: number; username?: string | null; telegram_id?: string; telegram_username?: string | null } | null | undefined): boolean {
+export function isAdminUser(user: { id?: number; telegram_id?: string; telegram_username?: string | null } | null | undefined): boolean {
   if (!user) return false;
   const adminTelegramIds = (process.env.ADMIN_TELEGRAM_IDS ?? "").split(",").map(s => s.trim()).filter(Boolean);
   if (user.telegram_id && adminTelegramIds.includes(String(user.telegram_id))) return true;
   const adminUsernames = (process.env.ADMIN_USERNAMES ?? "").split(",").map(s => s.trim().toLowerCase().replace(/^@/, "")).filter(Boolean);
   if (user.telegram_username && adminUsernames.includes(user.telegram_username.toLowerCase().replace(/^@/, ""))) return true;
-  if (user.username && adminUsernames.includes(user.username.toLowerCase().replace(/^@/, ""))) return true;
   return false;
 }
 
