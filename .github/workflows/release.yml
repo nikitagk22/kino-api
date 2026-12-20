@@ -179,3 +179,31 @@ jobs:
       public_base_url: ${{ inputs.public_base_url }}
       platforms: ${{ inputs.platforms }}
       tag_latest: ${{ inputs.tag_latest && !inputs.prerelease }}
+
+  rollback-release:
+    name: Roll back release after image failure
+    needs: [prepare, publish-release, build-image]
+    if: ${{ always() && needs.publish-release.result == 'success' && needs.build-image.result != 'success' && github.repository_owner == 'nikitagk22' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete GitHub Release and git tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag ||               gh release delete "$TAG" --repo "${GITHUB_REPOSITORY}" --yes || true
+          fi
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" >/dev/null 2>&1 || true
+          if git ls-remote --tags "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${TAG}" | grep -q "refs/tags/${TAG}$"; then
+            echo "::error::Failed to delete tag ${TAG} after image build failure" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::Failed to delete release ${TAG} after image build failure" >&2
+            exit 1
+          fi
+          echo "Deleted release and tag ${TAG} because Docker image build failed; the release can be retried." >> "$GITHUB_STEP_SUMMARY"
