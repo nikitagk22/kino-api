@@ -122,6 +122,8 @@ MIRROR_FULL_SHA_MAX_BYTES = 1024 * 1024 * 1024
 # hot path.  Partial unique indexes cannot be deferred, and the source workers
 # use the corresponding ON CONFLICT arbiters, so deferrable constraints are not
 # an option.
+SCRATCH_NEGATIVE_BASE = -1_000_000
+SCRATCH_POSITIVE_BASE = 1_000_000_000
 SCRATCH_COLUMNS: dict[str, tuple[str, ...]] = {
     "titles": ("kp_id", "rating_kp", "votes_kp", "imdb_id", "rating_imdb", "votes_imdb"),
     "episodes": ("episode_number",),
@@ -919,10 +921,16 @@ def build_scratch_update(
     else:
         # kp_season_cards has CHECK (season_number > 0); the other numeric
         # unique keys have no positive CHECK and safely accept negative values.
-        base = 1000000000 if table == "kp_season_cards" else -1000000
-        assignments = ", ".join(
-            f"{quote_ident(name)} = {base} - v.rn" for name in columns
-        )
+        if table == "kp_season_cards":
+            assignments = ", ".join(
+                f"{quote_ident(name)} = {SCRATCH_POSITIVE_BASE} + v.rn"
+                for name in columns
+            )
+        else:
+            assignments = ", ".join(
+                f"{quote_ident(name)} = {SCRATCH_NEGATIVE_BASE} - v.rn"
+                for name in columns
+            )
         source = (
             "(SELECT *, row_number() OVER () AS rn "
             "FROM jsonb_populate_recordset(NULL::public.%s, $1::jsonb))"
@@ -1051,16 +1059,20 @@ async def apply_batch(
 
 
 async def validate_no_scratch_values(target: asyncpg.Connection) -> None:
-    """Fail the import if a previous conflict left a negative scratch key."""
+    """Fail the import if a previous conflict left a scratch unique key."""
     checks: list[str] = []
     for table, columns in SCRATCH_COLUMNS.items():
-        if table in {"titles", "kp_season_cards"}:
+        if table == "titles":
             continue
         for column in columns:
+            if table == "kp_season_cards":
+                condition = f"{quote_ident(column)} >= {SCRATCH_POSITIVE_BASE}"
+            else:
+                condition = f"{quote_ident(column)} <= {SCRATCH_NEGATIVE_BASE}"
             checks.append(
                 f"SELECT '{table}.{column}' AS area, count(*) AS rows "
                 f"FROM public.{quote_ident(table)} "
-                f"WHERE {quote_ident(column)} <= -1000000000"
+                f"WHERE {condition}"
             )
     if not checks:
         return

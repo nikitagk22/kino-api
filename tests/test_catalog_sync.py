@@ -1136,5 +1136,47 @@ class DryRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("catalog-a-1.json.gz", fetched[0])
         self.assertIn("catalog-a-2.json.gz", fetched[1])
 
+class ScratchTests(unittest.TestCase):
+    def test_build_scratch_update_kp_season_cards_uses_positive_range(self) -> None:
+        meta = meta_for(
+            [
+                {"name": "tmdb_id", "data_type": "integer", "identity": False, "generated": False},
+                {"name": "media_type", "data_type": "text", "identity": False, "generated": False},
+                {"name": "season_number", "data_type": "integer", "identity": False, "generated": False},
+            ],
+            ["tmdb_id", "media_type", "season_number"],
+        )
+        sql = worker.build_scratch_update(
+            meta,
+            "kp_season_cards",
+            [{"tmdb_id": 1, "media_type": "tv", "season_number": 1}],
+            frozenset(),
+        )
+        self.assertIn('"season_number" = 1000000000 + v.rn', sql)
+    def test_validate_no_scratch_values_covers_kp_season_cards_and_range(self) -> None:
+        captured: list[str] = []
+
+        class Conn:
+            async def fetch(self, sql, *args):
+                captured.append(sql)
+                return []
+
+        import asyncio
+        asyncio.run(worker.validate_no_scratch_values(Conn()))
+        self.assertEqual(len(captured), 1)
+        sql = captured[0]
+        self.assertIn('public."kp_season_cards"', sql)
+        self.assertIn('"season_number" >= 1000000000', sql)
+        self.assertIn('"episode_number" <= -1000000', sql)
+        self.assertNotIn('public."titles"', sql)
+    def test_validate_no_scratch_values_raises_on_leftovers(self) -> None:
+        class Conn:
+            async def fetch(self, sql, *args):
+                return [{"area": "episodes.episode_number", "rows": 2}]
+
+        import asyncio
+        with self.assertRaisesRegex(RuntimeError, "scratch values"):
+            asyncio.run(worker.validate_no_scratch_values(Conn()))
+
 if __name__ == "__main__":
     unittest.main()
