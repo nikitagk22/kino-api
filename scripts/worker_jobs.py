@@ -274,7 +274,8 @@ JOBS: dict[str, dict[str, Any]] = {
         "args": ["--daemon"],
         "run_at_env": "KP_COLLECTIONS_RUN_AT",
         "timezone_env": "KP_COLLECTIONS_TIMEZONE",
-        "requires": ["kinopoisk"],
+        "requires": [],
+        "required_env": ["API_KEYS"],
         "options": {
             "rps": "KP_COLLECTIONS_RPS",
             "timeout": "KP_COLLECTIONS_TIMEOUT",

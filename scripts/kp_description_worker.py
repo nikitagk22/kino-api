@@ -50,11 +50,9 @@ DB_PASSWORD = os.environ["DB_PASSWORD"]
 DB_NAME = os.environ["DB_NAME"]
 
 KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
-KP_KEYS = [
-    value.strip()
-    for value in re.split(r"[,;\s]+", os.environ["KP_API_KEYS"] or os.environ["KP_API_KEY"])
-    if value.strip()
-]
+from provider_keys import kp_api_keys  # noqa: E402
+
+KP_KEYS = kp_api_keys()
 KP_RPS = max(0.5, float(os.environ["KP_DESCRIPTION_RPS"]))
 KP_LIMIT = max(1, int(os.environ["KP_DESCRIPTION_LIMIT"]))
 RUN_AT = os.environ["KP_DESCRIPTION_RUN_AT"]

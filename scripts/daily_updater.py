@@ -15,6 +15,7 @@ from typing import Optional, List, Dict, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cache_invalidation import invalidate_title_caches
+from provider_keys import kp_api_key
 from image_validation import clean_image_map, tmdb_image_url, valid_image_url
 from mapping_validation import kp_type_matches, normalize_title, title_similarity, titles_match, validate_kp_details
 from metadata_enrichment import people_from_payload, tmdb_external_tvdb_id, tmdb_extras_from_payload, tmdb_link_ids, tmdb_premieres, translation_for
@@ -63,7 +64,7 @@ ENABLE_INTRODB_SYNC = os.environ["ENABLE_INTRODB_SYNC"].lower() in ("true", "1",
 ENABLE_SKIPDB_API_SYNC = os.environ["ENABLE_SKIPDB_API_SYNC"].lower() in ("true", "1", "yes")
 ENABLE_ANISKIP_DUMP = os.environ["ENABLE_ANISKIP_DUMP"].lower() in ("true", "1", "yes")
 KP_API_BASE = os.environ["KP_API_BASE"]
-KP_API_KEY = os.environ["KP_API_KEY"].strip()
+KP_API_KEY = kp_api_key()
 KP_RPS = float(os.environ["KP_RPS"])
 _kp_rate_lock = asyncio.Lock()
 _kp_next_request_at = 0.0

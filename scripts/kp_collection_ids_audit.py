@@ -41,6 +41,7 @@ for entry in (ROOT, SCRIPTS):
 from imdb_dataset import next_run_at  # noqa: E402
 from worker_runtime import env_limit  # noqa: E402
 from imdb_graphql_audit import GraphqlClient, _decision, _imdb, _runtime_minutes, _search_match, _search_terms  # noqa: E402
+from provider_keys import kp_api_key  # noqa: E402
 from provider_quota import (  # noqa: E402
     KP_LOCK_NAME,
     KpBudgetExhausted,
@@ -56,7 +57,7 @@ DB_PASSWORD = os.environ["DB_PASSWORD"]
 DB_NAME = os.environ["DB_NAME"]
 
 KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
-KP_API_KEY = (os.environ["KP_API_KEY"] or "").strip()
+KP_API_KEY = kp_api_key()
 KP_RPS = max(0.5, float(os.environ["KP_COLLECTION_IDS_RPS"]))
 KP_DAILY_LIMIT = max(1, int(os.environ["KP_COLLECTION_IDS_DAILY_LIMIT"]))
 RUN_AT = os.environ["KP_COLLECTION_IDS_RUN_AT"]

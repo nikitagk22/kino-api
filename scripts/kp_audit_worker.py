@@ -34,6 +34,7 @@ from image_validation import clean_image_map, valid_image_url
 from imdb_dataset import next_run_at
 from mapping_validation import kp_type_matches, score_kp_details, titles_match, validate_kp_details
 from text_validation import russian_text
+from provider_keys import kp_api_key
 from provider_quota import (
     KP_LOCK_NAME,
     KpBudgetExhausted,
@@ -51,7 +52,7 @@ DB_PASSWORD = os.environ["DB_PASSWORD"]
 DB_NAME = os.environ["DB_NAME"]
 
 KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
-KP_API_KEY = (os.environ["KP_API_KEY"] or "").strip()
+KP_API_KEY = kp_api_key()
 KP_RPS = max(1.0, float(os.environ["KP_AUDIT_RPS"]))
 KP_LIMIT = max(1, int(os.environ["KP_AUDIT_LIMIT"]))
 RUN_AT = os.environ["KP_AUDIT_RUN_AT"]

@@ -689,6 +689,18 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
     raw_job_env = cfg.get("env")
     job_env: Mapping[str, Any] = raw_job_env if isinstance(raw_job_env, Mapping) else {}
 
+    service_env = config.service_env() if config is not None else {}
+
+    def effective_env(name: str):
+        if name in job_env:
+            return job_env.get(name)
+        if name in service_env:
+            return service_env.get(name)
+        return os.environ.get(name)
+
+    def has_real_env(name: str) -> bool:
+        return _real_value(effective_env(name))
+
     requires = tuple(job.get("requires") or ())
     requires_ok = True
     missing: list[str] = []
@@ -699,9 +711,14 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
             missing.append(provider)
             continue
         key_names = PROVIDER_KEY_ENV.get(provider, ())
-        if key_names and not any(_real_env_value(key, job_env) for key in key_names):
+        if key_names and not any(has_real_env(key) for key in key_names):
             requires_ok = False
             missing.append(f"{provider} key ({' / '.join(key_names)})")
+    for required_name in job.get("required_env") or ():
+        required_name = str(required_name)
+        if not has_real_env(required_name):
+            requires_ok = False
+            missing.append(f"env {required_name}")
 
     source_ok = True
     source_reason = ""
@@ -723,12 +740,19 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
             source_ok = False
             source_reason = f"source disabled: {source_name}"
         source_roles = job.get("source_roles") or ()
-        if source_roles and role is not None and str(role) not in {str(item) for item in source_roles}:
+        expected_roles = {str(item) for item in source_roles}
+        if source_roles and (role is None or str(role) not in expected_roles):
             source_ok = False
-            source_reason = f"source role is {role}, expected {'/'.join(str(item) for item in source_roles)}"
+            if role is None:
+                source_reason = (
+                    f"source role is not configured, expected "
+                    f"{'/'.join(str(item) for item in source_roles)}"
+                )
+            else:
+                source_reason = f"source role is {role}, expected {'/'.join(str(item) for item in source_roles)}"
 
     flag_name = job.get("requires_env_true")
-    if flag_name and not _as_bool(os.environ.get(str(flag_name)), False):
+    if flag_name and not _as_bool(effective_env(str(flag_name)), False):
         requires_ok = False
         missing.append(str(flag_name))
 

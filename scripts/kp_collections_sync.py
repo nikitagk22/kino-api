@@ -59,7 +59,7 @@ def pages_to_fetch(total_pages: int, max_pages: int) -> List[int]:
 
 
 def api_key_from_env() -> str:
-    raw = os.environ["API_KEYS"]
+    raw = os.environ.get("API_KEYS", "")
     for value in raw.split(","):
         value = value.strip()
         if value:

@@ -190,6 +190,85 @@ workers:
         self.assertFalse(importer["enabled"])
         self.assertIn("role is export", importer["reason"])
 
+    def test_catalog_sync_requires_explicit_role(self) -> None:
+        self.write(
+            """
+version: 1
+sources:
+  catalog_sync:
+    enabled: true
+workers:
+  catalog-sync-export:
+    enabled: true
+  catalog-sync-import:
+    enabled: true
+"""
+        )
+        config = load_config(self.path)
+        assert config is not None
+        exporter = worker_state(config, JOBS["catalog-sync-export"])
+        importer = worker_state(config, JOBS["catalog-sync-import"])
+        self.assertFalse(exporter["enabled"])
+        self.assertFalse(importer["enabled"])
+        self.assertIn("role is not configured", exporter["reason"])
+        self.assertIn("role is not configured", importer["reason"])
+
+    def test_kp_collections_requires_api_keys_not_kinopoisk(self) -> None:
+        self.write(
+            """
+version: 1
+providers:
+  kinopoisk:
+    enabled: true
+workers:
+  kp-collections:
+    enabled: true
+"""
+        )
+        config = load_config(self.path)
+        assert config is not None
+        with patch.dict(os.environ, {"KP_API_KEY": "real-kp", "API_KEYS": ""}, clear=False):
+            state = worker_state(config, JOBS["kp-collections"])
+            self.assertFalse(state["enabled"])
+            self.assertIn("API_KEYS", state["reason"])
+        with patch.dict(os.environ, {"KP_API_KEY": "", "API_KEYS": "real-api-key"}, clear=False):
+            state = worker_state(config, JOBS["kp-collections"])
+            self.assertTrue(state["enabled"], state)
+
+    def test_provider_key_from_config_is_seen_by_gate(self) -> None:
+        self.write(
+            """
+version: 1
+providers:
+  tmdb:
+    enabled: true
+    api_key: literal-tmdb-key
+workers:
+  metadata-worker:
+    enabled: true
+"""
+        )
+        config = load_config(self.path, environ={})
+        assert config is not None
+        with patch.dict(os.environ, {"TMDB_API_KEY": ""}, clear=False):
+            state = worker_state(config, JOBS["metadata-worker"])
+            self.assertTrue(state["enabled"], state)
+
+    def test_kp_gate_accepts_key_list(self) -> None:
+        self.write(
+            """
+version: 1
+workers:
+  kp-audit-worker:
+    enabled: true
+"""
+        )
+        config = load_config(self.path)
+        assert config is not None
+        with patch.dict(os.environ, {"KP_API_KEY": "", "KP_API_KEYS": "key1,key2"}, clear=False):
+            state = worker_state(config, JOBS["kp-audit-worker"])
+            self.assertTrue(state["enabled"], state)
+
     def test_invalid_worker_type_is_reported(self) -> None:
         self.write(
             """

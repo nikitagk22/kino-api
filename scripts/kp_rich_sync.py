@@ -49,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from cache_invalidation import invalidate_title_caches  # noqa: E402
 from imdb_dataset import next_run_at  # noqa: E402
 from worker_runtime import env_limit, positive_limit  # noqa: E402
+from provider_keys import kp_api_key  # noqa: E402
 from provider_quota import (  # noqa: E402
     KP_LOCK_NAME,
     acquire_provider_lock,
@@ -64,7 +65,7 @@ DB_PASSWORD = os.environ["DB_PASSWORD"]
 DB_NAME = os.environ["DB_NAME"]
 
 KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
-KP_API_KEY = (os.environ["KP_API_KEY"] or "").strip()
+KP_API_KEY = kp_api_key()
 KP_RPS = max(0.5, float(os.environ["KP_RICH_RPS"]))
 KP_DAILY_LIMIT = max(1, int(os.environ["KP_RICH_DAILY_LIMIT"]))
 DEFAULT_LIMIT = env_limit("KP_RICH_LIMIT", 20000)
