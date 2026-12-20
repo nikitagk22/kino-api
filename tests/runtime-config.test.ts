@@ -59,4 +59,33 @@ describe("production configuration", () => {
     expect(result.issues).toContain("CATALOG_SYNC_EXPORT_KEY is missing or a placeholder");
     expect(result.issues).toContain("CATALOG_SYNC_SOURCE_KEY is missing or a placeholder");
   });
+
+  it("rejects placeholder public URL and Telegram bot username in production", () => {
+    Object.assign(process.env, {
+      NODE_ENV: "production", DATABASE_URL: "postgresql://db/movies", DISABLE_API_AUTH: "false",
+      COOKIE_SECURE: "true", PUBLIC_BASE_URL: "https://example.com", TELEGRAM_BOT_USERNAME: "your_bot_username",
+      KP_API_KEY: "configured", INTRODB_API_KEYS: "configured", API_KEYS: "configured-master-key",
+      LAZY_CACHE_ENABLED: "false",
+    });
+    const result = checkRuntimeConfig();
+    expect(result.valid).toBe(false);
+    expect(result.issues).toContain("PUBLIC_BASE_URL is a placeholder");
+    expect(result.issues).toContain("TELEGRAM_BOT_USERNAME is a placeholder");
+  });
+
+  it("validates a candidate environment without touching process.env", () => {
+    const result = checkRuntimeConfig({
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://db/movies",
+      DISABLE_API_AUTH: "false",
+      COOKIE_SECURE: "true",
+      PUBLIC_BASE_URL: "https://api.example.com",
+      TELEGRAM_BOT_USERNAME: "kinoapi_robot",
+      KP_API_KEY: "configured",
+      INTRODB_API_KEYS: "configured",
+      API_KEYS: "configured-master-key",
+      LAZY_CACHE_ENABLED: "false",
+    });
+    expect(result).toEqual({ valid: true, issues: [] });
+  });
 });
