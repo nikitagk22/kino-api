@@ -51,6 +51,10 @@ const lazyMock = vi.hoisted(() => ({
   lazyCacheEnabled: vi.fn(() => false),
 }));
 
+const quotaMock = vi.hoisted(() => ({
+  acquireDistributedQuota: vi.fn(async () => true),
+}));
+
 const providerMock = vi.hoisted(() => {
   class ProviderRequestError extends Error {
     constructor(
@@ -97,6 +101,7 @@ vi.mock("../lib/shared-cache", async () => {
   };
 });
 vi.mock("../lib/provider-http", () => providerMock);
+vi.mock("../lib/provider-quota", () => quotaMock);
 
 const route = await import("../app/api/v1/[...path]/route");
 const { GET, POST } = route;
@@ -142,6 +147,8 @@ beforeEach(() => {
   cacheMock.write.mockClear();
   providerMock.providerRequest.mockReset();
   providerMock.providerRequest.mockResolvedValue({ status: 200, ok: true, headers: new Headers(), body: "{}" });
+  quotaMock.acquireDistributedQuota.mockReset();
+  quotaMock.acquireDistributedQuota.mockResolvedValue(true);
 });
 
 describe("changes cursor precision", () => {
@@ -641,5 +648,69 @@ describe("POST /titles/batch validation and credits", () => {
     expect(payload.data[1].credits[0]).toMatchObject({ id: -37859, source: "kinopoisk", kinopoiskId: 37859 });
     const creditsSql = dbMock.query.mock.calls.find(([sql]) => String(sql).includes("q.rn <= 40"));
     expect(String(creditsSql?.[0])).toContain("row_number() OVER");
+  });
+});
+
+describe("Kinopoisk person negative cache, local data and quota", () => {
+  it("caches 404 responses and does not hit the provider again", async () => {
+    providerMock.providerRequest.mockResolvedValue({ status: 404, ok: false, headers: new Headers(), body: "" });
+    dbMock.query.mockImplementation(async (sql: string) => {
+      const text = String(sql);
+      if (text.includes("FROM kp_persons")) return { rows: [], rowCount: 0 };
+      if (text.includes("FROM cast_crew") && text.includes("kinopoisk_id")) return { rows: [], rowCount: 0 };
+      return { rows: [], rowCount: 0 };
+    });
+    const first = await callGet("people/by/kinopoisk/999");
+    expect(first.status).toBe(404);
+    expect(cacheMock.write).toHaveBeenCalledWith(
+      "person:999",
+      "kp-person",
+      { notFound: true },
+      86400,
+    );
+    const second = await callGet("people/by/kinopoisk/999");
+    expect(second.status).toBe(404);
+    expect(providerMock.providerRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves local cast_crew data without calling Kinopoisk", async () => {
+    providerMock.providerRequest.mockClear();
+    dbMock.query.mockImplementation(async (sql: string) => {
+      const text = String(sql);
+      if (text.includes("FROM kp_persons")) return { rows: [], rowCount: 0 };
+      if (text.includes("FROM cast_crew") && text.includes("kinopoisk_id")) {
+        return {
+          rows: [{
+            id: 287, name_ru: "Брэд Питт", name_en: "Brad Pitt", profile_path: "/brad.jpg",
+            birth_date: "1963-12-18", death_date: null, place_of_birth: "Shawnee", known_for_department: "Acting",
+          }],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const response = await callGet("people/by/kinopoisk/25584");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data.id.kinopoisk).toBe(25584);
+    expect(payload.data.name).toEqual({ ru: "Брэд Питт", en: "Brad Pitt" });
+    expect(payload.meta).toMatchObject({ source: "kinopoisk", cached: true, local: true });
+    expect(providerMock.providerRequest).not.toHaveBeenCalled();
+  });
+
+  it("returns unavailable with Retry-After when the quota is exhausted", async () => {
+    quotaMock.acquireDistributedQuota.mockResolvedValueOnce(false);
+    providerMock.providerRequest.mockClear();
+    dbMock.query.mockImplementation(async (sql: string) => {
+      const text = String(sql);
+      if (text.includes("FROM kp_persons")) return { rows: [], rowCount: 0 };
+      if (text.includes("FROM cast_crew") && text.includes("kinopoisk_id")) return { rows: [], rowCount: 0 };
+      return { rows: [], rowCount: 0 };
+    });
+    const response = await callGet("people/by/kinopoisk/12345");
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("1");
+    expect(providerMock.providerRequest).not.toHaveBeenCalled();
+    expect(quotaMock.acquireDistributedQuota).toHaveBeenCalledWith("kinopoisk", 15, expect.any(Object));
   });
 });

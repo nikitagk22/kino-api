@@ -24,6 +24,7 @@ import { applySync, syncAuthorized, syncManifest, syncSchema } from "../../../..
 import { catalogSyncAuthorized, catalogSyncFile, catalogSyncManifest, catalogSyncServerEnabled, catalogSyncVersion } from "../../../../lib/catalog-sync";
 import { extractKeyPrefix, normalizeEndpoint, recordApiMetric } from "../../../../lib/metrics";
 import { ProviderRequestError, providerRequest } from "../../../../lib/provider-http";
+import { acquireDistributedQuota } from "../../../../lib/provider-quota";
 
 export const dynamic = "force-dynamic";
 
@@ -588,6 +589,59 @@ async function credits(tmdbId: number, type: MediaType) {
   return json(payload);
 }
 
+const KP_PERSON_NEGATIVE_TTL_SECONDS = 86_400;
+
+type LocalKinopoiskPersonRow = {
+  id: number;
+  name_ru: string | null;
+  name_en: string | null;
+  profile_path: string | null;
+  birth_date: string | null;
+  death_date: string | null;
+  place_of_birth: string | null;
+  known_for_department: string | null;
+};
+
+async function localKinopoiskPersonFallback(kpPersonId: number): Promise<KpPersonRow | null> {
+  const result = await query<LocalKinopoiskPersonRow>(
+    `SELECT id, name_ru, name_en, profile_path, birth_date,
+            death_date, place_of_birth, known_for_department
+     FROM cast_crew
+     WHERE kinopoisk_id=$1
+     ORDER BY popularity DESC NULLS LAST, id ASC
+     LIMIT 1`,
+    [kpPersonId],
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  return {
+    kp_person_id: kpPersonId,
+    name_ru: row.name_ru ?? null,
+    name_en: row.name_en ?? null,
+    sex: null,
+    web_url: null,
+    poster_url: row.profile_path ?? null,
+    growth: null,
+    birthday: row.birth_date ?? null,
+    death: row.death_date ?? null,
+    age: null,
+    birthplace: row.place_of_birth ?? null,
+    deathplace: null,
+    spouses: [],
+    has_awards: null,
+    profession: row.known_for_department ?? null,
+    facts: [],
+    films: [],
+    checked_at: null,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+function kinopoiskPersonQuotaTimeoutMs(): number {
+  const parsed = Number(process.env.KP_PERSON_QUOTA_TIMEOUT_MS ?? 2_000);
+  return Number.isFinite(parsed) ? Math.min(10_000, Math.max(50, Math.round(parsed))) : 2_000;
+}
+
 async function kinopoiskPerson(request: NextRequest, kpPersonId: number) {
   const cached = await query<KpPersonRow>(
     `SELECT kp_person_id, name_ru, name_en, sex, web_url, poster_url, growth,
@@ -605,29 +659,85 @@ async function kinopoiskPerson(request: NextRequest, kpPersonId: number) {
   if (row && !refresh && fresh) {
     return json({ data: personResource(row), meta: { source: "kinopoisk", cached: true } });
   }
-  const staleResponse = () => row
-    ? json({ data: personResource(row), meta: { source: "kinopoisk", cached: true, stale: true } })
-    : error(503, "UPSTREAM_UNAVAILABLE", "Kinopoisk person is temporarily unavailable");
+
+  let localFallback: KpPersonRow | null | undefined;
+  const loadLocal = async () => {
+    if (localFallback === undefined) {
+      localFallback = await localKinopoiskPersonFallback(kpPersonId).catch(() => null);
+    }
+    return localFallback;
+  };
+
+  const localResponse = async () => {
+    const local = await loadLocal();
+    if (!local) return null;
+    return json({ data: personResource(local), meta: { source: "kinopoisk", cached: true, local: true } });
+  };
+  const staleResponse = async () => {
+    if (row) {
+      return json({ data: personResource(row), meta: { source: "kinopoisk", cached: true, stale: true } });
+    }
+    return (await localResponse())
+      ?? error(503, "UPSTREAM_UNAVAILABLE", "Kinopoisk person is temporarily unavailable");
+  };
+  const fallbackResponse = async () => (await staleResponse());
+
+  // Local cast_crew rows are enough to answer without touching Kinopoisk
+  // (and avoid an enumeration-driven provider call for already-known people).
+  if (!row && !refresh) {
+    const local = await localResponse();
+    if (local) return local;
+  }
+
+  const base = process.env.KP_API_BASE!.replace(/\/$/, "");
+  const negativeKey = `person:${kpPersonId}`;
+  const negative = await readSharedCache<{ notFound?: boolean }>(negativeKey, "kp-person").catch(() => null);
+  if (negative?.notFound && !refresh) {
+    const fallback = await fallbackResponse();
+    if (fallback.status !== 503) return fallback;
+    return error(404, "NOT_FOUND", "Person not found");
+  }
 
   const key = process.env.KP_API_KEY!.trim();
   if (!key) return error(503, "UPSTREAM_UNAVAILABLE", "Kinopoisk API key is not configured");
-  const base = process.env.KP_API_BASE!.replace(/\/$/, "");
-  let response: Response;
+  const quota = await acquireDistributedQuota("kinopoisk", 15, {
+    timeoutMs: kinopoiskPersonQuotaTimeoutMs(),
+  }).catch(() => false);
+  if (!quota) {
+    const fallback = await fallbackResponse();
+    if (fallback.status !== 503) return fallback;
+    const response = error(503, "UPSTREAM_UNAVAILABLE", "Kinopoisk person is temporarily unavailable");
+    response.headers.set("Retry-After", "1");
+    return response;
+  }
+
+  let response: Awaited<ReturnType<typeof providerRequest>>;
   try {
-    response = await fetch(`${base}/api/v1/staff/${kpPersonId}`, {
+    response = await providerRequest(`${base}/api/v1/staff/${kpPersonId}`, {
+      provider: "kinopoisk",
       headers: { "X-API-KEY": key, Accept: "application/json" },
-      signal: AbortSignal.timeout(5000),
+      timeoutMs: 5_000,
+      deadlineMs: 5_000,
+      maxAttempts: 1,
+      maxBytes: 2 * 1024 * 1024,
     });
   } catch {
-    return staleResponse();
+    return fallbackResponse();
   }
   if (response.status === 404) {
-    return row ? staleResponse() : error(404, "NOT_FOUND", "Person not found");
+    if (row || await loadLocal()) return fallbackResponse();
+    await writeSharedCache(negativeKey, "kp-person", { notFound: true }, KP_PERSON_NEGATIVE_TTL_SECONDS).catch(() => undefined);
+    return error(404, "NOT_FOUND", "Person not found");
   }
-  if (response.status !== 200) return staleResponse();
-  const payload = await response.json().catch(() => null);
+  if (response.status !== 200) return fallbackResponse();
+  let payload: unknown;
+  try {
+    payload = JSON.parse(response.body);
+  } catch {
+    return fallbackResponse();
+  }
   const person = parseKpPerson(payload);
-  if (!person) return staleResponse();
+  if (!person) return fallbackResponse();
   await query(
     `INSERT INTO kp_persons (
        kp_person_id, name_ru, name_en, sex, web_url, poster_url, growth,
