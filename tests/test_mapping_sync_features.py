@@ -331,6 +331,7 @@ class OptionalSync129Tests(unittest.TestCase):
 
         self.assertIn("129", sync.OPTIONAL_MIGRATIONS)
         self.assertIn("130", sync.OPTIONAL_MIGRATIONS)
+        self.assertIn("131", sync.OPTIONAL_MIGRATIONS)
         for column in ("tvdb_id", "tvmaze_id", "tmdb_artwork"):
             self.assertIn(column, sync.OPTIONAL_SYNC_COLUMNS["titles"])
         old_cols = [

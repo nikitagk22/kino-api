@@ -1397,5 +1397,16 @@ class ImportCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tuple(args), ("title", "title@e%", "catalog", "catalog@e%", "tmdb-collection", "tmdb-collection@e%"))
         self.assertTrue(any("INSERT INTO catalog_sync_applied" in sql for sql, _ in conn.execute_calls))
 
+class Legacy131Tests(unittest.TestCase):
+    def test_migration_131_is_optional_for_legacy_manifest(self) -> None:
+        self.assertIn("131", worker.OPTIONAL_MIGRATIONS)
+        self.assertEqual(
+            worker.manifest_migrations([
+                "130_cache_namespace_primary_key.sql",
+                "131_audit_performance_indexes.sql",
+            ]),
+            [],
+        )
+
 if __name__ == "__main__":
     unittest.main()

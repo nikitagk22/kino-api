@@ -73,7 +73,7 @@ DATA_UNRELATED_MIGRATIONS = frozenset({"124", "127"})
 # schema.  Targets that have not applied the migration keep validating and
 # importing the old table shape; newer targets accept payloads both with and
 # without the optional keys and never null out local values from old files.
-OPTIONAL_MIGRATIONS = frozenset({"128", "129", "130"})
+OPTIONAL_MIGRATIONS = frozenset({"128", "129", "130", "131"})
 OPTIONAL_SYNC_COLUMNS: dict[str, frozenset[str]] = {
     "titles": frozenset({
         "tmdb_collection",
