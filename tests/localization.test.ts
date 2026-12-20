@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countryCodeForName, genreNamesForDb, hasCyrillic, localizeCountry, localizeCountryCode, localizeGenre, parseAcceptLanguage } from "../lib/localization";
+import { countryCodeForName, genreNamesForDb, hasCyrillic, localizeCountry, localizeCountryCode, localizeGenre, localeKey, normalizeLocale, parseAcceptLanguage } from "../lib/localization";
 import { titleResource, type TitleRow } from "../lib/types";
 
 const EN = { requested: "en", language: "en" as const };
@@ -72,11 +72,27 @@ describe("parseAcceptLanguage", () => {
     expect(parseAcceptLanguage("en-US,en;q=0.9,ru;q=0.8")).toEqual(EN);
   });
 
-  it("falls back to English for an unsupported language", () => {
+  it("falls back to English for an unsupported language and normalizes the locale", () => {
     expect(parseAcceptLanguage("fr-FR,fr;q=0.9,en;q=0.8")).toEqual({
-      requested: "fr",
+      requested: "en",
       language: "en",
     });
+    expect(parseAcceptLanguage("de-DE", "fr")).toEqual({ requested: "en", language: "en" });
+  });
+
+  it("bounds cache keys for 100 arbitrary Accept-Language headers", () => {
+    const languages = ["fr", "de", "es", "ja", "zh", "pt", "it", "ko", "ar", "tr"];
+    const keys = new Set<string>();
+    for (let index = 0; index < 100; index += 1) {
+      const language = languages[index % languages.length];
+      const header = `${language}-${index};q=0.9,en;q=0.5`;
+      keys.add(localeKey(parseAcceptLanguage(header)));
+    }
+    expect(keys.size).toBeLessThanOrEqual(2);
+    expect(keys.has("en:en")).toBe(true);
+    expect(localeKey(null)).toBe("multi");
+    expect(localeKey(normalizeLocale({ requested: "xx", language: "ru" }))).toBe("ru:ru");
+    expect(localeKey({ requested: "constructor", language: "en" })).toBe("en:en");
   });
 
   it("keeps the legacy both-language mode for missing or wildcard headers", () => {
