@@ -5,6 +5,8 @@ Continuously enriches the database with skip timestamps (intro, recap, credits, 
 Prioritizes movies and TV series by rating from highest to lowest.
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import json

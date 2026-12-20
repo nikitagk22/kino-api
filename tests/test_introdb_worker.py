@@ -52,6 +52,7 @@ def _load_worker():
     aiohttp.ClientError = _ClientError
     asyncpg = types.ModuleType("asyncpg")
     asyncpg.Pool = type("Pool", (), {})
+    asyncpg.Record = type("Record", (), {})
     sys.modules["aiohttp"] = aiohttp
     sys.modules["asyncpg"] = asyncpg
     try:
