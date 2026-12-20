@@ -53,6 +53,15 @@ function normalizeKey(value: string): string {
   return value.trim().toLocaleLowerCase("ru").replace(/ё/g, "е").replace(/\s+/g, " ");
 }
 
+const KNOWN_GENRE_KEYS = new Set(Object.keys(GENRE_EN).map(normalizeKey));
+
+/** True only for genres present in the supported localization dictionary. */
+export function isKnownGenre(value: string): boolean {
+  const key = normalizeKey(value);
+  if (!key) return false;
+  return KNOWN_GENRE_KEYS.has(key) || GENRE_RU_LOOKUP.has(key);
+}
+
 export function hasCyrillic(value: string | null | undefined): boolean {
   return Boolean(value && CYRILLIC_RE.test(value));
 }

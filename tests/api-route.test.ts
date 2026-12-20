@@ -343,3 +343,14 @@ describe("collection local mapping filter", () => {
     expect(String(localQuery?.[0])).toContain("mapping_status IS NULL OR i.mapping_status = 'verified'");
   });
 });
+
+describe("rare genre validation", () => {
+  it("returns an empty page for an unknown genre without running sample SQL", async () => {
+    const response = await callGet("titles?genre=unknown-random-genre");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data).toEqual([]);
+    expect(payload.meta.hasNext).toBe(false);
+    expect(dbMock.query).not.toHaveBeenCalled();
+  });
+});

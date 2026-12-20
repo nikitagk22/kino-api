@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countryCodeForName, genreNamesForDb, hasCyrillic, localizeCountry, localizeCountryCode, localizeGenre, localeKey, normalizeLocale, parseAcceptLanguage } from "../lib/localization";
+import { countryCodeForName, genreNamesForDb, hasCyrillic, isKnownGenre, localizeCountry, localizeCountryCode, localizeGenre, localeKey, normalizeLocale, parseAcceptLanguage } from "../lib/localization";
 import { titleResource, type TitleRow } from "../lib/types";
 
 const EN = { requested: "en", language: "en" as const };
@@ -147,6 +147,16 @@ describe("localization dictionaries", () => {
     expect(countryCodeForName("jp", EN)).toBe("JP");
     expect(countryCodeForName("ZZ", RU)).toBeNull();
     expect(countryCodeForName("Неизвестная страна", RU)).toBeNull();
+  });
+
+  it("recognizes only known genres for list filters", () => {
+    expect(isKnownGenre("драма")).toBe(true);
+    expect(isKnownGenre("Drama")).toBe(true);
+    expect(isKnownGenre("Reality")).toBe(true);
+    expect(isKnownGenre("unknown genre")).toBe(false);
+    expect(isKnownGenre("constructor")).toBe(false);
+    expect(isKnownGenre("__proto__")).toBe(false);
+    expect(isKnownGenre("")).toBe(false);
   });
 
   it("maps localized genre names back to database values for filters", () => {

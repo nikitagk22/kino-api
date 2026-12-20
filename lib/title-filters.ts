@@ -50,3 +50,39 @@ export function countryFilterClause(namesParameter: string, codeParameter: strin
 export function verifiedKinopoiskMappingClause(alias = "i"): string {
   return `(${alias}.mapping_status IS NULL OR ${alias}.mapping_status = 'verified')`;
 }
+
+export interface BoundedBooleanCache {
+  get(key: string): boolean | undefined;
+  set(key: string, value: boolean): void;
+  readonly size: number;
+}
+
+/**
+ * Small LRU cache for per-process filter heuristics. Unknown keys must be
+ * rejected before insertion so attacker-controlled input cannot grow memory.
+ */
+export function createBoundedBooleanCache(limit = 256): BoundedBooleanCache {
+  const maxEntries = Math.max(1, Math.floor(limit));
+  const entries = new Map<string, boolean>();
+  return {
+    get(key: string) {
+      if (!entries.has(key)) return undefined;
+      const value = entries.get(key)!;
+      entries.delete(key);
+      entries.set(key, value);
+      return value;
+    },
+    set(key: string, value: boolean) {
+      if (entries.has(key)) entries.delete(key);
+      entries.set(key, value);
+      while (entries.size > maxEntries) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+    },
+    get size() {
+      return entries.size;
+    },
+  };
+}

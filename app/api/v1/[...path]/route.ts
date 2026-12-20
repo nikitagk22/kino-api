@@ -7,14 +7,14 @@ import type { SkipProviderData } from "../../../../lib/skip-markers";
 import { type MediaType, type TitleRow, type SceneSeasonTitles, type AnimeFillerType, titleResource } from "../../../../lib/types";
 import { checkIpRateLimit } from "../../../../lib/rate-limit";
 import { memoizeAsync } from "../../../../lib/memoize";
-import { countryCodeForName, genreNamesForDb, labelLocale, localeKey, localizeCountry, localizeCountryCode, localizeGenre, requestLocale, type RequestLocale } from "../../../../lib/localization";
+import { countryCodeForName, genreNamesForDb, isKnownGenre, labelLocale, localeKey, localizeCountry, localizeCountryCode, localizeGenre, requestLocale, type RequestLocale } from "../../../../lib/localization";
 import { decodeRecommendationCache, encodeRecommendationCache, isLegacyRecommendationCache, mergeCachedRecommendationResources, type CachedRecommendation } from "../../../../lib/recommendation-cache";
 import { buildRecommendationQuery } from "../../../../lib/recommendation-query";
 import { readSharedCache, readSharedCacheAny, withSharedSingleflight, writeSharedCache } from "../../../../lib/shared-cache";
 import { cachedEndpoint, getCachedEndpoint } from "../../../../lib/endpoint-cache";
 import { buildTitleSearchQuery } from "../../../../lib/title-search";
 import { buildDirectBatchQuery, directBatchId, isDirectBatchSource, type DirectBatchRow } from "../../../../lib/title-batch";
-import { countryFilterClause, minVotesClause, parseMinVotes, verifiedKinopoiskMappingClause } from "../../../../lib/title-filters";
+import { countryFilterClause, createBoundedBooleanCache, minVotesClause, parseMinVotes, verifiedKinopoiskMappingClause } from "../../../../lib/title-filters";
 import { creditsKey, groupCredits, type TitleCreditRow } from "../../../../lib/credits";
 import { applyExternalCollectionIds, applyLocalCollectionIds, collectionCard, collectionPayloadMeta, resolveCollection, type CollectionCard, type CollectionPayload, type ExternalCollectionIds } from "../../../../lib/collections";
 import { TMDB_LISTS, buildTmdbCollectionPayload, mergeTmdbCard, resolveTmdbList, tmdbCollectionAlias, tmdbListCard, validDate as isValidCalendarDate, type TmdbCard, type TmdbCollectionPayload, type TmdbLocalOverlay } from "../../../../lib/tmdb-collections";
@@ -218,7 +218,7 @@ export function decodeCursor(value: string | null): { updatedAt: string; id: num
   } catch { return null; }
 }
 
-const rareGenreCache = new Map<string, boolean>();
+const rareGenreCache = createBoundedBooleanCache(256);
 
 async function listTitles(request: NextRequest) {
   const { limit, page, offset } = pagination(request);
@@ -243,6 +243,9 @@ async function listTitles(request: NextRequest) {
   if (search.get("genre")) {
     const value = search.get("genre")?.trim();
     if (value) {
+      if (!isKnownGenre(value)) {
+        return json({ data: [], meta: meta(page, limit, 0, false) });
+      }
       const names = genreNamesForDb(value).map((name) => name.toLowerCase());
       if (names.length) {
         const key = names.join("|");
