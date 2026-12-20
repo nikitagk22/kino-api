@@ -2,6 +2,7 @@ import type { PoolClient } from "pg";
 import { query, withClient } from "./db";
 import { readAniSkipDump } from "./aniskip-dump";
 import { resolveImdbId } from "./imdb";
+import { sanitizeErrorText, sanitizeSensitiveText } from "./provider-http";
 import { fetchSkipdbApiEntry, readSkipdbSegments, recordSkipdbDemand, recordSkipdbExactHit, type SkipdbIdentity } from "./skipdb";
 import {
   acquireProviderToken,
@@ -298,7 +299,7 @@ async function fetchKinopoiskImages(row: Pick<TitleRow, "id" | "media_type" | "k
       const details = await response.json() as KinopoiskDetails;
       return await updateKinopoiskDetails(client, row, details);
     } catch (cause) {
-      console.warn("[lazy-enrichment] Kinopoisk request failed", cause);
+      console.warn("[lazy-enrichment] Kinopoisk request failed", sanitizeErrorText(cause));
       await updateKinopoiskStatus(client, row, "pending");
       return null;
     }
@@ -1489,7 +1490,7 @@ async function fetchIntroDbProvider(
       retryAfter: null,
     };
   } catch (cause) {
-    console.warn("[lazy-enrichment] IntroDB request failed", cause);
+    console.warn("[lazy-enrichment] IntroDB request failed", sanitizeErrorText(cause));
     return {
       status: "error",
       markers: null,
@@ -1553,7 +1554,7 @@ async function fetchIntroDbAppProvider(input: IntroDbInput): Promise<SkipProvide
       retryAfter: null,
     };
   } catch (cause) {
-    console.warn("[lazy-enrichment] IntroDB.app request failed", cause);
+    console.warn("[lazy-enrichment] IntroDB.app request failed", sanitizeErrorText(cause));
     return { status: "error", markers: null, updatedAt: new Date(), variants: [], flags: emptySkipFlags(), durationMs: input.durationMs ?? null, retryAfter: 60 };
   }
 }
@@ -2441,7 +2442,7 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
       const data = await response.json() as OmdbResponse;
       if (data.Response === "False") {
         if (data.Error && data.Error.toLowerCase().includes("limit")) {
-          console.warn("[lazy-enrichment] OMDb rate limit reached:", data.Error);
+          console.warn("[lazy-enrichment] OMDb rate limit reached:", sanitizeSensitiveText(String(data.Error)));
           await markProviderKeyCooldown("omdb", key, omdbKeyCooldownSec, "rate_limited");
           await client.query("UPDATE titles SET omdb_status='rate_limited', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
           return null;
@@ -2458,7 +2459,7 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
       );
       return ratingsList;
     } catch (cause) {
-      console.warn("[lazy-enrichment] OMDb request failed", cause);
+      console.warn("[lazy-enrichment] OMDb request failed", sanitizeErrorText(cause));
       return null;
     }
   });

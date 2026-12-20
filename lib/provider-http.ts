@@ -47,8 +47,24 @@ function isRetryableStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status <= 599);
 }
 
-function redactUrls(value: string): string {
-  return value.replace(/([?&][^=\s&]+)=([^&\s]*)/g, "$1=***");
+/**
+ * Redact credentials from URLs and free-form error/log text. Query values are
+ * masked wholesale, userinfo is stripped and common key/token assignments are
+ * masked even when they are not part of a URL.
+ */
+export function sanitizeSensitiveText(value: string): string {
+  return value
+    .replace(/https?:\/\/[^\s"'<>]+/gi, (url) => url
+      .replace(/\/\/[^/@\s]+@/, "//***@")
+      .replace(/([?&][^=\s&#]+)=([^&\s#]*)/g, "$1=***")
+      .replace(/#.*$/, ""))
+    .replace(/([?&][^=\s&]+)=([^&\s]*)/g, "$1=***")
+    .replace(/\b(api[_-]?key|apikey|token|secret|password|authorization|x-api-key)\b(\s*[:=]\s*)([^\s,;&]+)/gi, "$1$2***");
+}
+
+export function sanitizeErrorText(cause: unknown): string {
+  if (cause instanceof Error) return sanitizeSensitiveText(cause.message);
+  return sanitizeSensitiveText(String(cause));
 }
 
 export function parseRetryAfterMs(value: string | null | undefined, now = Date.now()): number | null {
@@ -178,8 +194,8 @@ export async function providerRequest(url: string, options: ProviderRequestOptio
   }
 
   observe(0);
-  const detail = lastError instanceof Error ? lastError.message : String(lastError);
-  throw new ProviderRequestError(provider, `${provider} request failed after ${attempts} attempts: ${redactUrls(detail)}`);
+  const detail = sanitizeErrorText(lastError);
+  throw new ProviderRequestError(provider, `${provider} request failed after ${attempts} attempts: ${detail}`);
 }
 
 export async function providerRequestJson<T = Record<string, unknown>>(

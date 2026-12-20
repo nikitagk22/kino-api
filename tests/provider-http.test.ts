@@ -103,3 +103,17 @@ describe("provider HTTP helper", () => {
     await expect(promise).rejects.not.toThrow("secret");
   });
 });
+
+describe("provider HTTP secret redaction", () => {
+  it("redacts query values, userinfo and free-form api keys", async () => {
+    const { sanitizeSensitiveText, sanitizeErrorText } = await import("../lib/provider-http");
+    expect(sanitizeSensitiveText("failed https://user:pass@example.test/path?api_key=secret&x=1#frag"))
+      .toBe("failed https://***@example.test/path?api_key=***&x=***");
+    expect(sanitizeSensitiveText("apikey=abc123 token: xyz secret=hidden"))
+      .not.toContain("abc123");
+    expect(sanitizeSensitiveText("apikey=abc123 token: xyz secret=hidden"))
+      .not.toContain("xyz");
+    expect(sanitizeErrorText(new Error("boom https://api.test/?api_key=SECRET")))
+      .not.toContain("SECRET");
+  });
+});
