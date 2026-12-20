@@ -3,7 +3,7 @@
 --
 -- The /people?q= query matches a case-insensitive prefix on name_ru OR name_en
 -- and orders by names. Functional btree indexes on lower(name_*) let the planner
--- use a BitmapOr over range conditions instead of a sequential scan; the browse
+-- use a BitmapOr over range conditions instead of a sequential scan. The browse
 -- ordering index idx_cast_crew_browse remains available for unfiltered pages.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_cast_crew_name_ru_lower
   ON cast_crew (lower(name_ru));
@@ -16,7 +16,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_cast_crew_name_en_lower
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_api_response_cache_expires_at
   ON api_response_cache (expires_at);
 
--- Expired recommendation-person cache rows are swept by maintenance too; the
+-- Expired recommendation-person cache rows are swept by maintenance too. The
 -- table has no secondary index on expires_at.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_recommendation_person_cache_expires_at
   ON recommendation_person_cache (expires_at);
