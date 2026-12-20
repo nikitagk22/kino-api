@@ -34,6 +34,7 @@ from anime_mapping_overlays import (  # noqa: E402
     parse_kitsu_imdb_json,
     parse_trakt_anime_movies,
 )
+from cache_invalidation import invalidate_title_caches  # noqa: E402
 from http_client import ProviderHttpClient, ProviderHttpError  # noqa: E402
 from imdb_dataset import next_run_at  # noqa: E402
 
@@ -294,6 +295,20 @@ async def apply_updates(pool: asyncpg.Pool, updates: List[Dict[str, Any]]) -> in
                     for update in updates
                 ],
             )
+            rows = await conn.fetch(
+                """SELECT DISTINCT tmdb_id, media_type FROM anime_mappings
+                   WHERE id = ANY($1::bigint[])""",
+                [int(update["id"]) for update in updates],
+            )
+            for row in rows:
+                if row["tmdb_id"] is None:
+                    continue
+                await invalidate_title_caches(
+                    conn,
+                    str(row["media_type"]),
+                    int(row["tmdb_id"]),
+                    tv=str(row["media_type"]) == "tv",
+                )
     return len(updates)
 
 

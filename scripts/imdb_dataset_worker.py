@@ -44,6 +44,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import aiohttp
 import asyncpg
 
+from cache_invalidation import invalidate_title_caches_many  # noqa: E402
 from imdb_dataset import (
     AKAS_COLUMNS,
     EPISODE_COLUMNS,
@@ -609,6 +610,7 @@ LEFT JOIN stg_imdb_ratings r
 WHERE e.season_id = s.id
   AND e.episode_number = ep.episode_number
   AND e.imdb_id IS NULL
+RETURNING i.id, i.media_type
 """
 
 MAPPING_SQL_COVERED = """
@@ -641,6 +643,7 @@ LEFT JOIN stg_imdb_ratings r
 WHERE e.season_id = s.id
   AND e.episode_number = ep.episode_number
   AND e.imdb_id IS NULL
+RETURNING i.id, i.media_type
 """
 
 RATING_UPDATE_SQL = """
@@ -657,6 +660,7 @@ WHERE e.imdb_id = r.tconst
   AND r.average_rating > 0
   AND r.average_rating <= 10
   AND e.rating_imdb IS DISTINCT FROM r.average_rating
+RETURNING i.id, i.media_type
 """
 
 TITLE_RATING_UPDATE_SQL = """
@@ -671,6 +675,7 @@ WHERE i.imdb_id = r.tconst
   AND r.num_votes >= 1
   AND (i.rating_imdb IS DISTINCT FROM r.average_rating
        OR i.votes_imdb IS DISTINCT FROM r.num_votes)
+RETURNING i.id, i.media_type
 """
 
 ALIAS_INSERT_SQL = """
@@ -732,10 +737,16 @@ async def apply_episode_updates(
         async with conn.transaction():
             await conn.execute("SET LOCAL statement_timeout = '45min'")
             await conn.execute("SET LOCAL lock_timeout = '30s'")
-            mapped = _affected(await conn.execute(mapping_sql))
-            ratings = _affected(await conn.execute(RATING_UPDATE_SQL))
+            mapped_rows = await conn.fetch(mapping_sql)
+            rating_rows = await conn.fetch(RATING_UPDATE_SQL)
+            touched = {
+                (str(row["media_type"]), int(row["id"]))
+                for row in (*mapped_rows, *rating_rows)
+            }
+            if touched:
+                await invalidate_title_caches_many(conn, touched, tv=True)
         await conn.execute("ANALYZE episodes")
-    return mapped, ratings
+    return len(mapped_rows), len(rating_rows)
 
 
 async def apply_title_ratings(pool: asyncpg.Pool) -> int:
@@ -743,7 +754,11 @@ async def apply_title_ratings(pool: asyncpg.Pool) -> int:
         async with conn.transaction():
             await conn.execute("SET LOCAL statement_timeout = '30min'")
             await conn.execute("SET LOCAL lock_timeout = '30s'")
-            return _affected(await conn.execute(TITLE_RATING_UPDATE_SQL))
+            rows = await conn.fetch(TITLE_RATING_UPDATE_SQL)
+            if rows:
+                touched = {(str(row["media_type"]), int(row["id"])) for row in rows}
+                await invalidate_title_caches_many(conn, touched)
+            return len(rows)
 
 
 async def apply_aliases(pool: asyncpg.Pool) -> int:

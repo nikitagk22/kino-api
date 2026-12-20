@@ -32,6 +32,7 @@ from mapping_validation import (  # noqa: E402
     title_similarity_translit,
     transliterate_ru,
 )
+from cache_invalidation import invalidate_title_caches  # noqa: E402
 from imdb_dataset import next_run_at, next_weekday_run_at  # noqa: E402
 
 DB_HOST = os.environ["DB_HOST"]
@@ -834,6 +835,7 @@ async def audit_rows(pool: asyncpg.Pool, client: GraphqlClient, mode: str, limit
                     "WHERE id=$2 AND media_type=$3 AND imdb_id=$4",
                     canonical, row["id"], row["media_type"], current,
                 )
+                await invalidate_title_caches(pool, row["media_type"], int(row["id"]), credits=True)
                 # Only add the redirect when no other row owns the old id.
                 owner = await pool.fetchval(
                     "SELECT 1 FROM titles WHERE imdb_id=$1 AND NOT (id=$2 AND media_type=$3) LIMIT 1",
@@ -868,6 +870,7 @@ async def audit_rows(pool: asyncpg.Pool, client: GraphqlClient, mode: str, limit
                     "WHERE id=$1 AND media_type=$2 AND imdb_id=$3",
                     row["id"], row["media_type"], current,
                 )
+                await invalidate_title_caches(pool, row["media_type"], int(row["id"]), credits=True)
                 counts["cleared"] += 1
             if not dry_run:
                 await mark_checked(pool, row)

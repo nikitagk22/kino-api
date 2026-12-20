@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 import aiohttp
 import asyncpg
 
+from cache_invalidation import invalidate_title_caches
 from image_validation import clean_image_map, valid_image_url
 from imdb_dataset import next_run_at, next_weekday_run_at
 from mapping_validation import validate_kp_details
@@ -275,6 +276,7 @@ async def run_once(limit: int, dry_run: bool = False) -> int:
                     )
                 if result.endswith(" 1"):
                     updated += 1
+                    await invalidate_title_caches(conn, row["media_type"], int(row["id"]))
                 if position % 500 == 0:
                     logger.info(
                         "Kinopoisk backfill progress: %s/%s, updated=%s, not_found=%s, skipped=%s, invalid=%s",

@@ -33,6 +33,7 @@ import asyncpg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cache_invalidation import invalidate_title_caches  # noqa: E402
 from mapping_validation import normalize_title, title_similarity  # noqa: E402
 from imdb_dataset import dataset_is_fresh, next_run_at, next_weekday_run_at  # noqa: E402
 
@@ -403,6 +404,7 @@ async def resolve(
                     row["media_type"],
                     current,
                 )
+                await invalidate_title_caches(pool, row["media_type"], int(row["id"]), credits=True)
                 cleared += 1
                 report_rows.append({**row, "action": "cleared", "candidate": ""})
             continue
@@ -453,6 +455,7 @@ async def resolve(
                     current,
                     chosen,
                 )
+            await invalidate_title_caches(pool, row["media_type"], int(row["id"]), credits=True)
             replaced += 1
         else:
             await pool.execute(
@@ -461,6 +464,7 @@ async def resolve(
                 row["id"],
                 row["media_type"],
             )
+            await invalidate_title_caches(pool, row["media_type"], int(row["id"]), credits=True)
             filled += 1
         report_rows.append({**row, "action": "replaced" if current else "filled", "candidate": chosen, **describe(chosen)})
     return filled, replaced, valid, invalid, ambiguous, cleared, owned, report_rows

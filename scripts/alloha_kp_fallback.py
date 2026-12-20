@@ -31,6 +31,7 @@ import asyncpg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cache_invalidation import invalidate_title_caches  # noqa: E402
 from imdb_dataset import next_run_at  # noqa: E402
 from text_validation import clean_text, has_cyrillic, russian_text  # noqa: E402
 
@@ -379,6 +380,7 @@ async def run(args: argparse.Namespace, pool: asyncpg.Pool, session: aiohttp.Cli
                 json.dumps(parsed.get("details") or {}, ensure_ascii=False),
                 json.dumps(parsed.get("voiceovers") or [], ensure_ascii=False),
             )
+            await invalidate_title_caches(pool, row["media_type"], int(row["id"]))
             counts["updated"] += 1
             print(f"updated {row['id']}/{row['media_type']} kp={row['kp_id']} {parsed.get('title_ru')!r}", flush=True)
         except Exception as error:  # noqa: BLE001

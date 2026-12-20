@@ -517,6 +517,7 @@ async def sync_recent_apbugall_releases(pool: asyncpg.Pool, session: aiohttp.Cli
                 
                 if res != "UPDATE 0":
                     updated_count += 1
+                    await invalidate_title_caches(conn, media_type, int(tmdb_id))
 
         await asyncio.sleep(0.5)
 
@@ -693,6 +694,8 @@ async def sync_full_apbugall_catalog(
                          item.get("original_name"), year, item.get("genre"), item.get("country"),
                          str((rating.get("age") or "")) or None, rating.get("kp"), rating.get("imdb"),
                          item.get("poster"), json.dumps(voices), kp_id, imdb_id)
+                    if existing is not None:
+                        await invalidate_title_caches(conn, target_type, int(target_id))
                     imported += 1
 
         if page % 20 == 0:
@@ -1381,6 +1384,13 @@ async def enrich_tmdb_item_added_by_apbugall(
             await update_tmdb_release_dates(conn, tmdb_id, media_type, data_ru)
             await update_tmdb_extras(conn, tmdb_id, media_type, data_ru)
             await update_tmdb_links(conn, tmdb_id, media_type, data_ru)
+            await invalidate_title_caches(
+                conn,
+                media_type,
+                int(tmdb_id),
+                credits=bool(people),
+                tv=media_type == "tv",
+            )
     return True
 
 
@@ -1649,6 +1659,7 @@ async def refresh_single_apbugall_id(pool: asyncpg.Pool, session: aiohttp.Client
         """, new_kp_id, new_imdb_id, kp_rating, imdb_rating, apb_poster,
              json.dumps(voiceovers), kp_changed, ids_complete, expired,
              item["id"], item["media_type"])
+        await invalidate_title_caches(conn, item["media_type"], int(item["id"]))
 
     return bool(kp_changed)
 
@@ -1819,6 +1830,7 @@ async def process_single_ongoing_tv(pool: asyncpg.Pool, session: aiohttp.ClientS
                                    OR cast_crew.profile_path IS DISTINCT FROM COALESCE(EXCLUDED.profile_path, cast_crew.profile_path)
                             """, g_id, g_en, g_ru, g_pic)
 
+            await invalidate_title_caches(pool, "tv", int(tmdb_id), tv=True)
             if idx % 10 == 0 or added > 0:
                 logger.info(f"    [{idx}/{total}] Сериал '{title}': новых серий +{added}")
             return added
@@ -2013,6 +2025,7 @@ async def mark_kp_conflict(pool, tmdb_id, media_type, reason: str, kp_id=None):
             WHERE id=$1 AND media_type=$2
               AND ($4::bigint IS NULL OR kp_id = $4)
         """, tmdb_id, media_type, reason[:500], kp_id)
+        await invalidate_title_caches(conn, media_type, int(tmdb_id), credits=True)
 
 
 async def enrich_single_new_kp_item(pool, session, item, index, total, semaphore):
@@ -2174,6 +2187,12 @@ async def enrich_single_new_kp_item(pool, session, item, index, total, semaphore
                                 "UPDATE cast_crew SET name_ru=COALESCE(name_ru,$1) WHERE id=$2",
                                 name_ru, person_id,
                             )
+                await invalidate_title_caches(
+                    conn,
+                    item["media_type"],
+                    int(item["id"]),
+                    credits=bool(staff),
+                )
 
         if index % 10 == 0 or index == total:
             logger.info("    [KP %s/%s] обработан Kinopoisk ID %s", index, total, kp_id)
@@ -2369,6 +2388,8 @@ async def sync_new_introdb_timestamps(pool: asyncpg.Pool, session: aiohttp.Clien
                 updated_intro += 1
 
             await conn.execute("UPDATE episodes SET introdb_status = $1, introdb_updated_at = NOW() WHERE id = $2", episode_status, ep["ep_id"])
+            if episode_status == "done":
+                await invalidate_title_caches(conn, "tv", int(ep["tmdb_id"]), tv=True)
 
         if idx % 50 == 0:
             logger.info(f"    [{idx}/{len(episodes_to_check)}] Обработано серий в IntroDB, найдено таймингов: {updated_intro}")
@@ -2779,6 +2800,7 @@ async def enrich_single_anime(pool: asyncpg.Pool, session: aiohttp.ClientSession
              json.dumps(screenshots), json.dumps(videos), description_ru, description_en,
              shikimori_status, mal_status, complete, expired, tmdb_id, media_type,
              _russian_text(russian_title), validated)
+        await invalidate_title_caches(conn, media_type, int(tmdb_id))
 
     return bool(shikimori_details or mal_details)
 
@@ -2905,6 +2927,7 @@ async def enrich_shikimori_russian(pool: asyncpg.Pool, session: aiohttp.ClientSe
                     WHERE id = $7 AND media_type = $8
                 """, target_id, name_ru, desc_ru, score, genres_ru, studios,
                      item["id"], item["media_type"], trusted_shikimori_id)
+                await invalidate_title_caches(conn, item["media_type"], int(item["id"]))
             enriched_titles += 1
             await asyncio.sleep(0.2)
         except Exception as exc:
@@ -2954,6 +2977,7 @@ async def enrich_shikimori_russian(pool: asyncpg.Pool, session: aiohttp.ClientSe
                                 END
                             WHERE id = $3
                         """, desc_ru, name_ru, s_row["season_id"])
+                        await invalidate_title_caches(conn, "tv", int(s_row["tmdb_id"]), tv=True)
                     enriched_seasons += 1
                 await asyncio.sleep(0.2)
             except Exception as exc:
@@ -3974,9 +3998,17 @@ async def refresh_recent_release_ratings(pool: asyncpg.Pool, session: aiohttp.Cl
                             season["season_id"],
                         )
                         try:
-                            stats["episodes_imdb_updated"] += int(result.split()[-1])
+                            changed_episodes = int(result.split()[-1])
+                            stats["episodes_imdb_updated"] += changed_episodes
                         except (IndexError, ValueError):
-                            pass
+                            changed_episodes = 0
+                        if changed_episodes:
+                            await invalidate_title_caches(
+                                conn,
+                                season["media_type"],
+                                int(season["tmdb_id"]),
+                                tv=True,
+                            )
                     await conn.execute(
                         SEASON_IMDB_CHECKED_SQL,
                         season["season_id"],
@@ -4132,6 +4164,8 @@ async def refresh_recent_release_ratings(pool: asyncpg.Pool, session: aiohttp.Cl
                 if not (tmdb_changed or kp_changed or imdb_changed):
                     await conn.execute(RATING_CHECKED_ONLY_SQL, tmdb_id, media_type)
                     stats["unchanged"] += 1
+                else:
+                    await invalidate_title_caches(conn, media_type, int(tmdb_id))
 
         if tmdb_changed:
             stats["tmdb_changed"] += 1

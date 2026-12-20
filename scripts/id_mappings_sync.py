@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from cache_invalidation import invalidate_title_caches  # noqa: E402
 from http_client import ProviderHttpClient, ProviderHttpError  # noqa: E402
 from id_mapping_data import (  # noqa: E402
     MappingRecord,
@@ -364,8 +365,7 @@ async def apply_external_ids(
             matched = int(await conn.fetchval(
                 f"SELECT count(*) FROM ({matches_sql}) q"
             ) or 0)
-            status = await conn.execute(
-                f"""WITH matches AS (
+            update_sql = f"""WITH matches AS (
                        {matches_common.format(join_condition="t.id = s.tmdb_id")}
                        UNION ALL
                        {matches_common.format(join_condition="t.imdb_id = s.imdb_id")}
@@ -386,9 +386,16 @@ async def apply_external_ids(
                        AND (t.tvdb_id IS NULL OR s.tvdb_id IS NULL OR t.tvdb_id = s.tvdb_id)
                        AND (t.tvmaze_id IS NULL OR s.tvmaze_id IS NULL OR t.tvmaze_id = s.tvmaze_id)
                        AND ((t.tvdb_id IS NULL AND s.tvdb_id IS NOT NULL)
-                            OR (t.tvmaze_id IS NULL AND s.tvmaze_id IS NOT NULL))"""
-            )
-            updated = int(str(status).split()[-1]) if str(status).lower().startswith("update ") else 0
+                            OR (t.tvmaze_id IS NULL AND s.tvmaze_id IS NOT NULL))
+                     RETURNING t.id, t.media_type"""
+            updated_rows = await conn.fetch(update_sql)
+            for row in updated_rows:
+                await invalidate_title_caches(
+                    conn,
+                    str(row["media_type"]),
+                    int(row["id"]),
+                )
+            updated = len(updated_rows)
     return updated, conflicts, matched
 
 

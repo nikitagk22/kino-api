@@ -77,3 +77,42 @@ async def invalidate_title_caches(
         "DELETE FROM api_response_cache WHERE cache_key LIKE ANY($1::text[])",
         patterns,
     )
+
+
+def title_cache_patterns_many(
+    titles: Iterable[tuple[str, int]],
+    *,
+    credits: bool = False,
+    tv: bool = False,
+) -> list[str]:
+    """Merge cache patterns for many ``(media_type, tmdb_id)`` titles."""
+
+    patterns: list[str] = []
+    for media_type, tmdb_id in titles:
+        patterns.extend(
+            title_cache_patterns(
+                str(media_type),
+                int(tmdb_id),
+                credits=credits,
+                tv=tv,
+            )
+        )
+    return list(dict.fromkeys(patterns))
+
+
+async def invalidate_title_caches_many(
+    conn,
+    titles: Iterable[tuple[str, int]],
+    *,
+    credits: bool = False,
+    tv: bool = False,
+) -> None:
+    """Delete cache keys for several titles in one SQL statement."""
+
+    patterns = title_cache_patterns_many(titles, credits=credits, tv=tv)
+    if not patterns:
+        return
+    await conn.execute(
+        "DELETE FROM api_response_cache WHERE cache_key LIKE ANY($1::text[])",
+        patterns,
+    )
