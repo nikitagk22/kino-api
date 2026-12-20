@@ -3390,23 +3390,24 @@ async function titleCollection(request: NextRequest, rawSource: string, rawId: s
   return tmdbCollectionById(request, collectionId, locale);
 }
 
-async function stats() {
-  try {
-    const counters = await query<{ movies: string; shows: string; seasons: string; episodes: string; people: string; markers: string }>(
-      `SELECT movies,shows,seasons,episodes,people,markers FROM catalog_stats WHERE id`,
-    );
-    if (counters.rows[0]) {
-      const data = Object.fromEntries(
-        Object.entries(counters.rows[0]).map(([key, value]) => [key, Number(value)]),
-      );
-      return json({ data }, { headers: { "Cache-Control": "private, max-age=60" } });
-    }
-  } catch {
-    // Migration not applied yet: fall through to the exact count query.
-  }
+function catalogStatsMaxAgeSeconds(): number {
+  const parsed = Number(process.env.CATALOG_STATS_MAX_AGE_SECONDS ?? 3600);
+  return Number.isFinite(parsed) ? Math.min(86_400, Math.max(60, Math.round(parsed))) : 3600;
+}
+
+function catalogStatsTimestamp(value: unknown): { iso: string | null; stale: boolean } {
+  const date = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return { iso: null, stale: true };
+  return {
+    iso: date.toISOString(),
+    stale: Date.now() - date.getTime() > catalogStatsMaxAgeSeconds() * 1000,
+  };
+}
+
+async function liveCatalogStats(): Promise<{ data: Record<string, number>; source: "cache" | "live" }> {
   const cached = await readSharedCache<Record<string, number>>("stats", "catalog");
-  if (cached) return json({ data: cached }, { headers: { "Cache-Control": "private, max-age=300" } });
-  const data = await memoizeAsync("stats", 5 * 60_000, async () => {
+  if (cached) return { data: cached, source: "cache" };
+  const data = await memoizeAsync("stats:live", 5 * 60_000, async () => {
     const result = await query<{ movies: string; shows: string; seasons: string; episodes: string; people: string; markers: string }>(
       `SELECT
         count(*) FILTER (WHERE media_type='movie')::text movies,
@@ -3420,7 +3421,54 @@ async function stats() {
     return Object.fromEntries(Object.entries(result.rows[0]).map(([key, value]) => [key, Number(value)]));
   });
   await writeSharedCache("stats", "catalog", data, 300);
-  return json({ data }, { headers: { "Cache-Control": "private, max-age=300" } });
+  return { data, source: "live" };
+}
+
+async function stats() {
+  let staleRow: { data: Record<string, number>; updatedAt: string | null } | null = null;
+  try {
+    const counters = await query<{ movies: string; shows: string; seasons: string; episodes: string; people: string; markers: string; updated_at: Date | string }>(
+      `SELECT movies,shows,seasons,episodes,people,markers,updated_at FROM catalog_stats WHERE id`,
+    );
+    const row = counters.rows[0];
+    if (row) {
+      const data = Object.fromEntries(
+        Object.entries(row)
+          .filter(([key]) => key !== "updated_at")
+          .map(([key, value]) => [key, Number(value)]),
+      );
+      const freshness = catalogStatsTimestamp(row.updated_at);
+      if (!freshness.stale) {
+        return json({ data, meta: { stale: false, source: "catalog_stats", updatedAt: freshness.iso } }, {
+          headers: { "Cache-Control": "private, max-age=60" },
+        });
+      }
+      staleRow = { data, updatedAt: freshness.iso };
+    }
+  } catch {
+    // Migration not applied yet: fall through to the exact count query.
+  }
+
+  try {
+    const live = await liveCatalogStats();
+    return json({
+      data: live.data,
+      meta: {
+        stale: false,
+        source: live.source,
+        updatedAt: new Date().toISOString(),
+        ...(staleRow ? { fallback: true, catalogStatsUpdatedAt: staleRow.updatedAt } : {}),
+      },
+    }, { headers: { "Cache-Control": "private, max-age=300" } });
+  } catch (cause) {
+    if (staleRow) {
+      return json({
+        data: staleRow.data,
+        meta: { stale: true, source: "catalog_stats", updatedAt: staleRow.updatedAt },
+      }, { headers: { "Cache-Control": "private, max-age=60" } });
+    }
+    throw cause;
+  }
 }
 
 async function dispatchGet(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {

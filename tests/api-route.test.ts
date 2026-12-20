@@ -392,3 +392,47 @@ describe("TMDB list negative cache", () => {
     );
   });
 });
+
+describe("catalog stats freshness", () => {
+  function statsRow(updatedAt: string) {
+    return {
+      movies: "100", shows: "20", seasons: "30", episodes: "300", people: "40", markers: "5",
+      updated_at: updatedAt,
+    };
+  }
+
+  it("serves a fresh catalog_stats row", async () => {
+    dbMock.query.mockResolvedValueOnce({ rows: [statsRow(new Date().toISOString())], rowCount: 1 });
+    const response = await callGet("stats");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data.movies).toBe(100);
+    expect(payload.meta).toMatchObject({ stale: false, source: "catalog_stats" });
+  });
+
+  it("falls back to live counts when catalog_stats is stale", async () => {
+    const old = new Date(Date.now() - 2 * 3600_000).toISOString();
+    dbMock.query
+      .mockResolvedValueOnce({ rows: [statsRow(old)], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{
+        movies: "101", shows: "21", seasons: "31", episodes: "301", people: "41", markers: "6",
+      }], rowCount: 1 });
+    const response = await callGet("stats");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data.movies).toBe(101);
+    expect(payload.meta).toMatchObject({ stale: false, source: "live", fallback: true, catalogStatsUpdatedAt: old });
+  });
+
+  it("keeps serving the stale row with meta.stale when fallback fails", async () => {
+    const old = new Date(Date.now() - 2 * 3600_000).toISOString();
+    dbMock.query
+      .mockResolvedValueOnce({ rows: [statsRow(old)], rowCount: 1 })
+      .mockRejectedValueOnce(new Error("count failed"));
+    const response = await callGet("stats");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data.movies).toBe(100);
+    expect(payload.meta).toMatchObject({ stale: true, source: "catalog_stats", updatedAt: old });
+  });
+});
