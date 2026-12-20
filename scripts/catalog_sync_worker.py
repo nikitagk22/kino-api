@@ -2034,6 +2034,7 @@ async def import_once(
         effective_source_id = next(iter(source_ids), None)
         if base_source_id and effective_source_id and effective_source_id != base_source_id:
             raise RuntimeError("target seed source_id differs from CATALOG_SYNC_BASE_SOURCE_ID; re-seed")
+        preflight_source_id = effective_source_id or (base_source_id or None)
         last_seq = max(
             ([int(row["export_seq"]) for row in applied_rows] or [int(base_seq or 0)])
         )
@@ -2075,7 +2076,7 @@ async def import_once(
                     schema_ok = False
                     reason = "version has no source_id/latest_seq"
                 v_source = str(version.get("source_id") or "") or None
-                if v_source and effective_source_id and v_source != effective_source_id:
+                if v_source and preflight_source_id and v_source != preflight_source_id:
                     raise RuntimeError("source_id changed; re-seed the target")
                 v_latest = version.get("latest_seq")
                 v_min = version.get("min_seq")
@@ -2089,7 +2090,7 @@ async def import_once(
                             "target is behind the retained export window; re-seed the target"
                         )
                 if schema_ok and version_matches_local(
-                    version, latest_applied(applied_rows), last_seq, effective_source_id,
+                    version, latest_applied(applied_rows), last_seq, preflight_source_id,
                 ):
                     if not mirror_enabled or dry_run or mirror_is_current(export_dir, version):
                         LOG.info(

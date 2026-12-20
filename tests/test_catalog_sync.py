@@ -1296,5 +1296,59 @@ class LegacyImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("titles", captured)
         self.assertNotIn("items_minimal", captured)
 
+class PreflightSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preflight_version_uses_base_source_id_with_empty_applied(self) -> None:
+        source_id = "11111111-1111-1111-1111-111111111111"
+        wrong_source_id = "22222222-2222-2222-2222-222222222222"
+        meta = {"titles": meta_for(_meta_columns(), ["id", "media_type"])}
+        version_payload = {
+            "version": 1,
+            "source_id": wrong_source_id,
+            "latest_seq": 5,
+            "min_seq": 1,
+            "schema_hash": worker.schema_digest(meta),
+            "migrations": ["120_catalog_sync_applied_source_date.sql"],
+        }
+        routes = {"/version": (200, json.dumps(version_payload).encode("utf-8"))}
+        conn = _FakeConn(
+            columns=[("id", "integer"), ("media_type", "text"), ("title_ru", "text")],
+            migrations=["120_catalog_sync_applied_source_date.sql"],
+        )
+        session = _FakeHttpSession(routes)
+        async def connect(*args, **kwargs):
+            return conn
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True), \
+                 mock.patch.object(worker.aiohttp, "ClientSession", lambda *a, **k: session, create=True):
+                with self.assertRaisesRegex(RuntimeError, "source_id changed"):
+                    await worker.import_once(
+                        "postgresql://example/test", "http://source.test", "",
+                        "2026-12-10T08:00:00Z", 24.0,
+                        ("titles",), {}, 5.0, False, None, False, str(Path(tmp) / "mirror"), 30, {},
+                        base_seq=5, base_source_id=source_id, fetch_interval=0.0,
+                    )
+        # Version preflight must fail before downloading the manifest.
+        self.assertFalse(any(url.endswith("/manifest.json") for url in session.requests))
+
+        # Matching source_id + latest_seq == base_seq may return up to date.
+        version_payload["source_id"] = source_id
+        routes = {"/version": (200, json.dumps(version_payload).encode("utf-8"))}
+        conn = _FakeConn(
+            columns=[("id", "integer"), ("media_type", "text"), ("title_ru", "text")],
+            migrations=["120_catalog_sync_applied_source_date.sql"],
+        )
+        session = _FakeHttpSession(routes)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True), \
+                 mock.patch.object(worker.aiohttp, "ClientSession", lambda *a, **k: session, create=True):
+                totals = await worker.import_once(
+                    "postgresql://example/test", "http://source.test", "",
+                    "2026-12-10T08:00:00Z", 24.0,
+                    ("titles",), {}, 5.0, False, None, False, str(Path(tmp) / "mirror"), 30, {},
+                    base_seq=5, base_source_id=source_id, fetch_interval=0.0,
+                )
+        self.assertEqual(totals, {"files": 0, "rows": 0})
+        self.assertFalse(any(url.endswith("/manifest.json") for url in session.requests))
+
 if __name__ == "__main__":
     unittest.main()
