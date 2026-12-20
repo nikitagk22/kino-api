@@ -41,3 +41,12 @@ export function countryFilterClause(namesParameter: string, codeParameter: strin
   return `((i.country_codes IS NOT NULL AND cardinality(i.country_codes) > 0 AND i.country_codes @> ARRAY[${codeParameter}::text])`
     + ` OR ((i.country_codes IS NULL OR cardinality(i.country_codes) = 0) AND ${nameMatch}))`;
 }
+
+/**
+ * Kinopoisk ids are only trustworthy for legacy rows without mapping status or
+ * explicitly verified mappings. Unverified/conflict rows must not be resolved
+ * or linked by kp_id.
+ */
+export function verifiedKinopoiskMappingClause(alias = "i"): string {
+  return `(${alias}.mapping_status IS NULL OR ${alias}.mapping_status = 'verified')`;
+}

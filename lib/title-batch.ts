@@ -1,3 +1,4 @@
+import { verifiedKinopoiskMappingClause } from "./title-filters";
 import type { MediaType } from "./types";
 
 export type DirectBatchSource = "tmdb" | "kinopoisk" | "imdb" | "shikimori" | "myanimelist" | "tvdb" | "tvmaze";
@@ -45,11 +46,12 @@ export function buildDirectBatchQuery(items: readonly DirectBatchItem[]): Direct
       ? `inp.raw_id::bigint`
       : `inp.raw_id`;
     const tvOnly = source === "tvmaze" ? " AND i.media_type = 'tv'" : "";
+    const mappingOnly = source === "kinopoisk" ? ` AND ${verifiedKinopoiskMappingClause("i")}` : "";
     return `SELECT inp.idx, i.id, i.media_type, i.imdb_id, i.popularity
       FROM input inp
       JOIN titles i
         ON ${SOURCE_COLUMNS[source]} = ${idExpression}
-       AND (inp.media_type IS NULL OR i.media_type = inp.media_type)${tvOnly}
+       AND (inp.media_type IS NULL OR i.media_type = inp.media_type)${tvOnly}${mappingOnly}
       WHERE inp.source = '${source}' AND i.tmdb_status <> 'failed'`;
   });
 

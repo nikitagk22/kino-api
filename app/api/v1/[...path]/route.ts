@@ -14,7 +14,7 @@ import { readSharedCache, readSharedCacheAny, withSharedSingleflight, writeShare
 import { cachedEndpoint, getCachedEndpoint } from "../../../../lib/endpoint-cache";
 import { buildTitleSearchQuery } from "../../../../lib/title-search";
 import { buildDirectBatchQuery, directBatchId, isDirectBatchSource, type DirectBatchRow } from "../../../../lib/title-batch";
-import { countryFilterClause, minVotesClause, parseMinVotes } from "../../../../lib/title-filters";
+import { countryFilterClause, minVotesClause, parseMinVotes, verifiedKinopoiskMappingClause } from "../../../../lib/title-filters";
 import { creditsKey, groupCredits, type TitleCreditRow } from "../../../../lib/credits";
 import { applyExternalCollectionIds, applyLocalCollectionIds, collectionCard, collectionPayloadMeta, resolveCollection, type CollectionCard, type CollectionPayload, type ExternalCollectionIds } from "../../../../lib/collections";
 import { TMDB_LISTS, buildTmdbCollectionPayload, mergeTmdbCard, resolveTmdbList, tmdbCollectionAlias, tmdbListCard, validDate as isValidCalendarDate, type TmdbCard, type TmdbCollectionPayload, type TmdbLocalOverlay } from "../../../../lib/tmdb-collections";
@@ -88,10 +88,11 @@ async function resolveTitle(source: IdentifierSource, rawId: string, requestedTy
     const values: unknown[] = [numericId];
     const typeClause = type ? ` AND i.media_type=$2` : "";
     const tvOnlyClause = directSource === "tvmaze" ? " AND i.media_type='tv'" : "";
+    const mappingClause = directSource === "kinopoisk" ? ` AND ${verifiedKinopoiskMappingClause("i")}` : "";
     if (type) values.push(type);
     const result = await query<{ id: number; media_type: MediaType; imdb_id: string | null }>(
       `SELECT i.id,i.media_type,i.imdb_id FROM titles i
-       WHERE ${identifierFields[directSource]}=$1${typeClause}${tvOnlyClause}
+       WHERE ${identifierFields[directSource]}=$1${typeClause}${tvOnlyClause}${mappingClause}
          AND i.tmdb_status <> 'failed'
        ORDER BY i.popularity DESC NULLS LAST LIMIT 1`, values,
     );
@@ -450,8 +451,8 @@ async function loadRelationLocalIds(relations: readonly KpRelation[]) {
   )];
   if (!ids.length) return new Map<number, { id: number; imdb_id: string | null }>();
   const result = await query<{ kp_id: number; id: number; imdb_id: string | null }>(
-    `SELECT kp_id,id,imdb_id FROM titles
-     WHERE kp_id = ANY($1::bigint[]) AND id > 0`,
+    `SELECT i.kp_id,i.id,i.imdb_id FROM titles i
+     WHERE i.kp_id = ANY($1::bigint[]) AND i.id > 0 AND ${verifiedKinopoiskMappingClause("i")}`,
     [ids],
   );
   return new Map(result.rows.map((row) => [row.kp_id, row]));
@@ -529,7 +530,8 @@ async function kinopoiskStaffCredits(tmdbId: number, type: MediaType): Promise<T
     `SELECT r.staff
      FROM title_kp_rich r
      JOIN titles i ON i.id=r.item_id AND i.media_type=r.media_type
-     WHERE r.item_id=$1 AND r.media_type=$2 AND i.kp_id IS NOT NULL`,
+     WHERE r.item_id=$1 AND r.media_type=$2 AND i.kp_id IS NOT NULL
+       AND ${verifiedKinopoiskMappingClause("i")}`,
     [tmdbId, type],
   );
   const staff = result.rows[0]?.staff;
@@ -2930,8 +2932,8 @@ async function enrichCollectionData(data: CollectionCard[]): Promise<CollectionC
   if (!data.length) return data;
   const ids = data.map((item) => item.id.kinopoisk);
   const local = await query<{ kp_id: number; id: number; imdb_id: string | null }>(
-    `SELECT kp_id,id,imdb_id FROM titles
-     WHERE kp_id = ANY($1::bigint[]) AND id > 0`,
+    `SELECT i.kp_id,i.id,i.imdb_id FROM titles i
+     WHERE i.kp_id = ANY($1::bigint[]) AND i.id > 0 AND ${verifiedKinopoiskMappingClause("i")}`,
     [ids],
   );
   let externalRows: Array<{ kp_id: number } & ExternalCollectionIds> = [];

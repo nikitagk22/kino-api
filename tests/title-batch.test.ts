@@ -15,6 +15,7 @@ describe("batch title direct resolver", () => {
     expect(query!.text).toContain("i.media_type = inp.media_type");
     expect(query!.text).toContain("inp.source = 'tmdb'");
     expect(query!.text).toContain("i.tmdb_status <> 'failed'");
+    expect(query!.text).not.toContain("mapping_status");
     expect(query!.text).toContain("SELECT DISTINCT ON (idx)");
     expect(query!.values).toEqual([0, "tmdb", "550", "movie"]);
   });
@@ -55,6 +56,12 @@ describe("batch title direct resolver", () => {
     ]);
     expect(tvmaze!.text).toContain("i.media_type = 'tv'");
     expect(tvmaze!.text).toContain("i.tvmaze_id = inp.raw_id::bigint");
+
+    const kinopoisk = buildDirectBatchQuery([
+      { index: 0, source: "kinopoisk", rawId: "361", type: null },
+    ]);
+    expect(kinopoisk!.text).toContain("i.kp_id = inp.raw_id::bigint");
+    expect(kinopoisk!.text).toContain("(i.mapping_status IS NULL OR i.mapping_status = 'verified')");
   });
 });
 

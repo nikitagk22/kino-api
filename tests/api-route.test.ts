@@ -270,3 +270,76 @@ describe("title card degraded enrichment caching", () => {
     expect(cacheMock.write.mock.calls[0][3]).toBe(21600);
   });
 });
+
+describe("Kinopoisk mapping status filtering", () => {
+  it("does not resolve a title through an unverified or conflicting kp_id", async () => {
+    dbMock.query.mockImplementationOnce(async (sql: string) => {
+      if (!String(sql).includes("(i.mapping_status IS NULL OR i.mapping_status = 'verified')")) {
+        return { rows: [{ id: 550, media_type: "movie", imdb_id: "tt0137523" }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const response = await callGet("titles/by/kinopoisk/361");
+    expect(response.status).toBe(404);
+    expect(String(dbMock.query.mock.calls[0][0])).toContain("mapping_status");
+  });
+
+  it("filters unverified kp_ids when enriching relation ids", async () => {
+    dbMock.query.mockImplementation(async (sql: string, values: unknown[] = []) => {
+      const text = String(sql);
+      if (text.includes("SELECT i.id,i.media_type,i.imdb_id FROM titles i") && text.includes("WHERE i.id=$1")) {
+        return { rows: [{ id: 550, media_type: "movie", imdb_id: "tt0137523" }], rowCount: 1 };
+      }
+      if (text.includes("SELECT id, media_type, kp_id, budget, revenue")) {
+        return { rows: [{
+          id: 550, media_type: "movie", kp_id: 361, budget: null, revenue: null,
+          kp_premiere_world: null, kp_premiere_ru: null, kp_premiere_digital: null,
+          kp_premiere_dvd: null, kp_premiere_bluray: null, kp_distributors: null,
+          tmdb_release_dates: null, mapping_status: "verified",
+          trailer_key_ru: null, trailer_key_en: null,
+        }], rowCount: 1 };
+      }
+      if (text.includes("FROM title_kp_rich")) {
+        return { rows: [{ item_id: 550, media_type: "movie", kp_id: 361, facts: null, awards: null, box_office: null, distributions: null, relations: [{ kinopoiskId: 999, nameRu: "Other", nameEn: null, nameOriginal: null, posterUrl: null, posterUrlPreview: null, relationType: "SEQUEL" }], videos: null, staff: null, staff_total: 0, updated_at: "2026-01-01T00:00:00.000Z" }], rowCount: 1 };
+      }
+      if (text.includes("FROM titles i") && text.includes("i.kp_id = ANY(")) {
+        if (!text.includes("mapping_status IS NULL OR") || !values.length) return { rows: [], rowCount: 0 };
+        return { rows: [{ kp_id: 999, id: 777, imdb_id: "tt9999999" }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const response = await callGet("titles/by/tmdb/550/relations?type=movie");
+    expect(response.status).toBe(200);
+    const relationQuery = dbMock.query.mock.calls.find(([sql]) => String(sql).includes("i.kp_id = ANY("));
+    expect(String(relationQuery?.[0])).toContain("mapping_status IS NULL OR");
+    const payload = await response.json();
+    expect(payload.data[0]).toMatchObject({ tmdbId: 777, imdbId: "tt9999999" });
+  });
+});
+
+describe("collection local mapping filter", () => {
+  it("does not link collection cards to unverified kp rows", async () => {
+    dbMock.query.mockImplementation(async (sql: string) => {
+      const text = String(sql);
+      if (text.includes("FROM kp_collections")) {
+        return { rows: [{
+          payload: {
+            data: [{ id: { kinopoisk: 301, imdb: "tt0133093", tmdb: null }, type: "movie", title: { ru: "Матрица", en: "The Matrix", original: "The Matrix" }, year: 1999, ratings: { kinopoisk: 8.5, imdb: 8.7 }, poster: null, description: null }],
+            meta: { collection: "top250-movies", page: 1, count: 1 },
+          },
+          fetched_at: "2026-01-01T00:00:00.000Z",
+          recent_error: false,
+        }], rowCount: 1 };
+      }
+      if (text.includes("FROM titles") && text.includes("kp_id = ANY")) return { rows: [], rowCount: 0 };
+      if (text.includes("FROM kp_external_ids")) return { rows: [], rowCount: 0 };
+      return { rows: [], rowCount: 0 };
+    });
+    const response = await callGet("collections/top250-movies");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data[0].id).toEqual({ kinopoisk: 301, imdb: null, tmdb: null });
+    const localQuery = dbMock.query.mock.calls.find(([sql]) => String(sql).includes("kp_id = ANY"));
+    expect(String(localQuery?.[0])).toContain("mapping_status IS NULL OR i.mapping_status = 'verified'");
+  });
+});
