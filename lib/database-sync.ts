@@ -1,8 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextRequest } from "next/server";
 import type { PoolClient } from "pg";
-import { withClient } from "@/lib/db";
-import { isPlaceholderSecret } from "@/lib/secret-validation";
+import { withClient } from "./db";
+import { isPlaceholderSecret } from "./secret-validation";
 
 type Column = { name: string; data_type: string; is_identity: "YES" | "NO"; is_generated: string };
 type TableMeta = { columns: Column[]; primaryKey: string[]; dependencies: string[] };
@@ -22,9 +22,43 @@ function quote(value: string) {
   return `"${value.replaceAll('"', '""')}"`;
 }
 
+// Technical and sensitive tables are never exposed through legacy sync, even
+// if an operator lists them explicitly in SYNC_TABLES.
+export const TECHNICAL_SYNC_TABLES: ReadonlySet<string> = new Set([
+  "users", "user_api_keys", "user_sessions", "telegram_login_challenges",
+  "auth_rate_limits", "api_key_rate_limits", "ip_rate_limits",
+  "api_response_cache", "api_metrics_hourly", "provider_usage",
+  "provider_usage_media", "provider_request_budget", "provider_token_buckets",
+  "provider_rate_limits", "provider_key_state", "enrichment_cache",
+  "scheduled_job_runs", "catalog_sync_outbox", "catalog_sync_applied",
+  "catalog_sync_state", "database_sync_changes", "recommendation_cache",
+  "recommendation_person_cache", "recommendation_features", "catalog_stats",
+  "api_migrations", "external_dump_state", "imdb_dataset_state",
+  "skipdb_segments", "skipdb_sync_state", "stg_imdb_akas",
+  "stg_imdb_covered_seasons", "stg_imdb_episodes", "stg_imdb_ratings",
+]);
+
+export function parseConfiguredSyncTables(raw: string | undefined): Set<string> {
+  const tables = (raw ?? "")
+    .split(",")
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean);
+  if (tables.length === 0) {
+    throw new Error("SYNC_TABLES must contain an explicit non-empty allowlist of tables");
+  }
+  const invalid = tables.filter((table) => !/^[a-z_][a-z0-9_]*$/.test(table));
+  if (invalid.length) {
+    throw new Error(`SYNC_TABLES contains invalid table names: ${invalid.join(", ")}`);
+  }
+  const forbidden = tables.filter((table) => TECHNICAL_SYNC_TABLES.has(table));
+  if (forbidden.length) {
+    throw new Error(`SYNC_TABLES contains technical tables that are not allowed: ${forbidden.join(", ")}`);
+  }
+  return new Set(tables);
+}
+
 function configuredTables() {
-  const configured = (process.env.SYNC_TABLES!).split(",").map((value) => value.trim()).filter(Boolean);
-  return configured.length ? new Set(configured) : null;
+  return parseConfiguredSyncTables(process.env.SYNC_TABLES);
 }
 
 async function loadSchema(client: PoolClient): Promise<SyncSchema> {
@@ -35,7 +69,7 @@ async function loadSchema(client: PoolClient): Promise<SyncSchema> {
     WHERE n.nspname='public' AND c.relkind IN ('r','p')
       AND EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid=c.oid AND i.indisprimary)
     ORDER BY c.relname`);
-  const names = tableRows.rows.map((row) => row.table_name).filter((name) => !allowed || allowed.has(name));
+  const names = tableRows.rows.map((row) => row.table_name.toLowerCase()).filter((name) => allowed.has(name));
   const tables: Record<string, TableMeta> = {};
   for (const table of names) {
     const columns = await client.query<Column>(`
@@ -100,7 +134,9 @@ export async function applySync(payload: { tables?: Record<string, { upserts?: R
     await client.query("BEGIN");
     try {
       await client.query("SELECT pg_advisory_xact_lock(hashtext('kino-api:database-sync'))");
-      await client.query("SELECT set_config('kino.sync_applying','true',true)");
+      await client.query(
+        "SELECT set_config('kino.sync_applying','true',true), set_config('kino.catalog_sync_applying','true',true)",
+      );
       const selected = new Set(names);
       for (const table of [...schema.order].reverse().filter((name) => selected.has(name))) {
         const meta = schema.tables[table];
