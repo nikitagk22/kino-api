@@ -131,14 +131,6 @@ async function telegramVerify(request: NextRequest) {
         return "invalid" as const;
       }
 
-      if (login.telegram_username) {
-        await client.query(
-          `UPDATE users SET telegram_id=$1, telegram_username=$2, updated_at=NOW()
-           WHERE telegram_id IS NULL AND (lower(telegram_username)=lower($2) OR lower(username)=lower($2) OR lower(username)=lower($3))`,
-          [login.telegram_id, login.telegram_username, `@${login.telegram_username}`],
-        );
-      }
-
       let username = telegramDisplayName({
         telegram_id: login.telegram_id,
         telegram_username: login.telegram_username,
