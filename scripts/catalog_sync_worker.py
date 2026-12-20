@@ -162,6 +162,11 @@ UNIQUE_CONFLICT_KEYS: dict[str, tuple[str, ...]] = {
 # after a fresh seed may therefore be older than the old 4-hour default.
 DEFAULT_MAX_GAP_HOURS = 24.0
 
+# Table rename from migration 126.  Old pre-126 manifests/files are remapped
+# when both the legacy and new table shape are unambiguous; a mixed payload
+# requires a fresh seed instead of guessing.
+LEGACY_TABLE_RENAMES = {"items_minimal": "titles"}
+
 TABLE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 FILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 RUN_AT_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -435,6 +440,7 @@ def validate_manifest_schema(
     local_migrations: Iterable[str],
     tables: Iterable[str],
 ) -> None:
+    manifest = normalize_legacy_manifest_tables(manifest)
     schema = manifest.get("schema")
     if not isinstance(schema, dict):
         raise RuntimeError("sync manifest has no schema")
@@ -481,6 +487,22 @@ def schema_tables(meta: Mapping[str, TableMeta]) -> dict[str, Any]:
     }
 
 
+def legacy_schema_digest(meta: Mapping[str, TableMeta]) -> str:
+    """Digest of the same schema as it was exported before migration 126."""
+    reverse_renames = {new: old for old, new in LEGACY_TABLE_RENAMES.items()}
+    tables = {
+        reverse_renames.get(table, table): info
+        for table, info in schema_tables(meta).items()
+    }
+    payload = json.dumps(
+        {"tables": tables},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def schema_digest(meta: Mapping[str, TableMeta]) -> str:
     """Stable hash of the synced table shapes, comparable on source and target."""
     payload = json.dumps(
@@ -490,6 +512,61 @@ def schema_digest(meta: Mapping[str, TableMeta]) -> str:
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def normalize_legacy_manifest_tables(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Map pre-126 ``items_minimal`` entries to ``titles``.
+
+    Migration 126 was a pure rename, so old manifests/files remain valid for a
+    renamed target.  A manifest that contains both names is ambiguous and must
+    be re-seeded instead of guessing which snapshot it describes.
+    """
+    normalized = dict(manifest)
+    schema = normalized.get("schema")
+    if isinstance(schema, dict):
+        tables = schema.get("tables")
+        if isinstance(tables, dict) and "items_minimal" in tables:
+            if "titles" in tables:
+                raise RuntimeError(
+                    "sync manifest contains both items_minimal and titles; re-seed the target from a fresh dump"
+                )
+            renamed = dict(tables)
+            renamed["titles"] = renamed.pop("items_minimal")
+            normalized["schema"] = {**schema, "tables": renamed}
+    files = normalized.get("files")
+    if isinstance(files, list):
+        changed = False
+        normalized_files = []
+        for entry in files:
+            if isinstance(entry, dict) and isinstance(entry.get("tables"), dict):
+                entry_tables = entry["tables"]
+                if "items_minimal" in entry_tables:
+                    if "titles" in entry_tables:
+                        raise RuntimeError(
+                            "sync manifest file contains both items_minimal and titles; re-seed the target from a fresh dump"
+                        )
+                    renamed = dict(entry_tables)
+                    renamed["titles"] = renamed.pop("items_minimal")
+                    entry = {**entry, "tables": renamed}
+                    changed = True
+            normalized_files.append(entry)
+        if changed:
+            normalized["files"] = normalized_files
+    return normalized
+
+
+def normalize_legacy_payload_tables(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Map a pre-126 ``items_minimal`` payload table key to ``titles``."""
+    data = payload.get("tables")
+    if not isinstance(data, dict) or "items_minimal" not in data:
+        return dict(payload)
+    if "titles" in data:
+        raise RuntimeError(
+            "catalog sync file contains both items_minimal and titles; re-seed the target from a fresh dump"
+        )
+    tables = dict(data)
+    tables["titles"] = tables.pop("items_minimal")
+    return {**payload, "tables": tables}
 
 
 def version_schema_matches(
@@ -1786,6 +1863,7 @@ async def fetch_bytes(
 
 
 def validate_payload(payload: Mapping[str, Any], meta: Mapping[str, TableMeta], tables: Iterable[str]) -> None:
+    payload = normalize_legacy_payload_tables(payload)
     if payload.get("version") != 1:
         raise RuntimeError("unsupported catalog sync file version")
     data = payload.get("tables")
@@ -1984,6 +2062,7 @@ async def import_once(
             await sync_sequences(target, tables)
 
         schema_hash = schema_digest(meta)
+        legacy_schema_hash = legacy_schema_digest(meta)
         async with aiohttp.ClientSession() as session:
             # Cheap preflight: a target polling every hour must not download a
             # manifest (and certainly not files) when nothing changed.
@@ -2030,6 +2109,7 @@ async def import_once(
             manifest = json.loads(raw_manifest)
             if not isinstance(manifest, dict) or manifest.get("version") != 1:
                 raise RuntimeError("unsupported catalog sync manifest version")
+            manifest = normalize_legacy_manifest_tables(manifest)
             validate_manifest_schema(manifest, meta, local_migrations, tables)
 
             manifest_source = str(manifest.get("source_id") or "") or None
@@ -2130,7 +2210,10 @@ async def import_once(
                 decompressed = gzip.decompress(raw)
                 if len(decompressed) > 64 * 1024 * 1024:
                     raise RuntimeError(f"{name}: decompressed payload exceeds the 64 MB safety limit")
-                payload = json.loads(decompressed)
+                raw_payload = json.loads(decompressed)
+                payload_tables = raw_payload.get("tables") if isinstance(raw_payload, dict) else None
+                legacy_payload = isinstance(payload_tables, dict) and "items_minimal" in payload_tables
+                payload = normalize_legacy_payload_tables(raw_payload)
                 validate_payload(payload, meta, tables)
                 file_source = str(payload.get("source_id") or entry.get("source_id") or "") or None
                 if file_source != effective_source_id:
@@ -2140,7 +2223,10 @@ async def import_once(
                 if file_seq != int(entry["export_seq"]) or file_prev != last_seq:
                     raise RuntimeError(f"{name}: export_seq/prev_seq mismatch; re-seed the target")
                 file_schema = payload.get("schema_hash") or entry.get("schema_hash")
-                if file_schema != schema_hash:
+                acceptable_hashes = {schema_hash}
+                if legacy_payload or entry.get("schema_hash") == legacy_schema_hash:
+                    acceptable_hashes.add(legacy_schema_hash)
+                if file_schema not in acceptable_hashes:
                     raise RuntimeError(
                         f"{name}: file schema differs from the target; re-seed the target"
                     )

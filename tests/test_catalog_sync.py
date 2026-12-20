@@ -1205,5 +1205,96 @@ class MixedOptionalBatchTests(unittest.TestCase):
         self.assertIsNone(decoded[1]["tvdb_id"])
         self.assertEqual(decoded[2]["tvdb_id"], 42)
 
+class LegacyCompatibilityTests(unittest.TestCase):
+    def _meta(self):
+        return {
+            "titles": meta_for(
+                [
+                    {"name": "id", "data_type": "integer", "identity": False, "generated": False},
+                    {"name": "media_type", "data_type": "text", "identity": False, "generated": False},
+                    {"name": "title_ru", "data_type": "text", "identity": False, "generated": False},
+                ],
+                ["id", "media_type"],
+            )
+        }
+
+    def test_legacy_items_minimal_manifest_and_payload_are_remapped(self) -> None:
+        meta = self._meta()
+        legacy_info = {"items_minimal": meta["titles"]}
+        legacy_snapshot = worker.schema_snapshot(legacy_info, ["125_recommendation_sync_guard.sql"])
+        self.assertIn("items_minimal", legacy_snapshot["tables"])
+        worker.validate_manifest_schema(
+            {"schema": legacy_snapshot}, meta,
+            ["125_recommendation_sync_guard.sql", "126_rename_items_minimal_to_titles.sql"],
+            ["titles"],
+        )
+        legacy_payload = {
+            "version": 1,
+            "tables": {
+                "items_minimal": {
+                    "upserts": [{"id": 1, "media_type": "movie", "title_ru": "Фильм"}],
+                    "deletes": [],
+                }
+            },
+        }
+        worker.validate_payload(legacy_payload, meta, ["titles"])
+        normalized = worker.normalize_legacy_payload_tables(legacy_payload)
+        self.assertIn("titles", normalized["tables"])
+        self.assertNotIn("items_minimal", normalized["tables"])
+
+    def test_legacy_schema_digest_matches_items_minimal_shape(self) -> None:
+        meta = self._meta()
+        legacy_digest = worker.schema_digest({"items_minimal": meta["titles"]})
+        self.assertEqual(worker.legacy_schema_digest(meta), legacy_digest)
+        self.assertNotEqual(worker.schema_digest(meta), legacy_digest)
+
+    def test_mixed_legacy_and_titles_payload_requires_reseed(self) -> None:
+        meta = self._meta()
+        with self.assertRaisesRegex(RuntimeError, "re-seed"):
+            worker.normalize_legacy_payload_tables({
+                "version": 1,
+                "tables": {"items_minimal": {}, "titles": {}},
+            })
+        snapshot = worker.schema_snapshot(meta, ["126"])
+        snapshot["tables"]["items_minimal"] = snapshot["tables"]["titles"]
+        with self.assertRaisesRegex(RuntimeError, "re-seed"):
+            worker.validate_manifest_schema(
+                {"schema": snapshot}, meta, ["126"], ["titles"],
+            )
+
+
+
+class LegacyImportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_import_accepts_legacy_items_minimal_file(self) -> None:
+        meta, manifest, routes, _ = _manifest_fixture(legacy=True)
+        source_id = manifest["source_id"]
+        manifest_one = {**manifest, "files": [manifest["files"][0]], "latest_seq": 1, "min_seq": 1}
+        routes = dict(routes)
+        routes["/manifest.json"] = (200, json.dumps(manifest_one).encode("utf-8"))
+        conn = _FakeConn(
+            columns=[("id", "integer"), ("media_type", "text"), ("title_ru", "text")],
+            migrations=["120_catalog_sync_applied_source_date.sql", "126_rename_items_minimal_to_titles.sql"],
+        )
+        session = _FakeHttpSession(routes)
+        async def connect(*args, **kwargs):
+            return conn
+        captured = {}
+        async def fake_apply(target, meta_arg, order, upserts, deletes, excluded, policies):
+            captured.update(upserts)
+            return 1
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True), \
+                 mock.patch.object(worker.aiohttp, "ClientSession", lambda *a, **k: session, create=True), \
+                 mock.patch.object(worker, "apply_batch", fake_apply):
+                totals = await worker.import_once(
+                    "postgresql://example/test", "http://source.test", "",
+                    "2026-12-10T08:00:00Z", 24.0,
+                    ("titles",), {}, 5.0, False, None, False, str(Path(tmp) / "mirror"), 30, {},
+                    base_seq=0, base_source_id=source_id, fetch_interval=0.0,
+                )
+        self.assertEqual(totals["files"], 1)
+        self.assertIn("titles", captured)
+        self.assertNotIn("items_minimal", captured)
+
 if __name__ == "__main__":
     unittest.main()
