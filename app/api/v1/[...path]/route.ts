@@ -2525,7 +2525,7 @@ async function externalLinkPayload(
     (links.rows[0]?.ids ?? [])
       .filter((value): value is number => Number.isInteger(value) && value > 0),
   )).slice(0, 60);
-  if (ids.length < 3) return null;
+  if (ids.length === 0) return null;
 
   const load = async () => {
     const tuples = ids.map((_, index) => `($${index * 2 + 1},$${index * 2 + 2})`).join(",");
@@ -2536,7 +2536,7 @@ async function externalLinkPayload(
          AND i.tmdb_status IN ('done', 'ignored')`,
       values,
     );
-    if (rows.rows.length < 3) return null;
+    if (rows.rows.length === 0) return null;
     const byKey = new Map(rows.rows.map((row) => [`${row.id}:${row.media_type}`, row]));
     const candidateIds = rows.rows.map((row) => row.id);
     const scored = await query<TitleRow & { recommendation_score: number }>(
@@ -2554,7 +2554,7 @@ async function externalLinkPayload(
       ...titleResource(row, new Set(), locale),
       recommendationScore: scores.get(`${row.id}:${row.media_type}`) ?? 0,
     }));
-    if (data.length < 3) return null;
+    if (data.length === 0) return null;
     let source: "tmdb" | "tmdb+local" = "tmdb";
     if (data.length < target) {
       const seen = new Set(rows.rows.map((row) => `${row.id}:${row.media_type}`));
@@ -2607,6 +2607,11 @@ async function rankedTitles(
   const algorithmVersion = "ranking-v4";
   const force = request.nextUrl.searchParams.get("force") === "true" && isMasterApiKey(request);
   const locale = requestLocale(request);
+  const target = await query<{ exists: number }>(
+    `SELECT 1 AS exists FROM titles WHERE id=$1 AND media_type=$2 AND tmdb_status IN ('done', 'ignored')`,
+    [tmdbId, type],
+  );
+  if (!target.rows[0]) return error(404, "NOT_FOUND", "Title not found");
   const external = await externalLinkPayload(type, tmdbId, locale, force, kind, limit);
   if (external) {
     return json({

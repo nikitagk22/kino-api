@@ -452,3 +452,41 @@ describe("people prefix query", () => {
     expect(dbMock.query.mock.calls[0][1]).toEqual(["Ив", 11, 0]);
   });
 });
+
+describe("similar and recommendations partial links", () => {
+  it("returns 404 for a missing target title", async () => {
+    dbMock.query.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    const response = await callGet("titles/movie/999999/similar");
+    expect(response.status).toBe(404);
+  });
+
+  it("keeps 1-2 valid TMDB links instead of discarding them", async () => {
+    dbMock.query.mockImplementation(async (sql: string, values: unknown[] = []) => {
+      const text = String(sql);
+      if (text.includes("SELECT 1 AS exists FROM titles")) {
+        return { rows: [{ exists: 1 }], rowCount: 1 };
+      }
+      if (text.includes("FROM title_tmdb_links")) {
+        return { rows: [{ ids: [101, 102] }], rowCount: 1 };
+      }
+      if (text.includes("WHERE (i.id, i.media_type) IN") && values.length === 4 && values[0] === 101) {
+        return {
+          rows: [
+            titleRowFixture({ id: 101, title_ru: "Первый", title_en: "First" }),
+            titleRowFixture({ id: 102, title_ru: "Второй", title_en: "Second" }),
+          ],
+          rowCount: 2,
+        };
+      }
+      if (text.includes("recommendation_score") || text.includes("recommendation_features")) {
+        return { rows: [], rowCount: 0 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const response = await callGet("titles/movie/550/similar");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data).toHaveLength(2);
+    expect(payload.meta).toMatchObject({ count: 2, source: "tmdb" });
+  });
+});
