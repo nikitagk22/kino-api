@@ -1,5 +1,6 @@
 import { query } from "./db";
 import { acquireProviderToken } from "./provider-quota";
+import { providerRequest } from "./provider-http";
 import { isRecentRelease } from "./skip-markers";
 
 const TMDB_TOKEN_CAPACITY = 15;
@@ -83,8 +84,12 @@ async function resolveImdbIdUncached(
       return null;
     }
     const url = `${tmdbBase()}/${mediaType}/${tmdbId}/external_ids?api_key=${encodeURIComponent(apiKey)}`;
-    const response = await fetch(url, {
+    const response = await providerRequest(url, {
+      provider: "tmdb",
       headers: { Accept: "application/json" },
+      timeoutMs: TMDB_TIMEOUT_MS,
+      deadlineMs: TMDB_TIMEOUT_MS,
+      maxAttempts: 1,
       signal: AbortSignal.timeout(TMDB_TIMEOUT_MS),
     });
     if (response.status === 404) {
@@ -95,7 +100,7 @@ async function resolveImdbIdUncached(
       await markImdb(tmdbId, mediaType, "error", null);
       return null;
     }
-    const data = await response.json() as { imdb_id?: string | null };
+    const data = JSON.parse(response.body) as { imdb_id?: string | null };
     const imdbId = typeof data.imdb_id === "string" && /^tt\d{5,12}$/.test(data.imdb_id)
       ? data.imdb_id
       : null;

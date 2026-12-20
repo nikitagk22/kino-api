@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { query, withClient } from "./db";
 import { readAniSkipDump } from "./aniskip-dump";
 import { resolveImdbId } from "./imdb";
-import { sanitizeErrorText, sanitizeSensitiveText } from "./provider-http";
+import { providerHttpFailure, sanitizeErrorText, sanitizeSensitiveText } from "./provider-http";
 import { fetchSkipdbApiEntry, readSkipdbSegments, recordSkipdbDemand, recordSkipdbExactHit, type SkipdbIdentity } from "./skipdb";
 import {
   acquireDistributedQuota,
@@ -260,6 +260,8 @@ async function fetchKinopoiskImages(row: Pick<TitleRow, "id" | "media_type" | "k
       const stored = current.rows[0];
       if (stored?.kp_images && Object.keys(stored.kp_images).length > 0) return stored.kp_images;
       if (["not_found", "ignored", "processing"].includes(stored?.kp_status ?? "")) return null;
+      const availableKey = await getAvailableProviderKey("kinopoisk", [key]).catch(() => key);
+      if (!availableKey) return null;
       const signal = enrichTimeoutSignal();
       await kinopoiskLimiter.acquire();
       if (!(await acquireDistributedQuota("kinopoisk", 15, { timeoutMs: enrichTimeoutMs, signal }))) {
@@ -273,10 +275,18 @@ async function fetchKinopoiskImages(row: Pick<TitleRow, "id" | "media_type" | "k
         await updateKinopoiskStatus(client, row, "not_found");
         return null;
       }
-      if ([401, 402, 403, 429].includes(response.status)) throw new Error(`Kinopoisk key unavailable: HTTP ${response.status}`);
+      const failure = providerHttpFailure(response.status, response.headers, 3_600);
+      if (failure) {
+        await markProviderKeyCooldown("kinopoisk", key, failure.cooldownSec, failure.kind).catch(() => undefined);
+        await updateKinopoiskStatus(client, row, "pending");
+        console.warn(`[lazy-enrichment] Kinopoisk ${failure.kind}: HTTP ${response.status}`);
+        return null;
+      }
       if (response.status !== 200) throw new Error(`Kinopoisk HTTP ${response.status}`);
       const details = await response.json() as KinopoiskDetails;
-      return await updateKinopoiskDetails(client, row, details);
+      const images = await updateKinopoiskDetails(client, row, details);
+      await clearProviderKeyCooldown("kinopoisk", key).catch(() => undefined);
+      return images;
     } catch (cause) {
       console.warn("[lazy-enrichment] Kinopoisk request failed", sanitizeErrorText(cause));
       await updateKinopoiskStatus(client, row, "pending");
@@ -2391,9 +2401,13 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
   if (!enabled || !key || !imdbId || !imdbId.startsWith("tt")) return row;
   if (row.omdb_ratings && row.omdb_ratings.length > 0) return row;
   if (["done", "not_found", "ignored", "processing"].includes(row.omdb_status ?? "")) return row;
-  if (row.omdb_status === "rate_limited" && !omdbRateLimitExpired(row.updated_at)) return row;
+  if (row.omdb_status === "rate_limited" && !omdbRateLimitExpired(row.updated_at)) {
+    const availableKey = await getAvailableProviderKey("omdb", [key]).catch(() => null);
+    if (!availableKey) return row;
+  }
   if (Date.now() < omdbLazyBudgetExhaustedUntil) return row;
-  if (!(await getAvailableProviderKey("omdb", [key]))) return row;
+  const availableKey = await getAvailableProviderKey("omdb", [key]).catch(() => key);
+  if (!availableKey) return row;
 
   const lockKey = `omdb:details:${imdbId}`;
   const ratings = await runLocked<OmdbRating[]>(lockKey, async (client) => {
@@ -2405,9 +2419,12 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
       const stored = current.rows[0];
       if (stored?.omdb_ratings && stored.omdb_ratings.length > 0) return stored.omdb_ratings;
       if (["done", "not_found", "ignored", "processing"].includes(stored?.omdb_status ?? "")) return null;
-      if (stored?.omdb_status === "rate_limited" && !omdbRateLimitExpired(stored.updated_at)) return null;
+      if (stored?.omdb_status === "rate_limited" && !omdbRateLimitExpired(stored.updated_at)) {
+        const availableKey = await getAvailableProviderKey("omdb", [key]).catch(() => null);
+        if (!availableKey) return null;
+      }
       if (Date.now() < omdbLazyBudgetExhaustedUntil) return null;
-      if (!(await getAvailableProviderKey("omdb", [key]))) return null;
+      if (!(await getAvailableProviderKey("omdb", [key]).catch(() => key))) return null;
 
       await omdbLimiter.acquire();
       const reservation = await reserveProviderRequest("omdb:lazy", { dailyLimit: omdbLazyDailyLimit });
@@ -2423,10 +2440,15 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
       const url = `${apiBaseUrl}/?apikey=${encodeURIComponent(key)}&i=${encodeURIComponent(imdbId)}`;
       const response = await fetch(url, { signal: enrichTimeoutSignal() });
 
-      if (response.status === 401 || response.status === 402 || response.status === 403 || response.status === 429) {
-        console.warn(`[lazy-enrichment] OMDb rate limit or key error: HTTP ${response.status}`);
-        await markProviderKeyCooldown("omdb", key, omdbKeyCooldownSec, "rate_limited");
-        await client.query("UPDATE titles SET omdb_status='rate_limited', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
+      const failure = providerHttpFailure(response.status, response.headers, omdbKeyCooldownSec);
+      if (failure) {
+        console.warn(`[lazy-enrichment] OMDb ${failure.kind}: HTTP ${response.status}, retry after ${failure.cooldownSec}s`);
+        await markProviderKeyCooldown("omdb", key, failure.cooldownSec, failure.kind).catch(() => undefined);
+        if (failure.kind === "rate_limited" || failure.kind === "payment_required") {
+          await client.query("UPDATE titles SET omdb_status='rate_limited', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
+        } else {
+          await client.query("UPDATE titles SET omdb_status='error', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
+        }
         return null;
       }
       if (response.status !== 200) throw new Error(`OMDb HTTP ${response.status}`);
@@ -2435,7 +2457,7 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
       if (data.Response === "False") {
         if (data.Error && data.Error.toLowerCase().includes("limit")) {
           console.warn("[lazy-enrichment] OMDb rate limit reached:", sanitizeSensitiveText(String(data.Error)));
-          await markProviderKeyCooldown("omdb", key, omdbKeyCooldownSec, "rate_limited");
+          await markProviderKeyCooldown("omdb", key, omdbKeyCooldownSec, "rate_limited").catch(() => undefined);
           await client.query("UPDATE titles SET omdb_status='rate_limited', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
           return null;
         }

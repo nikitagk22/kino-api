@@ -314,7 +314,8 @@ describe("OMDb rate limit cooldown", () => {
   it("stamps the status and never treats rate_limited as terminal", () => {
     const source = readFileSync(new URL("../lib/lazy-cache.ts", import.meta.url), "utf8");
     expect(source).toContain("SET omdb_status='rate_limited', updated_at=NOW()");
-    expect(source).toContain('if (row.omdb_status === "rate_limited" && !omdbRateLimitExpired(row.updated_at)) return row;');
+    expect(omdbRateLimitExpired(new Date(Date.now() - 25 * 3_600_000))).toBe(true);
+    expect(omdbRateLimitExpired(new Date())).toBe(false);
   });
 
   it("shares the daily OMDb budget with the updater", () => {

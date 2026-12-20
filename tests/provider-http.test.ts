@@ -117,3 +117,77 @@ describe("provider HTTP secret redaction", () => {
       .not.toContain("SECRET");
   });
 });
+
+describe("provider HTTP retry hints and deadlines", () => {
+  it("classifies quota and auth failures with Retry-After cooldowns", async () => {
+    const { providerHttpFailure } = await import("../lib/provider-http");
+    expect(providerHttpFailure(429, new Headers({ "retry-after": "120" }), 60)).toEqual({
+      kind: "rate_limited", cooldownSec: 120,
+    });
+    expect(providerHttpFailure(402, new Headers(), 60)).toEqual({
+      kind: "payment_required", cooldownSec: 60,
+    });
+    expect(providerHttpFailure(401, new Headers())).toEqual({ kind: "unauthorized", cooldownSec: 60 });
+    expect(providerHttpFailure(403, new Headers())).toEqual({ kind: "forbidden", cooldownSec: 60 });
+    expect(providerHttpFailure(500, new Headers())).toBeNull();
+  });
+
+  it("honours Retry-After longer than maxBackoffMs", async () => {
+    const retryAt = "0.08";
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(new Response("", { status: 429, headers: { "Retry-After": retryAt } }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+    const started = Date.now();
+    const result = await providerRequestJson("https://example.test/retry", {
+      provider: "tmdb",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      maxAttempts: 2,
+      backoffMs: 1,
+      maxBackoffMs: 5,
+      deadlineMs: 2_000,
+    });
+    expect(result.data).toEqual({ ok: true });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(50);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops retrying at the overall deadline", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response("unavailable", { status: 503 }));
+    const started = Date.now();
+    const result = await providerRequest("https://example.test/slow", {
+      provider: "tmdb",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      maxAttempts: 5,
+      backoffMs: 1_000,
+      maxBackoffMs: 1_000,
+      deadlineMs: 40,
+    });
+    expect(result.status).toBe(503);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it("returns Retry-After and status on the final JSON error", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response("limited", { status: 429, headers: { "Retry-After": "2" } }),
+    );
+    await expect(providerRequestJson("https://example.test/limited", {
+      provider: "tmdb",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      maxAttempts: 1,
+      deadlineMs: 1_000,
+    })).rejects.toMatchObject({ status: 429, retryAfterMs: 2_000 });
+  });
+
+  it("rejects an already aborted signal without calling fetch", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetchImpl = vi.fn();
+    await expect(providerRequest("https://example.test/aborted", {
+      provider: "tmdb",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      signal: controller.signal,
+    })).rejects.toBeInstanceOf(ProviderRequestError);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
