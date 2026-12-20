@@ -992,6 +992,15 @@ def validate_thresholds(
         )
 
 
+def title_ratings_enabled(
+    args: argparse.Namespace,
+    env_value: Optional[bool] = None,
+) -> bool:
+    """Title ratings are controlled by env/config or an explicit CLI flag."""
+    enabled = TITLE_RATINGS_ENABLED if env_value is None else bool(env_value)
+    return bool(getattr(args, "title_ratings", False) or enabled)
+
+
 async def run_sync(
     args: argparse.Namespace,
     pool: Optional[asyncpg.Pool] = None,
@@ -1114,7 +1123,7 @@ async def run_sync(
             "required" if REQUIRE_COVERAGE else "off",
         )
 
-        if args.title_ratings or TITLE_RATINGS_ENABLED:
+        if title_ratings_enabled(args):
             result.title_ratings_updated = await apply_title_ratings(pool)
             logger.info(
                 "Title ratings: updated=%s (this invalidates recommendation cache for those rows)",

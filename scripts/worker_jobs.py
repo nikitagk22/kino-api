@@ -64,7 +64,7 @@ JOBS: dict[str, dict[str, Any]] = {
     },
     "imdb-dataset-worker": {
         "script": "scripts/imdb_dataset_worker.py",
-        "args": ["--daemon", "--title-ratings"],
+        "args": ["--daemon"],
         "run_at_env": "IMDB_DATASET_RUN_AT",
         "timezone_env": "IMDB_DATASET_TIMEZONE",
         "requires": ["imdb"],
