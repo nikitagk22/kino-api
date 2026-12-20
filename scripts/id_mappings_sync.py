@@ -514,7 +514,6 @@ async def run_once(args: argparse.Namespace) -> int:
         if args.dry_run:
             stats["duration_ms"] = int((time.monotonic() - started_monotonic) * 1000)
             LOG.info("dry-run result: %s", json.dumps(stats, ensure_ascii=False))
-            await record_job_run(pool, "succeeded", started, stats)
             return 0
 
         updated, conflicts, matched = await apply_external_ids(pool, rows_by_media)
@@ -552,7 +551,8 @@ async def run_once(args: argparse.Namespace) -> int:
         stats["duration_ms"] = int((time.monotonic() - started_monotonic) * 1000)
         stats["error"] = repr(error)
         LOG.exception("id mapping sync failed")
-        await record_job_run(pool, "failed", started, stats, repr(error)[:2000])
+        if not args.dry_run:
+            await record_job_run(pool, "failed", started, stats, repr(error)[:2000])
         return 1
     finally:
         await pool.close()

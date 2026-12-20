@@ -416,19 +416,21 @@ async def run_once(args: argparse.Namespace) -> int:
                     await save_source_payload(pool, spec, result.text, result.etag, result.last_modified)
         stats["duration_ms"] = int((time.monotonic() - started_mono) * 1000)
         LOG.info("result: %s", json.dumps(stats, ensure_ascii=False))
-        await record_job_run(
-            pool,
-            "failed" if errors else "succeeded",
-            started,
-            stats,
-            "one or more overlay sources failed" if errors else None,
-        )
+        if not args.dry_run:
+            await record_job_run(
+                pool,
+                "failed" if errors else "succeeded",
+                started,
+                stats,
+                "one or more overlay sources failed" if errors else None,
+            )
         return 1 if errors else 0
     except Exception as error:  # noqa: BLE001
         stats["duration_ms"] = int((time.monotonic() - started_mono) * 1000)
         stats["error"] = repr(error)
         LOG.exception("anime mappings overlay sync failed")
-        await record_job_run(pool, "failed", started, stats, repr(error)[:2000])
+        if not args.dry_run:
+            await record_job_run(pool, "failed", started, stats, repr(error)[:2000])
         return 1
     finally:
         await pool.close()
