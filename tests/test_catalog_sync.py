@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import importlib.util
 import json
 import os
@@ -9,10 +11,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -870,6 +874,17 @@ class DeferrableArbiterGuardTests(unittest.TestCase):
             }
             <= set(worker.SCRATCH_COLUMNS)
         )
+
+
+class GapDefaultsTests(unittest.TestCase):
+    def test_default_gap_covers_export_schedule_after_dump_snapshot(self) -> None:
+        # Dump snapshot at 08:00, next change file at 23:30 (15.5h later).
+        manifest = {"files": [{"created_at": "2026-12-10T23:30:00+00:00"}]}
+        worker.validate_base_date(manifest, "2026-12-10T08:00:00Z", worker.DEFAULT_MAX_GAP_HOURS)
+        rows = [{"source_created_at": datetime(2026, 12, 10, 23, 30, tzinfo=timezone.utc)}]
+        worker.validate_applied_history(rows, "2026-12-10T08:00:00Z", worker.DEFAULT_MAX_GAP_HOURS)
+        with self.assertRaisesRegex(RuntimeError, "re-seed"):
+            worker.validate_base_date(manifest, "2026-12-10T08:00:00Z", 4)
 
 
 if __name__ == "__main__":

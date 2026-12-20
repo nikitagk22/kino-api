@@ -155,6 +155,11 @@ UNIQUE_CONFLICT_KEYS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# The export schedule is 09:00/23:30 (at most 14.5 hours apart), and a dump
+# can finish on a retry hours after the 08:00 start.  The first change file
+# after a fresh seed may therefore be older than the old 4-hour default.
+DEFAULT_MAX_GAP_HOURS = 24.0
+
 TABLE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 FILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 RUN_AT_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -2404,7 +2409,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--base-date", default=os.environ["CATALOG_SYNC_BASE_DATE"])
     parser.add_argument("--base-seq", type=int, default=int(os.environ["CATALOG_SYNC_BASE_SEQ"]))
     parser.add_argument("--base-source-id", default=os.environ["CATALOG_SYNC_BASE_SOURCE_ID"])
-    parser.add_argument("--max-gap-hours", type=float, default=float(os.environ["CATALOG_SYNC_MAX_GAP_HOURS"]))
+    parser.add_argument("--max-gap-hours", type=float, default=float(os.environ.get("CATALOG_SYNC_MAX_GAP_HOURS") or DEFAULT_MAX_GAP_HOURS))
     parser.add_argument("--mirror", action="store_true", default=env_flag("CATALOG_SYNC_MIRROR_ENABLED"))
     parser.add_argument("--retention-days", type=int, default=int(os.environ["CATALOG_SYNC_RETENTION_DAYS"]))
     parser.add_argument("--http-timeout", type=float, default=float(os.environ["CATALOG_SYNC_HTTP_TIMEOUT_SECONDS"]))
