@@ -175,6 +175,10 @@ def quote_ident(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
 
 
+def sql_string_literal(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def validate_table_name(value: str) -> str:
     if not TABLE_NAME_RE.match(value):
         raise ValueError(f"invalid table name: {value!r}")
@@ -762,10 +766,12 @@ def build_upsert(
 ) -> tuple[str, str]:
     columns = [column for column in meta["columns"] if not column["generated"]]
     optional = OPTIONAL_SYNC_COLUMNS.get(table, frozenset())
-    uniform_optional: set[str] = set()
+    nonuniform_optional: set[str] = set()
     if optional and rows:
         # Mixed exports can appear around a migration.  Include an optional
-        # column when any row carries it; rows missing the key populate NULL.
+        # column when any row carries it.  Distinguish a missing JSON key
+        # (legacy row: preserve the target value) from an explicit null
+        # (row carrying the key: clear the target value).
         present = {
             name for name in optional
             if any(name in row for row in rows)
@@ -774,6 +780,7 @@ def build_upsert(
             name for name in present
             if all(name in row for row in rows)
         }
+        nonuniform_optional = present - uniform_optional
         columns = [
             column for column in columns
             if column["name"] not in optional or column["name"] in present
@@ -794,16 +801,10 @@ def build_upsert(
         raise RuntimeError(f"newer_wins requires an updated_at column on {table}")
     conflict = f"ON CONFLICT ({', '.join(quote_ident(name) for name in primary_key)}) DO "
     if updates:
-        assignments = []
-        for name in updates:
-            if name in optional and name not in uniform_optional:
-                # A legacy row without this optional key must not null out a
-                # newer target value; rows that carry the key still upsert it.
-                assignments.append(
-                    f"{quote_ident(name)} = COALESCE(EXCLUDED.{quote_ident(name)}, t.{quote_ident(name)})"
-                )
-            else:
-                assignments.append(f"{quote_ident(name)} = EXCLUDED.{quote_ident(name)}")
+        assignments = [
+            f"{quote_ident(name)} = EXCLUDED.{quote_ident(name)}"
+            for name in updates
+        ]
         conflict += "UPDATE SET " + ", ".join(assignments)
         if policy == "newer_wins":
             conflict += (
@@ -812,11 +813,38 @@ def build_upsert(
             )
     else:
         conflict += "NOTHING"
-    sql = (
-        f"INSERT INTO public.{quote_ident(table)} AS t ({column_sql}){override} "
-        f"SELECT {column_sql} FROM jsonb_populate_recordset(NULL::public.{quote_ident(table)}, $1::jsonb) "
-        f"{conflict}"
-    )
+    if nonuniform_optional:
+        # For rows without the optional key, prefill EXCLUDED from the
+        # existing target row.  A row with the key (including an explicit
+        # JSON null) still overwrites it via plain EXCLUDED assignment.
+        expressions = []
+        for name in column_names:
+            if name in nonuniform_optional:
+                expressions.append(
+                    f"CASE WHEN j.data ? {sql_string_literal(name)} "
+                    f"THEN r.{quote_ident(name)} ELSE existing.{quote_ident(name)} END"
+                )
+            else:
+                expressions.append(f"r.{quote_ident(name)}")
+        join_conditions = " AND ".join(
+            f"existing.{quote_ident(name)} = r.{quote_ident(name)}"
+            for name in primary_key
+        )
+        source = (
+            "FROM jsonb_array_elements($1::jsonb) AS j(data) "
+            f"CROSS JOIN LATERAL jsonb_populate_record(NULL::public.{quote_ident(table)}, j.data) AS r "
+            f"LEFT JOIN public.{quote_ident(table)} AS existing ON {join_conditions}"
+        )
+        sql = (
+            f"INSERT INTO public.{quote_ident(table)} AS t ({column_sql}){override} "
+            f"SELECT {', '.join(expressions)} {source} {conflict}"
+        )
+    else:
+        sql = (
+            f"INSERT INTO public.{quote_ident(table)} AS t ({column_sql}){override} "
+            f"SELECT {column_sql} FROM jsonb_populate_recordset(NULL::public.{quote_ident(table)}, $1::jsonb) "
+            f"{conflict}"
+        )
     return sql, json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
 
 

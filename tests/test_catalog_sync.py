@@ -1178,5 +1178,32 @@ class ScratchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "scratch values"):
             asyncio.run(worker.validate_no_scratch_values(Conn()))
 
+class MixedOptionalBatchTests(unittest.TestCase):
+    def test_mixed_optional_distinguishes_missing_key_from_explicit_null(self) -> None:
+        meta = {
+            "titles": meta_for(
+                [
+                    {"name": "id", "data_type": "integer", "identity": False, "generated": False},
+                    {"name": "media_type", "data_type": "text", "identity": False, "generated": False},
+                    {"name": "tvdb_id", "data_type": "bigint", "identity": False, "generated": False},
+                ],
+                ["id", "media_type"],
+            )
+        }
+        rows = [
+            {"id": 1, "media_type": "movie"},
+            {"id": 2, "media_type": "movie", "tvdb_id": None},
+            {"id": 3, "media_type": "movie", "tvdb_id": 42},
+        ]
+        sql, payload = worker.build_upsert(meta["titles"], "titles", rows, frozenset())
+        self.assertIn("CASE WHEN j.data ? 'tvdb_id' THEN r.\"tvdb_id\" ELSE existing.\"tvdb_id\" END", sql)
+        self.assertIn('LEFT JOIN public."titles" AS existing', sql)
+        self.assertIn('"tvdb_id" = EXCLUDED."tvdb_id"', sql)
+        self.assertNotIn("COALESCE(EXCLUDED", sql)
+        decoded = json.loads(payload)
+        self.assertNotIn("tvdb_id", decoded[0])
+        self.assertIsNone(decoded[1]["tvdb_id"])
+        self.assertEqual(decoded[2]["tvdb_id"], 42)
+
 if __name__ == "__main__":
     unittest.main()

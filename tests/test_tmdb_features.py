@@ -212,7 +212,12 @@ class OptionalSyncCompatibilityTests(unittest.TestCase):
         self.assertIn('"tmdb_collection"', new_sql)
         mixed_sql, _ = sync.build_upsert(meta, "titles", [old_row, new_row], frozenset(), "source_wins")
         self.assertIn('"tmdb_collection"', mixed_sql)
-        self.assertIn('COALESCE(EXCLUDED."tmdb_collection", t."tmdb_collection")', mixed_sql)
+        self.assertIn(
+            "CASE WHEN j.data ? 'tmdb_collection' THEN r.\"tmdb_collection\" ELSE existing.\"tmdb_collection\" END",
+            mixed_sql,
+        )
+        self.assertIn('"tmdb_collection" = EXCLUDED."tmdb_collection"', mixed_sql)
+        self.assertNotIn("COALESCE(EXCLUDED", mixed_sql)
 
 
 if __name__ == "__main__":

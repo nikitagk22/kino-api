@@ -379,9 +379,11 @@ class OptionalSync129Tests(unittest.TestCase):
         for column in ("tvdb_id", "tvmaze_id", "tmdb_artwork"):
             self.assertIn(f'"{column}"', mixed_sql)
             self.assertIn(
-                f'COALESCE(EXCLUDED."{column}", t."{column}")',
+                f"CASE WHEN j.data ? '{column}' THEN r.\"{column}\" ELSE existing.\"{column}\" END",
                 mixed_sql,
             )
+            self.assertIn(f'"{column}" = EXCLUDED."{column}"', mixed_sql)
+        self.assertNotIn("COALESCE(EXCLUDED", mixed_sql)
         payload_rows = json.loads(mixed_payload)
         self.assertEqual(payload_rows[0], {"id": 603, "media_type": "movie"})
         self.assertEqual(payload_rows[1]["tvdb_id"], 2344)
