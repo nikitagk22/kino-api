@@ -86,6 +86,7 @@ docker build -f Dockerfile.telegram-bot -t kino-api-telegram:local .
 | --- | --- |
 | `app/` | Страницы Next.js и маршруты `/api` |
 | `app/api/v1/[...path]/route.ts` | Основной обработчик публичного API |
+| `app/health/` | Readiness-проверка приложения и базы (`/health`) |
 | `app/docs/` | Интерактивная документация |
 | `app/openapi.json/` | Генерация OpenAPI 3.1 |
 | `components/` | Интерфейс сайта, документации и кабинета |

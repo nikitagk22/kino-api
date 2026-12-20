@@ -4,8 +4,9 @@
 
 | Проверка | Команда или адрес |
 | --- | --- |
-| Приложение | `GET /openapi.json` |
+| Приложение и БД | `GET /health` |
 | Страница статуса | `GET /status` |
+| OpenAPI | `GET /openapi.json` |
 | nginx | `GET /nginx-health` |
 | Контейнеры | `docker compose ps` |
 | Ресурсы | `docker stats --no-stream` |
@@ -14,12 +15,13 @@
 Пример:
 
 ```bash
-curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo API_OK
+curl -fsS http://127.0.0.1:3000/health >/dev/null && echo API_OK
+curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo OPENAPI_OK
 curl -fsS http://127.0.0.1:3000/status >/dev/null && echo STATUS_OK
 curl -fsS http://127.0.0.1:3000/nginx-health
 ```
 
-`/status` проверяет доступность базы и состояние квот провайдеров. Страница не заменяет внешний мониторинг.
+`/health` — readiness-проверка: выполняет `SELECT 1` и возвращает `200`, только когда база доступна, иначе `503`. Её использует healthcheck контейнера `app`. `/status` показывает доступность базы и состояние квот провайдеров. Страница не заменяет внешний мониторинг.
 
 ## Логи
 
@@ -395,7 +397,7 @@ LIMIT 20;
 
 Минимальный набор:
 
-- доступность `/openapi.json` и `/status`;
+- доступность `/health` и `/status`;
 - `5xx` и `429` в логах;
 - свободное место на диске;
 - размер `catalog_sync_outbox`;

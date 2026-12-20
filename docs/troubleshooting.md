@@ -162,7 +162,7 @@ ORDER BY duration DESC;
 docker compose ps
 docker compose logs --tail=200 app
 docker compose logs --tail=200 nginx
-curl -i http://127.0.0.1:3000/openapi.json
+curl -i http://127.0.0.1:3000/health
 ```
 
 Проверьте, что контейнер `app` запущен и слушает порт `3000` внутри сети Compose. После изменения образа:

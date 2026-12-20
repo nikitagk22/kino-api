@@ -216,7 +216,7 @@ docker compose up -d --build app nginx
 Проверка готовности:
 
 ```bash
-curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo OK
+curl -fsS http://127.0.0.1:3000/health >/dev/null && echo OK
 curl -fsS http://127.0.0.1:3000/status >/dev/null && echo OK
 ```
 
@@ -401,7 +401,7 @@ PUBLIC_DUMP_UPDATES_URL=https://api.example.com/downloads/catalog/updates
 4. Если в обновлении есть миграции схемы, используйте релизный образ: он применит недостающие миграции при старте. Если вы собираете образ вручную без каталога `migrations`, пересоздайте базу из свежего публичного дампа. `catalog-sync` переносит только данные и не меняет схему. Для миграции `128` (новые поля TMDB) сначала примените миграцию на базе источника, затем обновляйте app и воркеры: новый API и `metadata_worker` читают новые колонки сразу. Старые target-базы без `128` при этом продолжают принимать catalog-sync: миграция и optional-колонки скрыты из legacy manifest, а новые файлы с дополнительными ключами совместимы со старым импортёром. Добавьте `tmdb-collections` в `config/kino.yml` на источнике и пересоздайте этот воркер (или используйте профиль `updater` в `docker-compose.example.yml`).
 5. Соберите образы.
 6. Перезапустите сервисы.
-7. Проверьте `/openapi.json` и основные методы.
+7. Проверьте `/health`, `/openapi.json` и основные методы.
 
 Пример:
 
@@ -506,7 +506,7 @@ docker compose start app nginx
 - [ ] `COOKIE_SECURE=true`, `ALLOW_INSECURE_HTTP=false`.
 - [ ] `API_KEYS` содержит длинные случайные ключи.
 - [ ] Дамп восстановлен, `titles` не пуста.
-- [ ] `/openapi.json` и `/status` отвечают.
+- [ ] `/health`, `/openapi.json` и `/status` отвечают.
 - [ ] На источнике включены нужные профили воркеров.
 - [ ] На цели настроены `CATALOG_SYNC_BASE_*` из манифеста.
 - [ ] Резервные копии создаются и проверены.

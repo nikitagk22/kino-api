@@ -95,7 +95,7 @@ gunzip -c latest.sql.gz | docker compose exec -T db sh -c \
   'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1'
 
 docker compose up -d --build app nginx
-curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo OK
+curl -fsS http://127.0.0.1:3000/health >/dev/null && echo OK
 ```
 
 Полная инструкция, включая воркеры, синхронизацию и публикацию дампа: [docs/deployment.md](docs/deployment.md).
@@ -107,7 +107,7 @@ curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo OK
 1. Подготовьте `config/kino.yml`, `.env` и `docker-compose.yml` из примеров.
 2. Запустите PostgreSQL и восстановите публичный дамп.
 3. Соберите и запустите `app` и `nginx`.
-4. Проверьте `/openapi.json` и `/status`.
+4. Проверьте `/health`, `/openapi.json` и `/status`.
 5. Для узла-источника включите воркеры и экспорт каталога.
 6. Для целевого узла настройте импорт изменений каталога.
 
@@ -168,7 +168,7 @@ docker build --build-arg PUBLIC_BASE_URL=https://example.com -t kino-api:local .
 Фоновые воркеры --------> PostgreSQL
 ```
 
-- `app` — API, сайт, `/docs`, `/openapi.json`, авторизация и личный кабинет.
+- `app` — API, сайт, `/docs`, `/openapi.json`, `/health`, авторизация и личный кабинет.
 - `db` — PostgreSQL 16, основной каталог.
 - `nginx` — reverse proxy, кеш статики, ограничения и раздача файлов дампа.
 - `updater` и остальные профили `updater` — пополнение каталога.
