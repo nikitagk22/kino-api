@@ -71,17 +71,37 @@ import {
 export { acquireDistributedQuota, isRecentRelease, parseSkipProviders };
 export type { SkipMarkers, SkipProvider, SkipProviderStatus, SkipProvidersMode };
 
-const enabled = process.env.LAZY_CACHE_ENABLED === "true";
-const skipdbEnabled = process.env.ENABLE_SKIPDB === "true";
-const aniskipDumpEnabled = process.env.ENABLE_ANISKIP_DUMP === "true";
-const imdbResolverEnabled = process.env.ENABLE_IMDB_RESOLVER === "true";
-const timeoutMs = boundedNumber(process.env.LAZY_CACHE_TIMEOUT_MS, 500, 60_000);
-const enrichTimeoutMs = boundedNumber(process.env.LAZY_ENRICH_TIMEOUT_MS, 500, 15_000);
-const omdbRateLimitCooldownMs = boundedNumber(process.env.OMDB_RATE_LIMIT_COOLDOWN_HOURS, 1, 168) * 3_600_000;
+// Read runtime limits on every use so config hot-reload applies without a
+// module reload/container restart.
+function lazyCacheEnabled(): boolean {
+  return process.env.LAZY_CACHE_ENABLED === "true";
+}
+function skipdbEnabled(): boolean {
+  return process.env.ENABLE_SKIPDB === "true";
+}
+function aniskipDumpEnabled(): boolean {
+  return process.env.ENABLE_ANISKIP_DUMP === "true";
+}
+function imdbResolverEnabled(): boolean {
+  return process.env.ENABLE_IMDB_RESOLVER === "true";
+}
+function timeoutMs(): number {
+  return boundedNumber(process.env.LAZY_CACHE_TIMEOUT_MS, 500, 60_000);
+}
+function enrichTimeoutMs(): number {
+  return boundedNumber(process.env.LAZY_ENRICH_TIMEOUT_MS, 500, 15_000);
+}
+function omdbRateLimitCooldownMs(): number {
+  return boundedNumber(process.env.OMDB_RATE_LIMIT_COOLDOWN_HOURS, 1, 168) * 3_600_000;
+}
 // The free OMDb key allows 1,000 requests per day.  The daily updater owns
 // 800 of them; the API's lazy enrichment must stay within the remaining 200.
-const omdbLazyDailyLimit = boundedNumber(process.env.OMDB_LAZY_DAILY_LIMIT, 1, 1000);
-const omdbKeyCooldownSec = boundedNumber(process.env.OMDB_COOLDOWN_MINUTES, 1, 1440) * 60;
+function omdbLazyDailyLimit(): number {
+  return boundedNumber(process.env.OMDB_LAZY_DAILY_LIMIT, 1, 1000);
+}
+function omdbKeyCooldownSec(): number {
+  return boundedNumber(process.env.OMDB_COOLDOWN_MINUTES, 1, 1440) * 60;
+}
 let omdbLazyBudgetExhaustedUntil = 0;
 let omdbLazyBudgetWarnedAt = 0;
 
@@ -128,11 +148,11 @@ function apiBase(value: string | undefined) {
 }
 
 function timeoutSignal() {
-  return AbortSignal.timeout(timeoutMs);
+  return AbortSignal.timeout(timeoutMs());
 }
 
 function enrichTimeoutSignal() {
-  return AbortSignal.timeout(enrichTimeoutMs);
+  return AbortSignal.timeout(enrichTimeoutMs());
 }
 
 type QueryClient = Pick<PoolClient, "query">;
@@ -264,7 +284,7 @@ async function fetchKinopoiskImages(row: Pick<TitleRow, "id" | "media_type" | "k
       if (!availableKey) return null;
       const signal = enrichTimeoutSignal();
       await kinopoiskLimiter.acquire();
-      if (!(await acquireDistributedQuota("kinopoisk", 15, { timeoutMs: enrichTimeoutMs, signal }))) {
+      if (!(await acquireDistributedQuota("kinopoisk", 15, { timeoutMs: enrichTimeoutMs(), signal }))) {
         throw new Error("Kinopoisk quota deadline exceeded");
       }
       const response = await fetch(`${apiBase(process.env.KP_API_BASE)}/api/v2.2/films/${row.kp_id}`, {
@@ -316,7 +336,7 @@ export interface TitleEnrichmentResult {
 export function shouldFetchKinopoiskImages(row: TitleRow): boolean {
   if (row.mapping_status !== null && row.mapping_status !== "verified") return false;
   if (!process.env.KP_API_KEY?.trim() || !row.kp_id) return false;
-  if (!enabled || (row.kp_images && Object.keys(row.kp_images).length > 0)
+  if (!lazyCacheEnabled() || (row.kp_images && Object.keys(row.kp_images).length > 0)
     || ["not_found", "ignored", "processing"].includes(row.kp_status ?? "")) return false;
   // A card whose Kinopoisk details were fetched recently is already known to
   // have no usable images. Retrying it on every request costs a ~2 s upstream
@@ -461,7 +481,7 @@ async function performIntroDbRequest(
     "introdb",
     INTRODB_BUCKET_CAPACITY,
     INTRODB_REFILL_PER_SEC,
-    { timeoutMs, signal },
+    { timeoutMs: timeoutMs(), signal },
   );
   if (!permit.acquired) {
     return { kind: "rate_limited", retryAfter: Math.max(1, permit.retryAfterSec) };
@@ -884,7 +904,7 @@ async function readSkipProviderEntries(
           sourceUpdatedAt,
         };
   }
-  if (skipdbEnabled && input.imdbId) {
+  if (skipdbEnabled() && input.imdbId) {
     const mediaType = input.type === "tv" ? "series" : "movie";
     const season = input.type === "tv" ? input.season ?? 0 : 0;
     const episode = input.type === "tv" ? input.episode ?? 0 : 0;
@@ -1055,9 +1075,9 @@ function resultFromStoredRow(
 }
 
 function providerFetchIsImpossible(provider: SkipProvider, input: IntroDbInput): boolean {
-  if (provider === "theintrodb") return !enabled || getIntroDbKeys().length === 0;
-  if (provider === "introdb_app") return !enabled || !input.imdbId;
-  if (provider === "skipdb") return !enabled || !skipdbEnabled || !input.imdbId;
+  if (provider === "theintrodb") return !lazyCacheEnabled() || getIntroDbKeys().length === 0;
+  if (provider === "introdb_app") return !lazyCacheEnabled() || !input.imdbId;
+  if (provider === "skipdb") return !lazyCacheEnabled() || !skipdbEnabled() || !input.imdbId;
   return explicitProvidersUnavailable(input);
 }
 
@@ -1095,11 +1115,11 @@ function explicitProvidersNeedImdbId(
   input: IntroDbInput,
   meta: IntroDbMeta | null,
 ): boolean {
-  if (input.imdbId || !imdbResolverEnabled) return false;
+  if (input.imdbId || !imdbResolverEnabled()) return false;
   const probe = { ...input, imdbId: "tt0000000" };
   return requested.some((provider) => {
-    if (provider === "introdb_app") return enabled && providerNeedsRefresh("introdb_app", entries, probe, meta);
-    if (provider === "skipdb") return enabled && skipdbEnabled && providerNeedsRefresh("skipdb", entries, probe, meta);
+    if (provider === "introdb_app") return lazyCacheEnabled() && providerNeedsRefresh("introdb_app", entries, probe, meta);
+    if (provider === "skipdb") return lazyCacheEnabled() && skipdbEnabled() && providerNeedsRefresh("skipdb", entries, probe, meta);
     return false;
   });
 }
@@ -1544,7 +1564,7 @@ async function fetchIntroDbAppProvider(input: IntroDbInput): Promise<SkipProvide
     }
     const signal = timeoutSignal();
     await introDbAppLimiter.acquire();
-    if (!(await acquireDistributedQuota("introdb_app", 5, { timeoutMs, signal }))) {
+    if (!(await acquireDistributedQuota("introdb_app", 5, { timeoutMs: timeoutMs(), signal }))) {
       return { status: "rate_limited", markers: null, updatedAt: new Date(), variants: [], flags: emptySkipFlags(), durationMs: input.durationMs ?? null, retryAfter: 1 };
     }
     const response = await fetch(`${base}/segments?${search}`, {
@@ -1823,7 +1843,7 @@ async function readAniSkipProvider(
   target: AniSkipTarget,
   allowLive: boolean,
 ): Promise<SkipProviderEntry> {
-  if (aniskipDumpEnabled) {
+  if (aniskipDumpEnabled()) {
     const dump = await readAniSkipDump(target.malId, target.episode, input.durationMs);
     if (dump) return dump;
     if (!allowLive) {
@@ -1992,7 +2012,7 @@ async function fetchExplicitSkipMarkers(
     }
 
     if (provider === "theintrodb") {
-      if (!enabled || getIntroDbKeys().length === 0) {
+      if (!lazyCacheEnabled() || getIntroDbKeys().length === 0) {
         effective.theintrodb = { status: "skipped", markers: null, updatedAt: null, variants: [], flags: emptySkipFlags() };
       } else if (shouldSkipIntroDb(state.meta)) {
         effective.theintrodb = {
@@ -2009,7 +2029,7 @@ async function fetchExplicitSkipMarkers(
     }
 
     if (provider === "introdb_app") {
-      if (!enabled) {
+      if (!lazyCacheEnabled()) {
         effective.introdb_app = { status: "skipped", markers: null, updatedAt: null, variants: [], flags: emptySkipFlags() };
       } else if (!input.imdbId) {
         effective.introdb_app = { status: "unavailable", markers: null, updatedAt: null, variants: [], flags: emptySkipFlags(), reason: "imdb_id_required" };
@@ -2020,7 +2040,7 @@ async function fetchExplicitSkipMarkers(
     }
 
     if (provider === "skipdb") {
-      if (!skipdbEnabled) {
+      if (!skipdbEnabled()) {
         effective.skipdb = { status: "skipped", markers: null, updatedAt: null, variants: [], flags: emptySkipFlags() };
       } else if (!input.imdbId) {
         effective.skipdb = { status: "unavailable", markers: null, updatedAt: null, variants: [], flags: emptySkipFlags(), reason: "imdb_id_required" };
@@ -2090,8 +2110,8 @@ function fallbackResult(mode: SkipProvidersMode, state: SkipState, durationMs?: 
 function modeNeedsImdbId(mode: SkipProvidersMode): boolean {
   const requested = mode.mode === "auto" ? DEFAULT_SKIP_PROVIDERS : mode.providers;
   return requested.some((provider) => {
-    if (provider === "introdb_app") return enabled;
-    if (provider === "skipdb") return enabled && skipdbEnabled;
+    if (provider === "introdb_app") return lazyCacheEnabled();
+    if (provider === "skipdb") return lazyCacheEnabled() && skipdbEnabled();
     return false;
   });
 }
@@ -2139,7 +2159,7 @@ export async function getOrFetchSkipMarkers(
   const cached = await readCachedResult();
   if (cached) return cached;
 
-  if (!effectiveInput.imdbId && imdbResolverEnabled && modeNeedsImdbId(mode)) {
+  if (!effectiveInput.imdbId && imdbResolverEnabled() && modeNeedsImdbId(mode)) {
     const resolvedImdb = await resolveImdbId(effectiveInput.tmdbId, effectiveInput.type).catch(() => null);
     if (resolvedImdb) effectiveInput = { ...effectiveInput, imdbId: resolvedImdb };
   }
@@ -2410,13 +2430,13 @@ interface OmdbResponse {
 export function omdbRateLimitExpired(updatedAt: string | Date | null | undefined, now = Date.now()): boolean {
   if (!updatedAt) return true;
   const timestamp = updatedAt instanceof Date ? updatedAt.getTime() : Date.parse(updatedAt);
-  return !Number.isFinite(timestamp) || now - timestamp >= omdbRateLimitCooldownMs;
+  return !Number.isFinite(timestamp) || now - timestamp >= omdbRateLimitCooldownMs();
 }
 
 export async function enrichTitleOmdbDetailed(row: TitleRow): Promise<TitleEnrichmentResult> {
   const key = process.env.OMDB_API_KEY?.trim();
   const imdbId = row.imdb_id;
-  if (!enabled || !key || !imdbId || !imdbId.startsWith("tt")) return { row, status: "skipped" };
+  if (!lazyCacheEnabled() || !key || !imdbId || !imdbId.startsWith("tt")) return { row, status: "skipped" };
   if (row.omdb_ratings && row.omdb_ratings.length > 0) return { row, status: "skipped" };
   if (["done", "not_found", "ignored", "processing"].includes(row.omdb_status ?? "")) return { row, status: "skipped" };
   if (row.omdb_status === "rate_limited" && !omdbRateLimitExpired(row.updated_at)) {
@@ -2449,7 +2469,7 @@ export async function enrichTitleOmdbDetailed(row: TitleRow): Promise<TitleEnric
       if (!(await getAvailableProviderKey("omdb", [key]).catch(() => key))) return { status: "degraded" as const };
 
       await omdbLimiter.acquire();
-      const reservation = await reserveProviderRequest("omdb:lazy", { dailyLimit: omdbLazyDailyLimit });
+      const reservation = await reserveProviderRequest("omdb:lazy", { dailyLimit: omdbLazyDailyLimit() });
       if (reservation !== "ok") {
         omdbLazyBudgetExhaustedUntil = Date.now() + secondsUntilUtcMidnight() * 1000;
         if (Date.now() - omdbLazyBudgetWarnedAt > 3_600_000) {
@@ -2462,7 +2482,7 @@ export async function enrichTitleOmdbDetailed(row: TitleRow): Promise<TitleEnric
       const url = `${apiBaseUrl}/?apikey=${encodeURIComponent(key)}&i=${encodeURIComponent(imdbId)}`;
       const response = await fetch(url, { signal: enrichTimeoutSignal() });
 
-      const failure = providerHttpFailure(response.status, response.headers, omdbKeyCooldownSec);
+      const failure = providerHttpFailure(response.status, response.headers, omdbKeyCooldownSec());
       if (failure) {
         console.warn(`[lazy-enrichment] OMDb ${failure.kind}: HTTP ${response.status}, retry after ${failure.cooldownSec}s`);
         await markProviderKeyCooldown("omdb", key, failure.cooldownSec, failure.kind).catch(() => undefined);
@@ -2479,7 +2499,7 @@ export async function enrichTitleOmdbDetailed(row: TitleRow): Promise<TitleEnric
       if (data.Response === "False") {
         if (data.Error && data.Error.toLowerCase().includes("limit")) {
           console.warn("[lazy-enrichment] OMDb rate limit reached:", sanitizeSensitiveText(String(data.Error)));
-          await markProviderKeyCooldown("omdb", key, omdbKeyCooldownSec, "rate_limited").catch(() => undefined);
+          await markProviderKeyCooldown("omdb", key, omdbKeyCooldownSec(), "rate_limited").catch(() => undefined);
           await client.query("UPDATE titles SET omdb_status='rate_limited', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
           return { status: "degraded" as const };
         }

@@ -54,7 +54,7 @@ process.env.LAZY_ENRICH_TIMEOUT_MS = "2000";
 process.env.INTRODB_API_KEYS = "";
 process.env.INTRODB_API_BASE = "https://introdb.test";
 
-const { enrichTitleOmdb, enrichTitleImages, enrichTitleOmdbDetailed, enrichTitleImagesDetailed } = await import("../lib/lazy-cache");
+const { enrichTitleOmdb, enrichTitleImages, enrichTitleOmdbDetailed, enrichTitleImagesDetailed, omdbRateLimitExpired } = await import("../lib/lazy-cache");
 
 function omdbRow(overrides: Partial<TitleRow> = {}): TitleRow {
   return {
@@ -192,5 +192,38 @@ describe("title enrichment degradation status", () => {
       mapping_status: "conflict",
     }));
     expect(images.status).toBe("skipped");
+  });
+});
+
+describe("dynamic lazy-cache configuration", () => {
+  it("reloads OMDb cooldown hours and enabled flag without re-importing", async () => {
+    const before = process.env.OMDB_RATE_LIMIT_COOLDOWN_HOURS;
+    const updatedAt = new Date(Date.now() - 2 * 3_600_000);
+    try {
+      process.env.OMDB_RATE_LIMIT_COOLDOWN_HOURS = "24";
+      expect(omdbRateLimitExpired(updatedAt)).toBe(false);
+      process.env.OMDB_RATE_LIMIT_COOLDOWN_HOURS = "1";
+      expect(omdbRateLimitExpired(updatedAt)).toBe(true);
+    } finally {
+      if (before === undefined) delete process.env.OMDB_RATE_LIMIT_COOLDOWN_HOURS;
+      else process.env.OMDB_RATE_LIMIT_COOLDOWN_HOURS = before;
+    }
+
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ Response: "True", Ratings: [] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const enabledBefore = process.env.LAZY_CACHE_ENABLED;
+    try {
+      process.env.LAZY_CACHE_ENABLED = "false";
+      const disabled = await enrichTitleOmdbDetailed(omdbRow());
+      expect(disabled.status).toBe("skipped");
+      expect(fetchMock).not.toHaveBeenCalled();
+      process.env.LAZY_CACHE_ENABLED = "true";
+      const enabled = await enrichTitleOmdbDetailed(omdbRow());
+      expect(enabled.status).toBe("ok");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      if (enabledBefore === undefined) delete process.env.LAZY_CACHE_ENABLED;
+      else process.env.LAZY_CACHE_ENABLED = enabledBefore;
+    }
   });
 });
