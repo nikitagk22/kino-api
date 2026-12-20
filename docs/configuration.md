@@ -279,6 +279,7 @@ DISABLE_API_AUTH=false
 | `KP_RPS` | Лимит запросов Кинопоиска в секунду |
 | `KP_DAILY_LIMIT` | Дневной лимит Кинопоиска; `0` — без лимита |
 | `KP_BACKGROUND_LIMIT` | Порог, после которого фоновые воркеры останавливаются |
+| `KP_PERSON_QUOTA_TIMEOUT_MS` | Таймаут ожидания квоты Кинопоиска для запроса персоны (по умолчанию `2000`) |
 | `OMDB_API_KEY` | Ключ OMDb |
 | `OMDB_API_BASE` | Базовый URL OMDb; по умолчанию `https://www.omdbapi.com` |
 | `OMDB_LAZY_DAILY_LIMIT` | Дневной лимит OMDb для ленивого обогащения |
@@ -301,6 +302,18 @@ DISABLE_API_AUTH=false
 | `OMDB_RATE_LIMIT_COOLDOWN_HOURS` | `24` | Пауза после rate limit OMDb |
 
 Если провайдер не ответил вовремя, API возвращает сохранённые данные. Ошибка провайдера не должна превращаться в ошибку всего запроса.
+
+## Кеш, рекомендации и readiness
+
+| Переменная | Значение по умолчанию | Назначение |
+| --- | --- | --- |
+| `RECOMMENDATION_MAX_STALE_SECONDS` | `3600` | Максимальный возраст устаревшего кеша рекомендаций до принудительного пересчёта |
+| `CATALOG_STATS_MAX_AGE_SECONDS` | `3600` | Порог свежести снимка `catalog_stats` для `/api/v1/stats` |
+| `SHARED_SINGLEFLIGHT_RETRY_MS` | `50` | Пауза между попытками получить межрепликовый advisory lock |
+| `SHARED_SINGLEFLIGHT_WAIT_MS` | `10000` | Максимальное ожидание межрепликового single-flight |
+| `SHARED_SINGLEFLIGHT_CONNECT_MS` | `1000` | Таймаут отдельного соединения для advisory lock |
+| `SHARED_SINGLEFLIGHT_MAX_CONNECTIONS` | `4` | Максимум отдельных соединений для lock-запросов |
+| `HEALTHCHECK_INTERNAL_URL` | `http://127.0.0.1:3000/health` | URL health-проверки, которую использует proxy для HTTP-статуса `/status` |
 
 ## Расписания и часовые пояса
 
