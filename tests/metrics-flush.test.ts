@@ -28,7 +28,8 @@ describe("metrics flush resilience", () => {
     recordApiMetric({ keyPrefix: "test", endpoint: "/api/v1/titles", status: 200, durationMs: 12, timestamp });
     await flushMetrics();
     expect(dbMock.query).toHaveBeenCalledTimes(1);
-    const bucketHours = dbMock.query.mock.calls[0][1][0] as string[];
+    const callValues = dbMock.query.mock.calls[0][1] as unknown[][];
+    const bucketHours = callValues[0] as string[];
     const expected = new Date(timestamp);
     expected.setMinutes(0, 0, 0);
     expect(bucketHours).toEqual([expected.toISOString()]);
@@ -55,7 +56,7 @@ describe("metrics flush resilience", () => {
     recordApiMetric({ keyPrefix: "agg", endpoint: "/api/v1/titles", status: 200, durationMs: 10, timestamp });
     recordApiMetric({ keyPrefix: "agg", endpoint: "/api/v1/titles", status: 200, durationMs: 30, timestamp });
     await flushMetrics();
-    const values = dbMock.query.mock.calls[0][1];
+    const values = dbMock.query.mock.calls[0][1] as unknown[][];
     expect(values[4]).toEqual([2]);
     expect(values[5]).toEqual([40]);
     expect(values[6]).toEqual([30]);

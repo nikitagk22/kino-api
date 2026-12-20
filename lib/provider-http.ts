@@ -110,10 +110,6 @@ export function providerHttpFailure(
   return { kind, cooldownSec };
 }
 
-function abortSignal(ms: number): AbortSignal {
-  return AbortSignal.timeout(Math.max(1, Math.round(ms)));
-}
-
 function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(false);
   if (ms <= 0) return Promise.resolve(true);
