@@ -99,7 +99,7 @@ vi.mock("../lib/shared-cache", async () => {
 vi.mock("../lib/provider-http", () => providerMock);
 
 const route = await import("../app/api/v1/[...path]/route");
-const { GET } = route;
+const { GET, POST } = route;
 
 type RouteInit = { headers?: Record<string, string> };
 
@@ -113,6 +113,17 @@ async function callGet(path: string, init: RouteInit = {}) {
   const url = new URL(`http://localhost/api/v1/${path}`);
   const requestPath = url.pathname.replace(/^\/api\/v1\/?/, "").split("/").filter(Boolean);
   return GET(request(`${requestPath.join("/")}${url.search}`, init), { params: Promise.resolve({ path: requestPath }) });
+}
+
+async function callPost(path: string, body: unknown, init: RouteInit = {}) {
+  const url = new URL(`http://localhost/api/v1/${path}`);
+  const requestPath = url.pathname.replace(/^\/api\/v1\/?/, "").split("/").filter(Boolean);
+  const req = new NextRequest(`http://localhost/${path}`, {
+    method: "POST",
+    body: JSON.stringify(body),
+    headers: { "content-type": "application/json", authorization: "Bearer test-master-key", ...(init.headers ?? {}) },
+  });
+  return POST(req, { params: Promise.resolve({ path: requestPath }) });
 }
 
 beforeEach(() => {
@@ -558,5 +569,77 @@ describe("unified tmdb_status visibility filters", () => {
     expect(response.status).toBe(404);
     expect(String(dbMock.queryPrepared.mock.calls[0][1])).toContain("i.tmdb_status IN ('done', 'ignored')");
     expect(cacheMock.write).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /titles/batch validation and credits", () => {
+  it("returns 400 instead of 503 when items contain null", async () => {
+    const response = await callPost("titles/batch", { items: [null] });
+    expect(response.status).toBe(400);
+    const payload = await response.json();
+    expect(payload.error.code).toBe("INVALID_REQUEST");
+  });
+
+  it("rejects negative numeric identifiers", async () => {
+    const response = await callPost("titles/batch", { items: [{ source: "tmdb", id: "-550", type: "movie" }] });
+    expect(response.status).toBe(400);
+  });
+
+  it("caps TMDB credits and fills missing cards from KP staff", async () => {
+    dbMock.query.mockImplementation(async (sql: string) => {
+      const text = String(sql);
+      if (text.includes("WITH input(idx,source")) {
+        return {
+          rows: [
+            { idx: 0, id: 550, media_type: "movie", imdb_id: "tt0137523", popularity: 10 },
+            { idx: 1, id: 551, media_type: "movie", imdb_id: null, popularity: 5 },
+          ],
+          rowCount: 2,
+        };
+      }
+      if (text.includes("row_number() OVER") && text.includes("q.rn <= 40")) {
+        return {
+          rows: [{
+            movie_id: 550, media_type: "movie", id: 819, name_ru: "Эдвард Нортон", name_en: "Edward Norton",
+            profile_path: null, birth_date: null, profession: "actor", character_ru: null, character_en: "Narrator",
+            order_index: 0, source: "tmdb",
+          }],
+          rowCount: 1,
+        };
+      }
+      if (text.includes("FROM title_kp_rich r") && text.includes("SELECT r.item_id AS movie_id")) {
+        return {
+          rows: [{
+            movie_id: 551, media_type: "movie",
+            staff: [{ staffId: 37859, nameRu: "Леонардо ДиКаприо", nameEn: "Leonardo DiCaprio", professionKey: "ACTOR", description: "Cobb" }],
+          }],
+          rowCount: 1,
+        };
+      }
+      if (text.includes("FROM titles i") && text.includes("(i.id,i.media_type) IN")) {
+        return {
+          rows: [
+            titleRowFixture({ id: 550 }),
+            titleRowFixture({ id: 551, kp_id: 301, imdb_id: null }),
+          ],
+          rowCount: 2,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const response = await callPost("titles/batch?include=credits", {
+      items: [
+        { source: "tmdb", id: "550", type: "movie" },
+        { source: "kinopoisk", id: "301", type: "movie" },
+      ],
+    });
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data[0].credits).toHaveLength(1);
+    expect(payload.data[0].credits[0]).toMatchObject({ id: 819, name_ru: "Эдвард Нортон" });
+    expect(payload.data[1].credits).toHaveLength(1);
+    expect(payload.data[1].credits[0]).toMatchObject({ id: -37859, source: "kinopoisk", kinopoiskId: 37859 });
+    const creditsSql = dbMock.query.mock.calls.find(([sql]) => String(sql).includes("q.rn <= 40"));
+    expect(String(creditsSql?.[0])).toContain("row_number() OVER");
   });
 });

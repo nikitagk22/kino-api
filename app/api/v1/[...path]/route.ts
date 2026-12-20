@@ -13,7 +13,7 @@ import { buildRecommendationQuery } from "../../../../lib/recommendation-query";
 import { readSharedCache, readSharedCacheAny, withSharedSingleflight, writeSharedCache } from "../../../../lib/shared-cache";
 import { cachedEndpoint, getCachedEndpoint } from "../../../../lib/endpoint-cache";
 import { buildTitleSearchQuery } from "../../../../lib/title-search";
-import { buildDirectBatchQuery, directBatchId, isDirectBatchSource, type DirectBatchRow } from "../../../../lib/title-batch";
+import { buildBatchCreditsQuery, buildBatchKinopoiskStaffQuery, buildDirectBatchQuery, directBatchId, isDirectBatchSource, parseBatchTitleItems, type DirectBatchRow } from "../../../../lib/title-batch";
 import { countryFilterClause, createBoundedBooleanCache, minVotesClause, parseMinVotes, verifiedKinopoiskMappingClause, visibleTmdbStatusClause } from "../../../../lib/title-filters";
 import { creditsKey, groupCredits, type TitleCreditRow } from "../../../../lib/credits";
 import { applyExternalCollectionIds, applyLocalCollectionIds, collectionCard, collectionPayloadMeta, resolveCollection, type CollectionCard, type CollectionPayload, type ExternalCollectionIds } from "../../../../lib/collections";
@@ -532,17 +532,11 @@ type KpStaffPayload = {
   professionKey?: string | null;
 };
 
-/** KP-only cards have no movie_cast rows; expose their stored actors read-only. */
-async function kinopoiskStaffCredits(tmdbId: number, type: MediaType): Promise<TitleCreditRow[]> {
-  const result = await query<{ staff: KpStaffPayload[] | null }>(
-    `SELECT r.staff
-     FROM title_kp_rich r
-     JOIN titles i ON i.id=r.item_id AND i.media_type=r.media_type
-     WHERE r.item_id=$1 AND r.media_type=$2 AND i.kp_id IS NOT NULL
-       AND ${verifiedKinopoiskMappingClause("i")}`,
-    [tmdbId, type],
-  );
-  const staff = result.rows[0]?.staff;
+function buildKpStaffCredits(
+  tmdbId: number,
+  type: MediaType,
+  staff: KpStaffPayload[] | null | undefined,
+): TitleCreditRow[] {
   if (!Array.isArray(staff)) return [];
   const rows: TitleCreditRow[] = [];
   for (const person of staff) {
@@ -569,6 +563,19 @@ async function kinopoiskStaffCredits(tmdbId: number, type: MediaType): Promise<T
     if (rows.length >= CREDITS_ACTOR_LIMIT) break;
   }
   return rows;
+}
+
+/** KP-only cards have no movie_cast rows; expose their stored actors read-only. */
+async function kinopoiskStaffCredits(tmdbId: number, type: MediaType): Promise<TitleCreditRow[]> {
+  const result = await query<{ staff: KpStaffPayload[] | null }>(
+    `SELECT r.staff
+     FROM title_kp_rich r
+     JOIN titles i ON i.id=r.item_id AND i.media_type=r.media_type
+     WHERE r.item_id=$1 AND r.media_type=$2 AND i.kp_id IS NOT NULL
+       AND ${verifiedKinopoiskMappingClause("i")}`,
+    [tmdbId, type],
+  );
+  return buildKpStaffCredits(tmdbId, type, result.rows[0]?.staff);
 }
 
 async function credits(tmdbId: number, type: MediaType) {
@@ -2883,26 +2890,13 @@ async function batchTitles(request: NextRequest) {
   if (contentLength > 64 * 1024) return error(413, "INVALID_REQUEST", "Request body is too large");
   let payload: unknown;
   try { payload = await request.json(); } catch { return error(400, "INVALID_REQUEST", "Body must be valid JSON"); }
-  const input = (payload as { items?: unknown[] })?.items;
-  if (!Array.isArray(input) || input.length < 1 || input.length > 50) return error(400, "INVALID_REQUEST", "items must contain from 1 to 50 identifiers");
-  const requested = input.map((entry) => {
-    const value = entry as { source?: unknown; id?: unknown; type?: unknown };
-    const rawType = value.type == null ? "" : String(value.type).trim();
-    const type = rawType ? mediaType(rawType) : null;
-    return {
-      source: identifierSource(String(value.source ?? "")),
-      rawId: String(value.id ?? ""),
-      type,
-      invalidType: rawType.length > 0 && type === null,
-    };
-  });
-  if (requested.some((item) => !item.source || (item.source === "tmdb" && !item.type) || item.invalidType)) {
-    return error(400, "INVALID_REQUEST", "Every item must contain source and id; type is required for TMDB and optional for other sources");
-  }
+  const parsed = parseBatchTitleItems(payload);
+  if (!parsed.ok) return error(400, "INVALID_REQUEST", parsed.message);
+  const requested = parsed.items;
   // Resolve the common direct identifiers in one query. IMDb aliases and
   // anime-only mappings still use the per-item resolver below.
   const directItems = requested.flatMap((item, index) => {
-    if (!item.source || !isDirectBatchSource(item.source)) return [];
+    if (!isDirectBatchSource(item.source)) return [];
     const rawId = directBatchId(item.source, item.rawId);
     if (!rawId) return [];
     return [{ index, source: item.source, rawId, type: item.type }];
@@ -2918,7 +2912,6 @@ async function batchTitles(request: NextRequest) {
   }
   const directByIndex = new Map(directRows.map((row) => [row.idx, row]));
   const items = await Promise.all(requested.map(async (item, index) => {
-    if (!item.source) return null;
     const resolved = directByIndex.get(index) ?? await resolveTitle(item.source, item.rawId, item.type);
     return resolved ? { ...item, id: resolved.id, type: resolved.media_type } : null;
   }));
@@ -2940,22 +2933,39 @@ async function batchTitles(request: NextRequest) {
     result.rows.map((row) => [creditsKey(row.id, row.media_type), titleResource(row, new Set(), locale)]),
   );
   if (include.has("credits") && result.rows.length) {
-    // One query for all requested cards instead of one /credits request per
-    // title. titleResource intentionally does not include credits by default.
-    const credits = await query<TitleCreditRow>(
-      `SELECT mc.movie_id, mc.media_type, p.id, p.name_ru,
-         CASE WHEN p.name_en ~ '[А-Яа-яЁё]' THEN NULL ELSE p.name_en END AS name_en,
-         p.profile_path, p.birth_date,
-         mc.profession, mc.character_ru, mc.character_en, mc.order_index,
-         'tmdb' AS source
-       FROM movie_cast mc JOIN cast_crew p ON p.id=mc.person_id
-       WHERE (mc.movie_id,mc.media_type) IN (${tuples.join(",")})
-       ORDER BY mc.movie_id, mc.media_type, mc.profession, mc.order_index NULLS LAST`,
-      values,
-    );
-    for (const [key, rows] of groupCredits(credits.rows)) {
-      const resource = resources.get(key);
-      if (resource) resource.credits = rows;
+    // One bounded query for all requested cards instead of one /credits request
+    // per title; titleResource intentionally does not include credits by default.
+    const creditKeys = result.rows.map((row) => ({ id: row.id, media_type: row.media_type }));
+    const creditsQuery = buildBatchCreditsQuery(creditKeys);
+    const withCredits = new Set<string>();
+    if (creditsQuery) {
+      const credits = await query<TitleCreditRow>(creditsQuery.text, creditsQuery.values);
+      for (const [key, rows] of groupCredits(credits.rows)) {
+        const resource = resources.get(key);
+        if (resource) {
+          resource.credits = rows;
+          withCredits.add(key);
+        }
+      }
+    }
+    const missing = creditKeys.filter((row) => !withCredits.has(creditsKey(row.id, row.media_type)));
+    if (missing.length) {
+      const staffQuery = buildBatchKinopoiskStaffQuery(missing);
+      if (staffQuery) {
+        const staffRows = await query<{ movie_id: number; media_type: MediaType; staff: KpStaffPayload[] | null }>(
+          staffQuery.text,
+          staffQuery.values,
+        );
+        for (const row of staffRows.rows) {
+          const key = creditsKey(row.movie_id, row.media_type);
+          const resource = resources.get(key);
+          if (!resource) continue;
+          const kpRows = buildKpStaffCredits(row.movie_id, row.media_type, row.staff);
+          if (kpRows.length) {
+            resource.credits = kpRows.map(({ movie_id: _movieId, media_type: _mediaType, ...credit }) => credit);
+          }
+        }
+      }
     }
   }
   return json({
