@@ -10,6 +10,9 @@ COPY scripts/kino_config.py ./scripts/kino_config.py
 COPY scripts/sitecustomize.py ./scripts/sitecustomize.py
 COPY scripts/worker_gate.py ./scripts/worker_gate.py
 COPY scripts/worker_jobs.py ./scripts/worker_jobs.py
+COPY scripts/worker_runtime.py ./scripts/worker_runtime.py
+COPY scripts/worker_requirements.py ./scripts/worker_requirements.py
+COPY scripts/provider_keys.py ./scripts/provider_keys.py
 COPY config/defaults.env ./defaults.env
 COPY scripts/daily_updater.py ./scripts/daily_updater.py
 COPY scripts/mapping_validation.py ./scripts/mapping_validation.py
