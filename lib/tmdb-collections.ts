@@ -26,8 +26,8 @@ export const TMDB_LISTS: Record<string, TmdbListDefinition> = {
 
 export function resolveTmdbList(value: string): { alias: string; path: string; defaultType: TmdbCardType | "all" } | null {
   const alias = value.trim().toLowerCase();
-  const definition = TMDB_LISTS[alias];
-  return definition ? { alias, ...definition } : null;
+  if (!Object.prototype.hasOwnProperty.call(TMDB_LISTS, alias)) return null;
+  return { alias, ...TMDB_LISTS[alias] };
 }
 
 export function tmdbCollectionAlias(id: number): string {

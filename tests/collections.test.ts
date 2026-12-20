@@ -9,6 +9,9 @@ describe("Kinopoisk collections", () => {
     expect(resolveCollection("popular-tv")).toEqual({ alias: "popular-tv", type: "POPULAR_SERIES" });
     expect(resolveCollection("popular")).toEqual({ alias: "popular", type: "TOP_POPULAR_ALL" });
     expect(resolveCollection("unknown")).toBeNull();
+    expect(resolveCollection("constructor")).toBeNull();
+    expect(resolveCollection("__proto__")).toBeNull();
+    expect(resolveCollection("toString")).toBeNull();
   });
 
   it("turns a Kinopoisk collection item into a compact card", () => {

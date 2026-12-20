@@ -28,6 +28,9 @@ describe("TMDB collections", () => {
     });
     expect(resolveTmdbList("trending-all-day")?.defaultType).toBe("all");
     expect(resolveTmdbList("unknown-list")).toBeNull();
+    expect(resolveTmdbList("constructor")).toBeNull();
+    expect(resolveTmdbList("__proto__")).toBeNull();
+    expect(resolveTmdbList("toString")).toBeNull();
   });
 
   it("parses numeric collection ids and builds aliases", () => {

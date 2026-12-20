@@ -83,7 +83,7 @@ async function resolveTitle(source: IdentifierSource, rawId: string, requestedTy
   if (source === "tmdb" && !type) return null;
   if (source === "tvmaze" && requestedType && type !== "tv") return null;
 
-  if (source in identifierFields) {
+  if (Object.prototype.hasOwnProperty.call(identifierFields, source)) {
     const directSource = source as DirectIdentifierSource;
     const values: unknown[] = [numericId];
     const typeClause = type ? ` AND i.media_type=$2` : "";

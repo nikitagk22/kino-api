@@ -48,6 +48,9 @@ describe("batch title direct resolver", () => {
     expect(isDirectBatchSource("tmdb")).toBe(true);
     expect(isDirectBatchSource("tvdb")).toBe(true);
     expect(isDirectBatchSource("tvmaze")).toBe(true);
+    expect(isDirectBatchSource("constructor")).toBe(false);
+    expect(isDirectBatchSource("__proto__")).toBe(false);
+    expect(isDirectBatchSource("toString")).toBe(false);
     expect(directBatchId("tvdb", "2344")).toBe("2344");
     expect(directBatchId("tvmaze", " 123 ")).toBe("123");
 

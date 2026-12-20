@@ -75,7 +75,7 @@ export interface DirectBatchRow {
 }
 
 export function isDirectBatchSource(value: string): value is DirectBatchSource {
-  return value in SOURCE_COLUMNS;
+  return Object.prototype.hasOwnProperty.call(SOURCE_COLUMNS, value);
 }
 
 export function directBatchId(source: DirectBatchSource, rawId: string): string | null {
