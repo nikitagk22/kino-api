@@ -25,6 +25,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 import asyncpg
 
+from worker_runtime import env_limit
+
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.environ["DB_PORT"])
 DB_USER = os.environ["DB_USER"]
@@ -35,7 +37,7 @@ TMDB_API_BASE = os.environ["TMDB_API_BASE"].rstrip("/")
 TMDB_API_KEY = os.environ["TMDB_API_KEY"].strip()
 TMDB_PROXY = os.environ["TMDB_PROXY"].strip() or None
 
-LIMIT = max(1, int(os.environ["PEOPLE_LIMIT"]))
+LIMIT = env_limit("PEOPLE_LIMIT", 200000)
 CONCURRENCY = max(1, int(os.environ["PEOPLE_CONCURRENCY"]))
 RPS = max(0.5, float(os.environ["PEOPLE_RPS"]))
 RECHECK_DAYS = max(1, int(os.environ["PEOPLE_RECHECK_DAYS"]))

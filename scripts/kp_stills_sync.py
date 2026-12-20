@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from image_validation import valid_image_url  # noqa: E402
 from cache_invalidation import invalidate_title_caches
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import env_limit  # noqa: E402
 from provider_quota import (  # noqa: E402
     KP_LOCK_NAME,
     KpBudgetExhausted,
@@ -53,7 +54,7 @@ DB_NAME = os.environ["DB_NAME"]
 KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
 KP_API_KEY = (os.environ["KP_API_KEY"] or "").strip()
 KP_RPS = max(0.5, float(os.environ["KP_AUDIT_RPS"]))
-DEFAULT_LIMIT = max(1, int(os.environ["KP_STILLS_LIMIT"]))
+DEFAULT_LIMIT = env_limit("KP_STILLS_LIMIT", 2500)
 RECHECK_DAYS = max(1, int(os.environ["KP_STILLS_RECHECK_DAYS"]))
 RUN_AT = os.environ["KP_STILLS_RUN_AT"]
 TIMEZONE = os.environ["KP_STILLS_TIMEZONE"]

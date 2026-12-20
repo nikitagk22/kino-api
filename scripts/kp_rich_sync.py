@@ -48,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cache_invalidation import invalidate_title_caches  # noqa: E402
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import env_limit, positive_limit  # noqa: E402
 from provider_quota import (  # noqa: E402
     KP_LOCK_NAME,
     acquire_provider_lock,
@@ -66,7 +67,7 @@ KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
 KP_API_KEY = (os.environ["KP_API_KEY"] or "").strip()
 KP_RPS = max(0.5, float(os.environ["KP_RICH_RPS"]))
 KP_DAILY_LIMIT = max(1, int(os.environ["KP_RICH_DAILY_LIMIT"]))
-DEFAULT_LIMIT = max(1, int(os.environ["KP_RICH_LIMIT"]))
+DEFAULT_LIMIT = env_limit("KP_RICH_LIMIT", 20000)
 MAX_RUNTIME_MINUTES = max(0, int(os.environ["KP_RICH_MAX_RUNTIME_MINUTES"]))
 STAFF_LIMIT = max(1, int(os.environ["KP_RICH_STAFF_LIMIT"]))
 ACTOR_LIMIT = max(1, int(os.environ["KP_RICH_ACTOR_LIMIT"]))
@@ -1222,7 +1223,7 @@ def main() -> int:
     except ValueError as error:
         parser.error(str(error))
     args.rps = max(0.1, float(args.rps))
-    args.limit = max(1, int(args.limit))
+    args.limit = positive_limit(args.limit, DEFAULT_LIMIT)
     if args.daemon:
         return asyncio.run(daemon(args))
     return asyncio.run(run_cycle(args))

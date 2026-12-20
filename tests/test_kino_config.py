@@ -391,6 +391,28 @@ workers:
         self.assertEqual(anime["env"]["ANIME_OVERLAY_SYNC_RUN_AT"], "03:00")
         self.assertEqual(anime["env"]["ANIME_OVERLAY_CACHE_TTL_DAYS"], "30")
 
+    def test_example_worker_limits_are_positive_defaults(self) -> None:
+        config = load_config(EXAMPLE, environ={})
+        assert config is not None
+        expected = {
+            "people-enrichment": ("PEOPLE_LIMIT", 200000),
+            "kp-stills-sync": ("KP_STILLS_LIMIT", 2500),
+            "kp-seasons-sync": ("KP_SEASONS_LIMIT", 1500),
+            "tmdb-alias-backfill": ("TMDB_ALIAS_LIMIT", 80000),
+            "kp-rich-sync": ("KP_RICH_LIMIT", 20000),
+            "episode-backfill": ("EPISODE_BACKFILL_LIMIT", 500),
+            "kp-collection-ids": ("KP_COLLECTION_IDS_LIMIT", 200),
+        }
+        for worker, (env_name, expected_value) in expected.items():
+            with self.subTest(worker=worker):
+                env = worker_state(config, JOBS[worker])["env"]
+                self.assertIn(env_name, env)
+                self.assertEqual(int(env[env_name]), expected_value)
+                self.assertNotEqual(int(env[env_name]), 1)
+        audit_env = worker_state(config, JOBS["imdb-graphql-audit"])["env"]
+        if "IMDB_GRAPHQL_AUDIT_LIMIT" in audit_env:
+            self.assertNotEqual(audit_env["IMDB_GRAPHQL_AUDIT_LIMIT"], "1")
+
     def test_load_into_env_uses_config(self) -> None:
         self.write(
             """

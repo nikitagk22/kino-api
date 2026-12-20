@@ -33,6 +33,7 @@ if str(ROOT) not in sys.path:
 
 from cache_invalidation import invalidate_title_caches  # noqa: E402
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import env_limit  # noqa: E402
 from text_validation import clean_text, russian_text  # noqa: E402
 
 DB_HOST = os.environ["DB_HOST"]
@@ -46,7 +47,7 @@ TMDB_API_KEY = (os.environ["TMDB_API_KEY"] or "").strip()
 TMDB_PROXY = (os.environ["TMDB_PROXY"] or "").strip() or None
 RPS = max(0.5, float(os.environ["EPISODE_BACKFILL_RPS"]))
 CONCURRENCY = max(1, int(os.environ["EPISODE_BACKFILL_CONCURRENCY"]))
-LIMIT = max(1, int(os.environ["EPISODE_BACKFILL_LIMIT"]))
+LIMIT = env_limit("EPISODE_BACKFILL_LIMIT", 500)
 RECHECK_DAYS = max(1, int(os.environ["EPISODE_BACKFILL_RECHECK_DAYS"]))
 RUN_AT = os.environ["EPISODE_BACKFILL_RUN_AT"]
 TIMEZONE = os.environ["EPISODE_BACKFILL_TIMEZONE"]
