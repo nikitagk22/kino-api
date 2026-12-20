@@ -75,7 +75,13 @@ async function resolveImdbIdUncached(
   if (!apiKey) return null;
 
   try {
-    await acquireProviderToken("tmdb", TMDB_TOKEN_CAPACITY, TMDB_REFILL_PER_SEC);
+    const acquired = await acquireProviderToken("tmdb", TMDB_TOKEN_CAPACITY, TMDB_REFILL_PER_SEC, {
+      timeoutMs: TMDB_TIMEOUT_MS,
+    });
+    if (!acquired) {
+      await markImdb(tmdbId, mediaType, "error", null).catch(() => undefined);
+      return null;
+    }
     const url = `${tmdbBase()}/${mediaType}/${tmdbId}/external_ids?api_key=${encodeURIComponent(apiKey)}`;
     const response = await fetch(url, {
       headers: { Accept: "application/json" },

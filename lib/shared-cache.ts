@@ -114,6 +114,65 @@ async function openLockClient(connectionTimeoutMs: number): Promise<Client | nul
   }
 }
 
+export interface AdvisoryLockSession {
+  unlock(): Promise<void>;
+  end(): Promise<void>;
+}
+
+/**
+ * Try to acquire a session advisory lock on a dedicated connection. Returns
+ * null immediately if the lock is held elsewhere or no lock slot/connection is
+ * available; callers decide whether to retry or proceed locally.
+ */
+export async function tryAcquireAdvisoryLock(
+  name: string,
+  options: { connectionTimeoutMs?: number } = {},
+): Promise<AdvisoryLockSession | null> {
+  const connectionTimeoutMs = options.connectionTimeoutMs
+    ?? boundedEnvNumber("ADVISORY_LOCK_CONNECT_MS", 1_000, 100, 10_000);
+  const maxLockClients = boundedEnvNumber("ADVISORY_LOCK_MAX_CONNECTIONS", 8, 1, 32);
+  if (activeLockClients >= maxLockClients) return null;
+  activeLockClients += 1;
+  const client = await openLockClient(connectionTimeoutMs);
+  if (!client) {
+    activeLockClients = Math.max(0, activeLockClients - 1);
+    return null;
+  }
+  let locked = false;
+  try {
+    const result = await client.query<{ locked: boolean }>(
+      "SELECT pg_try_advisory_lock(hashtext($1)) AS locked",
+      [name],
+    );
+    locked = Boolean(result.rows[0]?.locked);
+  } catch {
+    locked = false;
+  }
+  if (!locked) {
+    await client.end().catch(() => undefined);
+    activeLockClients = Math.max(0, activeLockClients - 1);
+    return null;
+  }
+  let finished = false;
+  const finish = async (unlock: boolean) => {
+    if (finished) return;
+    finished = true;
+    if (unlock) {
+      try {
+        await client.query("SELECT pg_advisory_unlock(hashtext($1))", [name]);
+      } catch {
+        // Closing the session releases the lock as well.
+      }
+    }
+    await client.end().catch(() => undefined);
+    activeLockClients = Math.max(0, activeLockClients - 1);
+  };
+  return {
+    unlock: () => finish(true),
+    end: () => finish(false),
+  };
+}
+
 /**
  * Cross-replica singleflight without borrowing a client from the main query
  * pool. The advisory lock lives on a short-lived dedicated connection, so the
