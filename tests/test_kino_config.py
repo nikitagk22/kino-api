@@ -262,6 +262,73 @@ app:
             self.assertTrue(reload_if_changed())
             self.assertEqual(os.environ["PUBLIC_BASE_URL"], "https://env.example")
 
+    def test_explicit_missing_config_does_not_fall_back_to_default_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as cwd:
+            default = Path(cwd) / "config" / "kino.yml"
+            default.parent.mkdir(parents=True)
+            default.write_text("version: 1\n", encoding="utf-8")
+            missing = Path(cwd) / "missing.yml"
+            previous = os.getcwd()
+            os.chdir(cwd)
+            try:
+                with patch.dict(os.environ, {"KINO_CONFIG_FILE": str(missing)}, clear=False):
+                    from scripts.kino_config import find_config_path
+
+                    self.assertIsNone(find_config_path())
+                    self.assertIsNone(load_config())
+                self.assertIsNone(load_config(missing))
+            finally:
+                os.chdir(previous)
+
+    def test_reload_literal_to_env_placeholder_uses_baseline_environment(self) -> None:
+        self.write(
+            """
+version: 1
+app:
+  public_url: https://literal.example
+"""
+        )
+        with patch.dict(os.environ, {"PUBLIC_BASE_URL": "https://env.example"}, clear=False):
+            load_into_env(self.path)
+            self.assertEqual(os.environ["PUBLIC_BASE_URL"], "https://literal.example")
+            self.write(
+                """
+version: 1
+app:
+  public_url: "${PUBLIC_BASE_URL}"
+"""
+            )
+            os.utime(self.path, (self.path.stat().st_atime, self.path.stat().st_mtime + 2))
+            self.assertTrue(reload_if_changed())
+            self.assertEqual(os.environ["PUBLIC_BASE_URL"], "https://env.example")
+
+    def test_removed_config_keeps_current_values_and_worker_opt_in(self) -> None:
+        self.write(
+            """
+version: 1
+app:
+  public_url: https://config.example
+workers:
+  catalog-stats:
+    enabled: false
+"""
+        )
+        with patch.dict(os.environ, {"PUBLIC_BASE_URL": "https://env.example"}, clear=False):
+            load_into_env(self.path)
+            self.assertEqual(os.environ["PUBLIC_BASE_URL"], "https://config.example")
+            self.path.unlink()
+            self.assertFalse(reload_if_changed())
+            self.assertEqual(os.environ["PUBLIC_BASE_URL"], "https://config.example")
+            config = kino_config_module.current_config()
+            self.assertIsNotNone(config)
+            assert config is not None
+            state = worker_state(config, JOBS["kp-audit-worker"])
+            self.assertFalse(state["enabled"])
+            self.assertEqual(
+                worker_state(config, JOBS["catalog-stats"])["enabled"],
+                False,
+            )
+
     def test_worker_is_opt_in_when_config_exists(self) -> None:
         self.write(
             """

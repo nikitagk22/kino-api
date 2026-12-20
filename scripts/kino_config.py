@@ -75,13 +75,17 @@ def find_config_path(explicit: str | os.PathLike[str] | None = None) -> Path | N
     один и тот же compose с профилями, где конфиг не нужен.
     """
 
-    candidates: list[Path] = []
-    if explicit:
-        candidates.append(Path(explicit).expanduser())
-    env_path = os.environ.get("KINO_CONFIG_FILE")
-    if env_path:
-        candidates.append(Path(env_path).expanduser())
-    candidates.extend(Path(value).expanduser() for value in DEFAULT_CONFIG_PATHS)
+    explicit_path = Path(explicit).expanduser() if explicit else None
+    if explicit_path is None:
+        env_path = os.environ.get("KINO_CONFIG_FILE")
+        if env_path:
+            explicit_path = Path(env_path).expanduser()
+    if explicit_path is not None:
+        resolved = explicit_path if explicit_path.is_absolute() else Path.cwd() / explicit_path
+        resolved = resolved.resolve()
+        return resolved if resolved.is_file() else None
+
+    candidates: list[Path] = [Path(value).expanduser() for value in DEFAULT_CONFIG_PATHS]
     candidates.append(_repo_root() / "config" / "kino.yml")
 
     seen: set[Path] = set()
@@ -533,6 +537,23 @@ def _clear_yaml_env(target: MutableMapping[str, str]) -> None:
     apply_defaults(target)
 
 
+def _environ_without_yaml(target: Mapping[str, str]) -> dict[str, str]:
+    """Return the environment as it was before the active YAML overrides.
+
+    Interpolation of ``${VAR}`` and reloads must see the baseline ENV, not a
+    value produced by the previous YAML load.  Without this a literal value
+    changed to ``${VAR}`` would keep resolving to the old literal forever.
+    """
+
+    snapshot = dict(target)
+    for key, previous in _yaml_previous.items():
+        if previous is None:
+            snapshot.pop(key, None)
+        else:
+            snapshot[key] = previous
+    return snapshot
+
+
 def current_config() -> KinoConfig | None:
     return _current
 
@@ -557,7 +578,8 @@ def load_into_env(
     target: MutableMapping[str, str] = os.environ if environ is None else environ  # type: ignore[assignment]
     defaults = load_defaults()
     expanded_env = dict(defaults)
-    expanded_env.update(target)
+    source_env = _environ_without_yaml(target) if target is os.environ else target
+    expanded_env.update(source_env)
     config = load_config(path, environ=expanded_env)
     if config is not None:
         _apply_yaml_env(config, target)
@@ -582,12 +604,14 @@ def reload_if_changed() -> bool:
     try:
         mtime = _current.path.stat().st_mtime
     except OSError:
-        _clear_yaml_env(os.environ)
-        _current = None
-        return True
+        # The config file was removed at runtime.  Keep the active values and
+        # the opt-in worker state instead of falling back to legacy mode,
+        # where workers without a default_enabled_env would suddenly start.
+        # If the file appears again the next stat comparison reloads it.
+        return False
     if mtime == _current.mtime:
         return False
-    config = _load_yaml(_current.path, os.environ)
+    config = _load_yaml(_current.path, _environ_without_yaml(os.environ))
     _apply_yaml_env(config, os.environ)
     _current = config
     return True
