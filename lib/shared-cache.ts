@@ -1,4 +1,5 @@
-import { query, withClient } from "./db";
+import { Client } from "pg";
+import { query } from "./db";
 import { recordCacheMetric } from "./cache-metrics";
 
 /**
@@ -68,13 +69,129 @@ export async function writeSharedCache(key: string, namespace: string, payload: 
   recordCacheMetric(namespace, "write");
 }
 
-export async function withSharedSingleflight<T>(key: string, loader: () => Promise<T>) {
-  return withClient(async (client) => {
-    await client.query("SELECT pg_advisory_lock(hashtext($1))", [`kino-api:singleflight:${key}`]);
-    try {
-      return await loader();
-    } finally {
-      await client.query("SELECT pg_advisory_unlock(hashtext($1))", [`kino-api:singleflight:${key}`]);
-    }
+export interface SharedSingleflightOptions {
+  /** Maximum time to wait for another replica holding the advisory lock. */
+  waitTimeoutMs?: number;
+  /** Delay between non-blocking advisory lock attempts. */
+  retryDelayMs?: number;
+  /** Connection timeout for the dedicated lock connection. */
+  connectionTimeoutMs?: number;
+}
+
+function boundedEnvNumber(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(parsed)));
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(1, ms)));
+}
+
+const localInFlight = new Map<string, Promise<unknown>>();
+let activeLockClients = 0;
+
+async function openLockClient(connectionTimeoutMs: number): Promise<Client | null> {
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) return null;
+  const client = new Client({
+    connectionString,
+    connectionTimeoutMillis: connectionTimeoutMs,
+    query_timeout: Math.max(5_000, connectionTimeoutMs + 1_000),
+    application_name: "kino-api-singleflight-lock",
   });
+  // The active loader may take longer than the connection timeout; a dropped
+  // lock connection must not become an unhandled EventEmitter error.
+  client.on("error", () => undefined);
+  try {
+    await client.connect();
+    return client;
+  } catch {
+    await client.end().catch(() => undefined);
+    return null;
+  }
+}
+
+/**
+ * Cross-replica singleflight without borrowing a client from the main query
+ * pool. The advisory lock lives on a short-lived dedicated connection, so the
+ * loader can freely use the pool (including nested Promise.all queries) and a
+ * burst of cold requests cannot exhaust DB_POOL_MAX and deadlock itself.
+ */
+export async function withSharedSingleflight<T>(
+  key: string,
+  loader: () => Promise<T>,
+  options: SharedSingleflightOptions = {},
+): Promise<T> {
+  const existing = localInFlight.get(key);
+  if (existing) return existing as Promise<T>;
+
+  const promise = (async () => {
+    const lockName = `kino-api:singleflight:${key}`;
+    const retryDelayMs = options.retryDelayMs
+      ?? boundedEnvNumber("SHARED_SINGLEFLIGHT_RETRY_MS", 50, 5, 1_000);
+    const waitTimeoutMs = options.waitTimeoutMs
+      ?? boundedEnvNumber("SHARED_SINGLEFLIGHT_WAIT_MS", 10_000, 50, 60_000);
+    const connectionTimeoutMs = options.connectionTimeoutMs
+      ?? boundedEnvNumber("SHARED_SINGLEFLIGHT_CONNECT_MS", 1_000, 100, 10_000);
+    const deadline = Date.now() + waitTimeoutMs;
+    const maxLockClients = boundedEnvNumber("SHARED_SINGLEFLIGHT_MAX_CONNECTIONS", 4, 1, 32);
+    if (activeLockClients >= maxLockClients) {
+      // Bound the extra connections used for cross-replica locks; local
+      // singleflight still deduplicates concurrent callers in this process.
+      return loader();
+    }
+    activeLockClients += 1;
+    let client: Client | null = null;
+    try {
+      client = await openLockClient(connectionTimeoutMs);
+      if (!client) {
+        // Local singleflight still deduplicates this process; a lock
+        // connection outage must not turn a cache miss into a request failure.
+        return await loader();
+      }
+
+      let locked = false;
+      try {
+        while (true) {
+          try {
+            const result = await client.query<{ locked: boolean }>(
+              "SELECT pg_try_advisory_lock(hashtext($1)) AS locked",
+              [lockName],
+            );
+            locked = Boolean(result.rows[0]?.locked);
+          } catch {
+            break;
+          }
+          if (locked) break;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await sleep(Math.min(retryDelayMs, remaining));
+        }
+        // If another replica is still rebuilding after the bounded wait, serve
+        // via the loader's own cache re-check instead of blocking forever.
+        return await loader();
+      } finally {
+        if (locked) {
+          try {
+            await client.query("SELECT pg_advisory_unlock(hashtext($1))", [lockName]);
+          } catch {
+            // Ending the connection releases a session advisory lock as well.
+          }
+        }
+        await client.end().catch(() => undefined);
+      }
+    } finally {
+      activeLockClients = Math.max(0, activeLockClients - 1);
+    }
+  })();
+
+  localInFlight.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (localInFlight.get(key) === promise) localInFlight.delete(key);
+  }
 }

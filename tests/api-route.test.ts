@@ -100,14 +100,15 @@ vi.mock("../lib/provider-http", () => providerMock);
 const route = await import("../app/api/v1/[...path]/route");
 const { GET } = route;
 
-function request(path: string, init: RequestInit = {}) {
+type RouteInit = { headers?: Record<string, string> };
+
+function request(path: string, init: RouteInit = {}) {
   return new NextRequest(`http://localhost/api/v1/${path}`, {
-    ...init,
     headers: { authorization: "Bearer test-master-key", ...(init.headers ?? {}) },
   });
 }
 
-async function callGet(path: string, init: RequestInit = {}) {
+async function callGet(path: string, init: RouteInit = {}) {
   const url = new URL(`http://localhost/api/v1/${path}`);
   const requestPath = url.pathname.replace(/^\/api\/v1\/?/, "").split("/").filter(Boolean);
   return GET(request(`${requestPath.join("/")}${url.search}`, init), { params: Promise.resolve({ path: requestPath }) });
