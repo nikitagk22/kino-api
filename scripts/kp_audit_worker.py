@@ -34,6 +34,7 @@ from image_validation import clean_image_map, valid_image_url
 from imdb_dataset import next_run_at
 from mapping_validation import kp_type_matches, score_kp_details, titles_match, validate_kp_details
 from text_validation import russian_text
+from worker_runtime import local_run_date
 from provider_keys import kp_api_key
 from provider_quota import (
     KP_LOCK_NAME,
@@ -687,13 +688,14 @@ async def process_row(pool: asyncpg.Pool, session: aiohttp.ClientSession, row: D
 
 
 async def record_job_run(pool: asyncpg.Pool, status: str, error: Optional[str] = None) -> None:
+    run_date = local_run_date(TIMEZONE)
     async with pool.acquire() as connection:
         await connection.execute(
             """
             INSERT INTO scheduled_job_runs
               (job_name, run_date, status, started_at, finished_at, error_message)
-            VALUES ($1, CURRENT_DATE, $2, NOW(),
-                    CASE WHEN $2 = 'running' THEN NULL ELSE NOW() END, $3)
+            VALUES ($1, $2, $3, NOW(),
+                    CASE WHEN $3 = 'running' THEN NULL ELSE NOW() END, $4)
             ON CONFLICT (job_name, run_date) DO UPDATE SET
               status = EXCLUDED.status,
               started_at = CASE WHEN EXCLUDED.status = 'running' THEN NOW() ELSE scheduled_job_runs.started_at END,
@@ -701,6 +703,7 @@ async def record_job_run(pool: asyncpg.Pool, status: str, error: Optional[str] =
               error_message = EXCLUDED.error_message
             """,
             JOB_NAME,
+            run_date,
             status,
             (error or "")[:2000] or None,
         )

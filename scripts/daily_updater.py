@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cache_invalidation import invalidate_title_caches
 from provider_keys import kp_api_key
 from worker_requirements import missing_provider_requirement, missing_required_env
+from worker_runtime import local_run_date
 from image_validation import clean_image_map, tmdb_image_url, valid_image_url
 from mapping_validation import kp_type_matches, normalize_title, title_similarity, titles_match, validate_kp_details
 from metadata_enrichment import people_from_payload, tmdb_external_tvdb_id, tmdb_extras_from_payload, tmdb_link_ids, tmdb_premieres, translation_for
@@ -4622,14 +4623,14 @@ async def record_job_run(job_name: str, status: str, error_message: Optional[str
         await connection.execute(
             """INSERT INTO scheduled_job_runs
                  (job_name,run_date,status,started_at,finished_at,error_message)
-               VALUES ($1, CURRENT_DATE, $2, NOW(),
-                       CASE WHEN $2='running' THEN NULL ELSE NOW() END, $3)
+               VALUES ($1, $2, $3, NOW(),
+                       CASE WHEN $3='running' THEN NULL ELSE NOW() END, $4)
                ON CONFLICT (job_name,run_date) DO UPDATE SET
                  status=EXCLUDED.status,
                  started_at=CASE WHEN EXCLUDED.status='running' THEN NOW() ELSE scheduled_job_runs.started_at END,
                  finished_at=EXCLUDED.finished_at,
                  error_message=EXCLUDED.error_message""",
-            job_name, status, error_message,
+            job_name, local_run_date(UPDATER_TIMEZONE), status, error_message,
         )
     finally:
         await connection.close()

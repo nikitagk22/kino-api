@@ -52,6 +52,7 @@ DB_NAME = os.environ["DB_NAME"]
 
 KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
 from provider_keys import kp_api_keys  # noqa: E402
+from worker_runtime import local_run_date  # noqa: E402
 
 KP_KEYS = kp_api_keys()
 KP_RPS = max(0.5, float(os.environ["KP_DESCRIPTION_RPS"]))
@@ -122,13 +123,14 @@ def pool_kwargs() -> Dict[str, Any]:
 
 
 async def record_job_run(pool: asyncpg.Pool, status: str, error: Optional[str] = None) -> None:
+    run_date = local_run_date(TIMEZONE)
     async with pool.acquire() as conn:
         await conn.execute(
             """
             INSERT INTO scheduled_job_runs
               (job_name, run_date, status, started_at, finished_at, error_message)
-            VALUES ($1, CURRENT_DATE, $2, NOW(),
-                    CASE WHEN $2 = 'running' THEN NULL ELSE NOW() END, $3)
+            VALUES ($1, $2, $3, NOW(),
+                    CASE WHEN $3 = 'running' THEN NULL ELSE NOW() END, $4)
             ON CONFLICT (job_name, run_date) DO UPDATE SET
               status = EXCLUDED.status,
               started_at = CASE
@@ -139,6 +141,7 @@ async def record_job_run(pool: asyncpg.Pool, status: str, error: Optional[str] =
               error_message = EXCLUDED.error_message
             """,
             JOB_NAME,
+            run_date,
             status,
             (error or "")[:2000] or None,
         )

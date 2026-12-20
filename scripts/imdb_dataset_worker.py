@@ -45,6 +45,7 @@ import aiohttp
 import asyncpg
 
 from cache_invalidation import invalidate_title_caches_many  # noqa: E402
+from worker_runtime import local_run_date
 from imdb_dataset import (
     AKAS_COLUMNS,
     EPISODE_COLUMNS,
@@ -188,13 +189,14 @@ async def record_job_run(
     status: str,
     error_message: Optional[str] = None,
 ) -> None:
+    run_date = local_run_date(TIMEZONE)
     async with pool.acquire() as conn:
         await conn.execute(
             """
             INSERT INTO scheduled_job_runs
               (job_name, run_date, status, started_at, finished_at, error_message)
-            VALUES ($1, CURRENT_DATE, $2, NOW(),
-                    CASE WHEN $2 = 'running' THEN NULL ELSE NOW() END, $3)
+            VALUES ($1, $2, $3, NOW(),
+                    CASE WHEN $3 = 'running' THEN NULL ELSE NOW() END, $4)
             ON CONFLICT (job_name, run_date) DO UPDATE SET
               status = EXCLUDED.status,
               started_at = CASE
@@ -205,6 +207,7 @@ async def record_job_run(
               error_message = EXCLUDED.error_message
             """,
             JOB_NAME,
+            run_date,
             status,
             (error_message or "")[:2000] or None,
         )
@@ -1233,8 +1236,9 @@ async def daemon_should_catch_up(pool: asyncpg.Pool) -> bool:
     if not catch_up_due(now, RUN_AT, TIMEZONE, CATCH_UP_MINUTES):
         return False
     row = await pool.fetchrow(
-        "SELECT status FROM scheduled_job_runs WHERE job_name = $1 AND run_date = CURRENT_DATE",
+        "SELECT status FROM scheduled_job_runs WHERE job_name = $1 AND run_date = $2",
         JOB_NAME,
+        local_run_date(TIMEZONE),
     )
     return row is None or row["status"] != "succeeded"
 

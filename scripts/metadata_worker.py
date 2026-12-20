@@ -30,6 +30,7 @@ import asyncpg
 
 from cache_invalidation import invalidate_title_caches
 from metadata_enrichment import build_metadata_changes
+from worker_runtime import local_run_date
 
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.environ["DB_PORT"])
@@ -330,13 +331,14 @@ async def fetch_json(
 
 
 async def record_job_run(pool: asyncpg.Pool, status: str, error_message: Optional[str] = None) -> None:
+    run_date = local_run_date(WORKER_TIMEZONE)
     async with pool.acquire() as connection:
         await connection.execute(
             """
             INSERT INTO scheduled_job_runs
               (job_name, run_date, status, started_at, finished_at, error_message)
-            VALUES ($1, CURRENT_DATE, $2, NOW(),
-                    CASE WHEN $2 = 'running' THEN NULL ELSE NOW() END, $3)
+            VALUES ($1, $2, $3, NOW(),
+                    CASE WHEN $3 = 'running' THEN NULL ELSE NOW() END, $4)
             ON CONFLICT (job_name, run_date) DO UPDATE SET
               status = EXCLUDED.status,
               started_at = CASE
@@ -347,6 +349,7 @@ async def record_job_run(pool: asyncpg.Pool, status: str, error_message: Optiona
               error_message = EXCLUDED.error_message
             """,
             JOB_NAME,
+            run_date,
             status,
             error_message,
         )

@@ -41,6 +41,7 @@ from id_mapping_data import (  # noqa: E402
     stage_rows_for_db,
 )
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import local_run_date  # noqa: E402
 
 LOG = logging.getLogger("id-mappings-sync")
 
@@ -407,10 +408,11 @@ async def record_job_run(
     error_message: Optional[str] = None,
 ) -> None:
     try:
+        run_date = local_run_date(TIMEZONE)
         await pool.execute(
             """INSERT INTO scheduled_job_runs
                  (job_name, run_date, status, started_at, finished_at, details, error_message)
-               VALUES ($1, CURRENT_DATE, $2, $3, NOW(), $4::jsonb, $5)
+               VALUES ($1, $2, $3, $4, NOW(), $5::jsonb, $6)
                ON CONFLICT (job_name, run_date) DO UPDATE SET
                  status=EXCLUDED.status,
                  started_at=EXCLUDED.started_at,
@@ -418,6 +420,7 @@ async def record_job_run(
                  details=EXCLUDED.details,
                  error_message=EXCLUDED.error_message""",
             JOB_NAME,
+            run_date,
             status,
             started_at,
             json.dumps(details, ensure_ascii=False),
