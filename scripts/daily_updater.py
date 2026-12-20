@@ -17,7 +17,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cache_invalidation import invalidate_title_caches
 from provider_keys import kp_api_key
 from worker_requirements import missing_provider_requirement, missing_required_env
-from worker_runtime import local_run_date
+from worker_runtime import (
+    await_with_stop,
+    install_stop_handlers,
+    local_run_date,
+    mark_stale_running_failed,
+    sleep_or_stop,
+)
 from image_validation import clean_image_map, tmdb_image_url, valid_image_url
 from mapping_validation import kp_type_matches, normalize_title, title_similarity, titles_match, validate_kp_details
 from metadata_enrichment import people_from_payload, tmdb_external_tvdb_id, tmdb_extras_from_payload, tmdb_link_ids, tmdb_premieres, translation_for
@@ -4298,10 +4304,11 @@ async def run_update():
         await disable_sync_tracking(pool)
 
     lock_connection = await pool.acquire()
+    locked = False
     try:
-        locked = await lock_connection.fetchval(
+        locked = bool(await lock_connection.fetchval(
             "SELECT pg_try_advisory_lock(hashtext($1))", UPDATER_JOB_NAME
-        )
+        ))
         if not locked:
             logger.warning("Другой Daily Update уже выполняется; повторный запуск пропущен.")
             return False
@@ -4356,9 +4363,10 @@ async def run_update():
             await refresh_recent_release_ratings(pool, session)
             await sync_database(pool, session)
     finally:
-        await lock_connection.execute(
-            "SELECT pg_advisory_unlock(hashtext($1))", UPDATER_JOB_NAME
-        )
+        if locked:
+            await lock_connection.execute(
+                "SELECT pg_advisory_unlock(hashtext($1))", UPDATER_JOB_NAME
+            )
         await pool.release(lock_connection)
         await pool.close()
 
@@ -4636,6 +4644,16 @@ async def record_job_run(job_name: str, status: str, error_message: Optional[str
         await connection.close()
 
 
+async def clear_stale_running() -> None:
+    connection = await asyncpg.connect(
+        host=DB_HOST, port=DB_PORT, user=DB_USER, password=DB_PASSWORD, database=DB_NAME
+    )
+    try:
+        await mark_stale_running_failed(connection, UPDATER_JOB_NAME)
+    finally:
+        await connection.close()
+
+
 async def daemon():
     validate_configuration()
     scheduler_zone, hour, minute = scheduler_settings()
@@ -4643,10 +4661,15 @@ async def daemon():
         "Daily Update scheduler active: %s at %s (%s)",
         UPDATER_RUN_AT, UPDATER_TIMEZONE, UPDATER_JOB_NAME,
     )
+    stop = install_stop_handlers()
+    try:
+        await clear_stale_running()
+    except Exception as cause:  # noqa: BLE001
+        logger.warning("Не удалось очистить stale running daily-updater: %s", cause)
     daily_retry_count = 0
     last_attempt_date = None
 
-    while True:
+    while not stop.is_set():
         now = datetime.now(scheduler_zone)
         today = now.date()
         if today != last_attempt_date:
@@ -4664,24 +4687,51 @@ async def daemon():
                 daily_retry_count += 1
                 await save_run_status(today, "running")
                 try:
-                    completed = await run_update()
+                    completed = await await_with_stop(run_update(), stop)
+                    if stop.is_set():
+                        await save_run_status(today, "failed", "terminated by signal")
+                        break
                     if completed:
                         await save_run_status(today, "succeeded")
                         daily_retry_count = 0
+                    else:
+                        # Another daily updater holds the advisory lock: record
+                        # an explicit failure and retry later today instead of
+                        # skipping the whole day with a stuck running row.
+                        logger.warning(
+                            "Daily Update не получил advisory lock; повтор через %s мин.",
+                            UPDATER_RETRY_MINUTES,
+                        )
+                        await save_run_status(
+                            today,
+                            "failed",
+                            "another daily update holds the advisory lock; retry scheduled",
+                        )
+                        daily_retry_count = 0
+                        if await sleep_or_stop(max(1, UPDATER_RETRY_MINUTES) * 60, stop):
+                            break
+                        continue
+                except asyncio.CancelledError:
+                    await save_run_status(today, "failed", "terminated by signal")
+                    break
                 except Exception as cause:
                     logger.exception("Daily Update failed (попытка %s); повтор через %s мин.", daily_retry_count, UPDATER_RETRY_MINUTES)
                     await save_run_status(today, "failed", str(cause)[:2000])
                     if daily_retry_count < 2:
-                        await asyncio.sleep(max(1, UPDATER_RETRY_MINUTES) * 60)
+                        if await sleep_or_stop(max(1, UPDATER_RETRY_MINUTES) * 60, stop):
+                            break
                         continue
 
+        if stop.is_set():
+            break
         now = datetime.now(scheduler_zone)
         next_run = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if next_run <= now:
             next_run += timedelta(days=1)
         delay = max(1, (next_run.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds())
         logger.info("Следующий Daily Update: %s", next_run.isoformat())
-        await asyncio.sleep(delay)
+        if await sleep_or_stop(delay, stop):
+            break
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Daily database updater")

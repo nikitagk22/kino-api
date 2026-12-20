@@ -45,7 +45,13 @@ import aiohttp
 import asyncpg
 
 from cache_invalidation import invalidate_title_caches_many  # noqa: E402
-from worker_runtime import local_run_date
+from worker_runtime import (
+    await_with_stop,
+    install_stop_handlers,
+    local_run_date,
+    mark_stale_running_failed,
+    sleep_or_stop,
+)
 from imdb_dataset import (
     AKAS_COLUMNS,
     EPISODE_COLUMNS,
@@ -1062,6 +1068,7 @@ async def run_sync(
 
         if not args.dry_run:
             if record_job:
+                await mark_stale_running_failed(pool, JOB_NAME)
                 await record_job_run(pool, "running")
 
         DATASET_DIR.mkdir(parents=True, exist_ok=True)
@@ -1210,6 +1217,13 @@ async def run_sync(
         if record_job:
             await record_job_run(pool, result.status, result.error)
         return 0 if result.status == "succeeded" else 1
+    except asyncio.CancelledError:
+        if record_job:
+            try:
+                await record_job_run(pool, "failed", "interrupted by shutdown")
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not record interrupted IMDb sync")
+        raise
     except Exception as error:  # noqa: BLE001 - record the failure and keep the daemon alive
         logger.exception("IMDb dataset sync failed")
         if record_job:
@@ -1245,14 +1259,18 @@ async def daemon_should_catch_up(pool: asyncpg.Pool) -> bool:
 
 async def run_daemon(args: argparse.Namespace) -> int:
     pool = await create_pool()
+    stop = install_stop_handlers()
     try:
-        while True:
+        while not stop.is_set():
             if await daemon_should_catch_up(pool):
                 logger.info("Catch-up window is open; running the IMDb dataset sync now")
-                status = await run_sync(args, pool=pool)
+                status = await await_with_stop(run_sync(args, pool=pool), stop)
+                if stop.is_set():
+                    break
                 if status != 0:
                     logger.warning("Sync failed; retrying in 30 minutes while the catch-up window is open")
-                    await asyncio.sleep(30 * 60)
+                    if await sleep_or_stop(30 * 60, stop):
+                        break
                     continue
             next_at = next_run_at(datetime.now(timezone.utc), RUN_AT, TIMEZONE)
             delay = max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds())
@@ -1262,9 +1280,11 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 RUN_AT,
                 TIMEZONE,
             )
-            await asyncio.sleep(delay)
+            if await sleep_or_stop(delay, stop):
+                break
     finally:
         await pool.close()
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:

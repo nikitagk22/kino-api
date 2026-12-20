@@ -41,7 +41,16 @@ from id_mapping_data import (  # noqa: E402
     stage_rows_for_db,
 )
 from imdb_dataset import next_run_at  # noqa: E402
-from worker_runtime import local_run_date  # noqa: E402
+from worker_runtime import (  # noqa: E402
+    await_with_stop,
+    catch_up_due,
+    fetch_last_successful_run_at,
+    install_stop_handlers,
+    local_run_date,
+    mark_stale_running_failed,
+    parse_run_times,
+    sleep_or_stop,
+)
 
 LOG = logging.getLogger("id-mappings-sync")
 
@@ -455,6 +464,8 @@ async def run_once(args: argparse.Namespace) -> int:
     }
     errors = 0
     try:
+        if not args.dry_run:
+            await mark_stale_running_failed(pool, JOB_NAME)
         timeout = float(args.timeout or TIMEOUT_SECONDS)
         async with ProviderHttpClient(
             "id-mappings",
@@ -557,6 +568,13 @@ async def run_once(args: argparse.Namespace) -> int:
             "some mapping sources unavailable" if errors else None,
         )
         return 1 if errors else 0
+    except asyncio.CancelledError:
+        if not args.dry_run:
+            try:
+                await record_job_run(pool, "failed", started, stats, "interrupted by shutdown")
+            except Exception:  # noqa: BLE001
+                LOG.exception("Could not record interrupted ID mapping sync")
+        raise
     except Exception as error:  # noqa: BLE001
         stats["duration_ms"] = int((time.monotonic() - started_monotonic) * 1000)
         stats["error"] = repr(error)
@@ -569,14 +587,39 @@ async def run_once(args: argparse.Namespace) -> int:
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
+    stop = install_stop_handlers()
+    times = parse_run_times(args.run_at)
+    last_success = None
+    try:
+        connection = await asyncpg.connect(
+            host=DB_HOST, port=DB_PORT, user=DB_USER, password=DB_PASSWORD, database=DB_NAME
+        )
+        try:
+            last_success = await fetch_last_successful_run_at(connection, JOB_NAME)
+        finally:
+            await connection.close()
+    except Exception as error:  # noqa: BLE001
+        LOG.warning("catch-up check failed: %s", error)
+    if catch_up_due(datetime.now(timezone.utc), times, args.timezone, last_success):
+        LOG.info("ID mapping sync catch-up run is due")
+        try:
+            await await_with_stop(run_once(args), stop)
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001
+            LOG.exception("ID mapping sync catch-up failed")
+    while not stop.is_set():
         next_at = next_run_at(datetime.now(timezone.utc), args.run_at, args.timezone)
         LOG.info("next ID mapping sync: %s (%s %s)", next_at.isoformat(), args.run_at, args.timezone)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
+        if await sleep_or_stop(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()), stop):
+            break
         try:
-            await run_once(args)
+            await await_with_stop(run_once(args), stop)
+        except asyncio.CancelledError:
+            break
         except Exception:  # noqa: BLE001 - keep the scheduler alive
             LOG.exception("ID mapping sync failed")
+    return 0
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:

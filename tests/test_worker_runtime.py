@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import os
+import signal
+import subprocess
 import sys
 import types
 import unittest
@@ -19,13 +21,17 @@ for _name in ("aiohttp", "asyncpg"):
     sys.modules.setdefault(_name, types.ModuleType(_name))
 
 from worker_runtime import (
+    await_with_stop,
     catch_up_due,
     env_limit,
+    install_stop_handlers,
     latest_scheduled_slot,
     local_run_date,
+    mark_stale_running_failed,
     optional_env_limit,
     positive_limit,
     scheduled_slot_today,
+    sleep_or_stop,
 )
 
 
@@ -181,6 +187,210 @@ class RunDateParameterTests(unittest.TestCase):
         sql, args = pool.calls[-1]
         self.assertNotIn("CURRENT_DATE", sql)
         self.assertEqual(args[1], date(2026, 12, 21))
+
+
+class GracefulShutdownTests(unittest.TestCase):
+    def test_sigterm_sets_stop_event_and_sleep_returns_early(self) -> None:
+        scripts = ROOT / "scripts"
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(scripts) + os.pathsep + env.get("PYTHONPATH", "")
+        code = (
+            "import asyncio, sys\n"
+            "from worker_runtime import install_stop_handlers, sleep_or_stop\n"
+            "async def main():\n"
+            "    stop = install_stop_handlers()\n"
+            "    print('ready', flush=True)\n"
+            "    stopped = await sleep_or_stop(30, stop)\n"
+            "    print('stopped' if stopped else 'timeout', flush=True)\n"
+            "    return 0 if stopped else 1\n"
+            "sys.exit(asyncio.run(main()))\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            line = proc.stdout.readline().strip()
+            self.assertEqual(line, "ready")
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=6)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("stopped", out)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def test_await_with_stop_cancels_running_task(self) -> None:
+        async def scenario():
+            stop = asyncio.Event()
+            cancelled = False
+
+            async def work():
+                nonlocal cancelled
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+            task = asyncio.create_task(await_with_stop(work(), stop))
+            await asyncio.sleep(0)
+            stop.set()
+            result = await asyncio.wait_for(task, timeout=2)
+            return result, cancelled
+
+        result, cancelled = asyncio.run(scenario())
+        self.assertIsNone(result)
+        self.assertTrue(cancelled)
+
+    def test_mark_stale_running_failed_updates_only_running_rows(self) -> None:
+        class Conn:
+            def __init__(self):
+                self.calls = []
+
+            async def execute(self, sql, *args):
+                self.calls.append((sql, args))
+                return "UPDATE 2"
+
+        conn = Conn()
+        asyncio.run(mark_stale_running_failed(conn, "metadata-enrichment"))
+        sql, args = conn.calls[0]
+        self.assertIn("status = 'failed'", sql)
+        self.assertIn("status = 'running'", sql)
+        self.assertEqual(args[0], "metadata-enrichment")
+
+    def test_worker_cancellation_records_failed_job_run(self) -> None:
+        worker = _load("kp_audit_cancel_test", "scripts/kp_audit_worker.py")
+        calls = []
+
+        class Connection:
+            async def fetch(self, *args, **kwargs):
+                return [{"id": 1, "media_type": "movie", "kp_id": 1}]
+
+        class Pool:
+            def acquire(self):
+                class _Acquire:
+                    async def __aenter__(self):
+                        return Connection()
+
+                    async def __aexit__(self, exc_type, exc, tb):
+                        return False
+
+                return _Acquire()
+
+            async def close(self):
+                pass
+
+        pool = Pool()
+
+        async def fake_create_pool(*args, **kwargs):
+            return pool
+
+        async def fake_lock(*args, **kwargs):
+            return object()
+
+        async def fake_release(*args, **kwargs):
+            return None
+
+        async def fake_mark(*args, **kwargs):
+            return None
+
+        async def fake_record(_pool, status, error=None):
+            calls.append((status, error))
+
+        async def hanging_process(*args, **kwargs):
+            await asyncio.sleep(30)
+
+        class FakeSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class FakeAiohttp:
+            ClientSession = FakeSession
+
+        async def scenario():
+            with patch.object(worker.asyncpg, "create_pool", fake_create_pool, create=True), \
+                 patch.object(worker, "acquire_provider_lock", fake_lock), \
+                 patch.object(worker, "release_provider_lock", fake_release), \
+                 patch.object(worker, "mark_stale_running_failed", fake_mark), \
+                 patch.object(worker, "record_job_run", fake_record), \
+                 patch.object(worker, "process_row", hanging_process), \
+                 patch.object(worker, "aiohttp", FakeAiohttp):
+                task = asyncio.create_task(worker.run_once(1))
+                await asyncio.sleep(0.02)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(scenario())
+        self.assertIn("running", [status for status, _ in calls])
+        self.assertIn(("failed", "interrupted by shutdown"), calls)
+
+
+class DailyUpdaterDaemonTests(unittest.TestCase):
+    def test_lock_failure_retries_same_day_and_saves_failed_status(self) -> None:
+        daily = _load("daily_daemon_lock_test", "scripts/daily_updater.py")
+        saves = []
+        runs = iter([False, True])
+        sleeps = []
+        succeeded = {"value": False}
+
+        def fake_scheduler_settings():
+            from zoneinfo import ZoneInfo
+            return ZoneInfo("UTC"), 0, 0
+
+        def fake_validate():
+            return None
+
+        async def fake_clear():
+            return None
+
+        async def fake_save(day, status, error=None):
+            saves.append((status, error))
+            if status == "succeeded":
+                succeeded["value"] = True
+
+        async def fake_already(day):
+            return succeeded["value"]
+
+        async def fake_run_update():
+            return next(runs)
+
+        async def fake_sleep(seconds, stop):
+            sleeps.append(seconds)
+            if not succeeded["value"]:
+                return False
+            stop.set()
+            return True
+
+        async def scenario():
+            stop = asyncio.Event()
+            with patch.object(daily, "validate_configuration", fake_validate), \
+                 patch.object(daily, "scheduler_settings", fake_scheduler_settings), \
+                 patch.object(daily, "clear_stale_running", fake_clear), \
+                 patch.object(daily, "already_succeeded_today", fake_already), \
+                 patch.object(daily, "save_run_status", fake_save), \
+                 patch.object(daily, "run_update", fake_run_update), \
+                 patch.object(daily, "sleep_or_stop", fake_sleep), \
+                 patch.object(daily, "install_stop_handlers", lambda: stop):
+                await daily.daemon()
+
+        asyncio.run(scenario())
+        statuses = [status for status, _ in saves]
+        self.assertEqual(statuses, ["running", "failed", "running", "succeeded"])
+        self.assertIn("advisory lock", saves[1][1])
+        self.assertIn(daily.UPDATER_RETRY_MINUTES * 60, sleeps)
+        self.assertEqual(len(list(runs)), 0)
 
 
 if __name__ == "__main__":
