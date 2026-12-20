@@ -74,23 +74,69 @@ export const PUBLIC_DATA_EXTRA_TABLES = Object.freeze([
 ]);
 
 /**
- * Safe objects that keep recommendation_features current after restore and
- * catalog-sync imports.  Other triggers/functions write to technical outbox or
- * cache tables and must stay out of the public dump.
+ * Runtime SQL functions and triggers that a restored public database needs.
+ *
+ * The dump intentionally keeps these objects because migrations are already
+ * recorded as applied in api_migrations and are not re-run after restore:
+ * - recommendation feature refresh and its catalog-sync guard;
+ * - provider quota accounting used by the API and enrichment workers;
+ * - data-integrity guards (rating normalization, duplicate external ids,
+ *   is_fully_scanned);
+ * - catalog-sync capture functions/triggers and their truncate blocker;
+ * - legacy database-sync helpers still invoked by the daily updater.
+ *
+ * They only read/write tables that are either part of the catalog/public
+ * schema or technical tables whose schema is present (data is excluded).
  */
 export const PUBLIC_FUNCTION_NAMES = Object.freeze([
   "refresh_recommendation_features",
   "set_recommendation_updated_at",
+  "acquire_provider_token",
+  "reserve_provider_request",
+  "record_provider_response",
+  "record_provider_media_response",
+  "prevent_duplicate_external_ids",
+  "normalize_imdb_rating",
+  "compute_is_fully_scanned",
+  "set_is_fully_scanned",
+  "jsonb_object_length",
+  "capture_catalog_sync_change",
+  "install_catalog_sync_triggers",
+  "block_catalog_sync_truncate",
+  "set_catalog_sync_capture",
+  "capture_database_sync_change",
+  "install_database_sync_triggers",
+  "set_database_sync_capture",
 ]);
 
 export const PUBLIC_TRIGGER_NAMES = Object.freeze([
   "trg_refresh_recommendation_features",
   "trg_set_recommendation_updated_at",
+  "trg_normalize_imdb_rating",
+  "trg_prevent_duplicate_external_ids",
+  "trg_set_is_fully_scanned",
+  "trg_catalog_sync_capture",
+  "trg_catalog_sync_block_truncate",
+  "trg_capture_database_sync_change",
+]);
+
+/** NOT VALID / data-integrity CHECK constraints added after table creation. */
+export const PUBLIC_CHECK_CONSTRAINT_NAMES = Object.freeze([
+  "chk_imdb_rating_requires_id",
+  "chk_imdb_votes_requires_id",
+  "chk_kp_rating_requires_id",
+  "chk_kp_votes_requires_id",
+  "chk_imdb_rating_has_votes",
+  "chk_kp_rating_has_votes",
+  "chk_tmdb_rating_positive",
+  "chk_imdb_id_format",
+  "chk_kp_id_positive",
 ]);
 
 export const PUBLIC_TOC_OBJECTS = Object.freeze({
   functions: PUBLIC_FUNCTION_NAMES,
   triggers: PUBLIC_TRIGGER_NAMES,
+  constraints: PUBLIC_CHECK_CONSTRAINT_NAMES,
 });
 
 /** Tables that must never be selected through PUBLIC_DUMP_TABLES. */
@@ -144,6 +190,7 @@ const ALLOWED_TOC_KINDS = [
   "INDEX ATTACH",
   "INDEX",
   "FK CONSTRAINT",
+  "CHECK CONSTRAINT",
   "CONSTRAINT",
   "DEFAULT",
   "STATISTICS",
@@ -206,7 +253,7 @@ export function parsePublicTables(value) {
 
 /**
  * Keep only table DDL/data, sequences, defaults, constraints and indexes.
- * Safe recommendation triggers/functions are opt-in through ``allowedObjects``;
+ * Safe runtime triggers/functions are opt-in through ``allowedObjects``;
  * other triggers/functions/policies/comments/ACLs are internal and dropped.
  */
 export function filterToc(text, allowedObjects = {}) {
@@ -263,16 +310,21 @@ export function missingPublicObjects(toc, allowedObjects = {}) {
       missing.push(`trigger ${name}`);
     }
   }
+  for (const name of allowedObjects.constraints ?? []) {
+    if (!new RegExp(`\\bCHECK CONSTRAINT\\s+public\\s+(?:\\S+\\s+)?${name}(?:\\s|$)`).test(text)) {
+      missing.push(`constraint ${name}`);
+    }
+  }
   return missing;
 }
 
-/** A public dump that claims migration 125 must actually contain its objects. */
+/** A public dump must contain every runtime/integrity object it claims to support. */
 export function verifyPublicTocObjects(toc, allowedObjects = {}) {
   const missing = missingPublicObjects(toc, allowedObjects);
   if (missing.length) {
     throw new Error(
       `public dump is missing required objects: ${missing.join(", ")}; `
-      + "apply the recommendation migration on the source before publishing",
+      + "apply the current migrations on the source before publishing",
     );
   }
 }
@@ -291,12 +343,22 @@ export async function verifyPublicSql(
   const allowedSchema = new Set(schemaTables);
   const allowedFunctions = new Set(allowedObjects.functions ?? []);
   const allowedTriggers = new Set(allowedObjects.triggers ?? []);
+  const foundFunctions = new Set();
+  const foundTriggers = new Set();
+  const foundConstraints = new Set();
   const input = createInterface({ input: createReadStream(sqlPath), crlfDelay: Infinity });
   try {
     for await (const line of input) {
       if (/^CREATE (?:OR REPLACE )?(?:TRIGGER|FUNCTION|PROCEDURE|POLICY)\b/.test(line)
         && !allowedInternalObject(line, allowedFunctions, allowedTriggers)) {
         throw new Error(`public dump contains an internal object: ${line.slice(0, 120)}`);
+      }
+      const fn = line.match(/^CREATE (?:OR REPLACE )?FUNCTION\s+(?:public\.)?([A-Za-z0-9_]+)\s*\(/i);
+      if (fn && allowedFunctions.has(fn[1])) foundFunctions.add(fn[1]);
+      const trigger = line.match(/^CREATE (?:OR REPLACE )?TRIGGER\s+([A-Za-z0-9_]+)/i);
+      if (trigger && allowedTriggers.has(trigger[1])) foundTriggers.add(trigger[1]);
+      for (const match of line.matchAll(/\b(?:ADD\s+)?CONSTRAINT\s+([A-Za-z0-9_]+)\s+CHECK\b/g)) {
+        foundConstraints.add(match[1]);
       }
       const copy = line.match(/^COPY public\.([a-z_][a-z0-9_]*)\s/);
       if (copy && !allowedData.has(copy[1])) {
@@ -309,6 +371,19 @@ export async function verifyPublicSql(
     }
   } finally {
     input.close();
+  }
+  const missing = [];
+  for (const name of allowedFunctions) {
+    if (!foundFunctions.has(name)) missing.push(`function ${name}`);
+  }
+  for (const name of allowedTriggers) {
+    if (!foundTriggers.has(name)) missing.push(`trigger ${name}`);
+  }
+  for (const name of allowedObjects.constraints ?? []) {
+    if (!foundConstraints.has(name)) missing.push(`constraint ${name}`);
+  }
+  if (missing.length) {
+    throw new Error(`public dump SQL is missing required objects: ${missing.join(", ")}`);
   }
 }
 
