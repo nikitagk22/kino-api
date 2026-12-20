@@ -14,7 +14,7 @@ describe("batch title direct resolver", () => {
     expect(query!.text).toContain("i.id = inp.raw_id::bigint");
     expect(query!.text).toContain("i.media_type = inp.media_type");
     expect(query!.text).toContain("inp.source = 'tmdb'");
-    expect(query!.text).toContain("i.tmdb_status <> 'failed'");
+    expect(query!.text).toContain("i.tmdb_status IN ('done', 'ignored')");
     expect(query!.text).not.toContain("mapping_status");
     expect(query!.text).toContain("SELECT DISTINCT ON (idx)");
     expect(query!.values).toEqual([0, "tmdb", "550", "movie"]);

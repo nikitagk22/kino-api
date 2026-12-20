@@ -14,7 +14,7 @@ import { readSharedCache, readSharedCacheAny, withSharedSingleflight, writeShare
 import { cachedEndpoint, getCachedEndpoint } from "../../../../lib/endpoint-cache";
 import { buildTitleSearchQuery } from "../../../../lib/title-search";
 import { buildDirectBatchQuery, directBatchId, isDirectBatchSource, type DirectBatchRow } from "../../../../lib/title-batch";
-import { countryFilterClause, createBoundedBooleanCache, minVotesClause, parseMinVotes, verifiedKinopoiskMappingClause } from "../../../../lib/title-filters";
+import { countryFilterClause, createBoundedBooleanCache, minVotesClause, parseMinVotes, verifiedKinopoiskMappingClause, visibleTmdbStatusClause } from "../../../../lib/title-filters";
 import { creditsKey, groupCredits, type TitleCreditRow } from "../../../../lib/credits";
 import { applyExternalCollectionIds, applyLocalCollectionIds, collectionCard, collectionPayloadMeta, resolveCollection, type CollectionCard, type CollectionPayload, type ExternalCollectionIds } from "../../../../lib/collections";
 import { TMDB_LISTS, buildTmdbCollectionPayload, mergeTmdbCard, resolveTmdbList, tmdbCollectionAlias, tmdbListCard, validDate as isValidCalendarDate, type TmdbCard, type TmdbCollectionPayload, type TmdbLocalOverlay } from "../../../../lib/tmdb-collections";
@@ -93,7 +93,7 @@ async function resolveTitle(source: IdentifierSource, rawId: string, requestedTy
     const result = await query<{ id: number; media_type: MediaType; imdb_id: string | null }>(
       `SELECT i.id,i.media_type,i.imdb_id FROM titles i
        WHERE ${identifierFields[directSource]}=$1${typeClause}${tvOnlyClause}${mappingClause}
-         AND i.tmdb_status <> 'failed'
+         AND ${visibleTmdbStatusClause("i")}
        ORDER BY i.popularity DESC NULLS LAST LIMIT 1`, values,
     );
     if (result.rows[0]) return result.rows[0];
@@ -121,7 +121,7 @@ async function resolveTitle(source: IdentifierSource, rawId: string, requestedTy
         const aliased = await query<{ id: number; media_type: MediaType; imdb_id: string | null }>(
           `SELECT i.id,i.media_type,i.imdb_id FROM titles i
            WHERE i.imdb_id=$1${aliasTypeClause}
-             AND i.tmdb_status <> 'failed'
+             AND ${visibleTmdbStatusClause("i")}
            ORDER BY i.popularity DESC NULLS LAST LIMIT 1`, aliasValues,
         );
         if (aliased.rows[0]) return aliased.rows[0];
@@ -145,7 +145,7 @@ async function resolveTitle(source: IdentifierSource, rawId: string, requestedTy
        FROM anime_mappings m
        JOIN titles i ON i.id = m.tmdb_id AND i.media_type = m.media_type
        WHERE ${mappingCol} = $1${mappingTypeClause}
-         AND i.tmdb_status <> 'failed'
+         AND ${visibleTmdbStatusClause("i")}
        ORDER BY i.popularity DESC NULLS LAST LIMIT 1`, mappingValues,
     );
     if (mappingResult.rows[0]) return mappingResult.rows[0];
@@ -415,7 +415,11 @@ async function getTitle(request: NextRequest, type: MediaType, tmdbId: number) {
   const pending = titleInFlight.get(cacheKey);
   if (pending) return (await pending).clone();
   const promise = (async () => {
-    const result = await queryPrepared<TitleRow>("title-by-tmdb", `SELECT ${titleColumns} FROM titles i WHERE i.id=$1 AND i.media_type=$2`, [tmdbId, type]);
+    const result = await queryPrepared<TitleRow>(
+      "title-by-tmdb",
+      `SELECT ${titleColumns} FROM titles i WHERE i.id=$1 AND i.media_type=$2 AND ${visibleTmdbStatusClause("i")}`,
+      [tmdbId, type],
+    );
     if (!result.rows[0]) return error(404, "NOT_FOUND", "Title not found");
     const response = await titleResponse(request, result.rows[0], locale);
     if (response.ok) {
@@ -2930,7 +2934,7 @@ async function batchTitles(request: NextRequest) {
     // tmdb_status='ignored'. They are still valid records for clients that
     // address the catalog by Kinopoisk id.
     `SELECT ${titleColumns} FROM titles i
-     WHERE (i.id,i.media_type) IN (${tuples.join(",")}) AND i.tmdb_status <> 'failed'`, values,
+     WHERE (i.id,i.media_type) IN (${tuples.join(",")}) AND ${visibleTmdbStatusClause("i")}`, values,
   );
   const resources = new Map<string, Record<string, unknown>>(
     result.rows.map((row) => [creditsKey(row.id, row.media_type), titleResource(row, new Set(), locale)]),

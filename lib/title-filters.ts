@@ -86,3 +86,8 @@ export function createBoundedBooleanCache(limit = 256): BoundedBooleanCache {
     },
   };
 }
+
+/** Publicly visible catalog rows: completed or legacy/ignored cards. */
+export function visibleTmdbStatusClause(alias = "i"): string {
+  return `${alias}.tmdb_status IN ('done', 'ignored')`;
+}

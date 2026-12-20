@@ -1,4 +1,4 @@
-import { verifiedKinopoiskMappingClause } from "./title-filters";
+import { verifiedKinopoiskMappingClause, visibleTmdbStatusClause } from "./title-filters";
 import type { MediaType } from "./types";
 
 export type DirectBatchSource = "tmdb" | "kinopoisk" | "imdb" | "shikimori" | "myanimelist" | "tvdb" | "tvmaze";
@@ -52,7 +52,7 @@ export function buildDirectBatchQuery(items: readonly DirectBatchItem[]): Direct
       JOIN titles i
         ON ${SOURCE_COLUMNS[source]} = ${idExpression}
        AND (inp.media_type IS NULL OR i.media_type = inp.media_type)${tvOnly}${mappingOnly}
-      WHERE inp.source = '${source}' AND i.tmdb_status <> 'failed'`;
+      WHERE inp.source = '${source}' AND ${visibleTmdbStatusClause("i")}`;
   });
 
   return {

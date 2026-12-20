@@ -533,7 +533,7 @@ describe("recommendation cache freshness", () => {
     await new Promise((resolve) => setTimeout(resolve, 25));
     const insert = dbMock.query.mock.calls.find(([sql]) => String(sql).includes("INSERT INTO recommendation_cache"));
     expect(insert).toBeDefined();
-    expect(String(insert![1][3])).toContain("777");
+    expect(String((insert![1] as unknown[])[3])).toContain("777");
   });
 
   it("rebuilds synchronously once stale cache exceeds the stale window", async () => {
@@ -543,5 +543,20 @@ describe("recommendation cache freshness", () => {
     const payload = await response.json();
     expect(payload.data[0].id.tmdb).toBe(777);
     expect(payload.data[0].recommendationScore).toBe(9);
+  });
+});
+
+describe("unified tmdb_status visibility filters", () => {
+  it("filters failed and pending cards out of direct title lookups", async () => {
+    dbMock.queryPrepared.mockImplementationOnce(async (_name: string, sql: string) => {
+      if (!String(sql).includes("i.tmdb_status IN ('done', 'ignored')")) {
+        return { rows: [titleRowFixture({ tmdb_status: "pending" })], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const response = await callGet("titles/by/tmdb/550?type=movie");
+    expect(response.status).toBe(404);
+    expect(String(dbMock.queryPrepared.mock.calls[0][1])).toContain("i.tmdb_status IN ('done', 'ignored')");
+    expect(cacheMock.write).not.toHaveBeenCalled();
   });
 });
