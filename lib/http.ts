@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { query } from "./db";
 import { hashToken } from "./auth";
@@ -39,6 +40,12 @@ export function error(status: number, code: ApiErrorCode, message: string, detai
   );
 }
 
+function constantTimeSecretEquals(left: string, right: string): boolean {
+  const leftHash = createHash("sha256").update(left).digest();
+  const rightHash = createHash("sha256").update(right).digest();
+  return timingSafeEqual(leftHash, rightHash);
+}
+
 export function isMasterApiKey(request: NextRequest): boolean {
   if (process.env.DISABLE_API_AUTH === "true") return true;
   const keys = (process.env.API_KEYS ?? "")
@@ -48,7 +55,12 @@ export function isMasterApiKey(request: NextRequest): boolean {
   const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
   const apiKey = request.headers.get("x-api-key");
   const candidate = token || apiKey;
-  return Boolean(candidate && keys.includes(candidate));
+  if (!candidate || keys.length === 0) return false;
+  let matched = false;
+  for (const key of keys) {
+    if (constantTimeSecretEquals(candidate, key)) matched = true;
+  }
+  return matched;
 }
 
 export async function authorize(request: NextRequest) {
