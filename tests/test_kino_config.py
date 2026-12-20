@@ -587,6 +587,22 @@ workers:
         if "IMDB_GRAPHQL_AUDIT_LIMIT" in audit_env:
             self.assertNotEqual(audit_env["IMDB_GRAPHQL_AUDIT_LIMIT"], "1")
 
+    def test_env_example_matches_catalog_sync_gap_default(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+
+        def read_value(path: Path, name: str) -> str:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith(f"{name}="):
+                    return line.split("=", 1)[1].strip()
+            self.fail(f"{name} not found in {path}")
+
+        example = read_value(root / ".env.example", "CATALOG_SYNC_MAX_GAP_HOURS")
+        defaults = read_value(root / "config" / "defaults.env", "CATALOG_SYNC_MAX_GAP_HOURS")
+        self.assertEqual(example, "24")
+        self.assertEqual(defaults, "24")
+        self.assertEqual(example, defaults)
+
     def test_load_into_env_uses_config(self) -> None:
         self.write(
             """
