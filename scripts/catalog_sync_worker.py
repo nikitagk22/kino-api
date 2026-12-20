@@ -1313,7 +1313,11 @@ async def release_advisory_lock(conn: asyncpg.Connection, name: str) -> None:
         LOG.exception("could not release catalog sync advisory lock %s", name)
 
 
-async def load_source_state(conn: asyncpg.Connection) -> tuple[str, int]:
+async def load_source_state(
+    conn: asyncpg.Connection,
+    *,
+    create: bool = True,
+) -> tuple[str | None, int]:
     try:
         row = await conn.fetchrow(
             "SELECT source_id::text AS source_id, last_export_seq "
@@ -1325,6 +1329,8 @@ async def load_source_state(conn: asyncpg.Connection) -> tuple[str, int]:
         raise RuntimeError("catalog_sync_state is missing; apply migration 123") from exc
     if row is not None:
         return str(row["source_id"]), int(row["last_export_seq"])
+    if not create:
+        return None, 0
     source_id = str(uuid.uuid4())
     await conn.execute(
         "INSERT INTO catalog_sync_state (singleton, source_id, last_export_seq) "
@@ -1431,7 +1437,6 @@ async def export_once(
     max_file_bytes: int = 0,
 ) -> dict[str, int]:
     files_dir = Path(export_dir) / "files"
-    files_dir.mkdir(parents=True, exist_ok=True)
     conn = await asyncpg.connect(source_dsn, command_timeout=180)
     totals = {"files": 0, "rows": 0, "batches": 0}
     locked = False
@@ -1444,7 +1449,38 @@ async def export_once(
         meta = await load_meta(conn, tables)
         order = topological_order(meta)
         migrations = [row["name"] for row in await conn.fetch("SELECT name FROM api_migrations ORDER BY name")]
+        max_rows = None if max_batches is None else max(0, batch_size * max_batches)
+        if max_batches is not None and max_rows <= 0:
+            return totals
+        if dry_run:
+            # Dry-run is strictly read-only: no state insert, no files, no
+            # manifest write.  Use the same snapshot query to report the
+            # pending prefix that a real export would process.
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                max_id = await read_export_max_id(conn, tables, max_rows)
+                counts = await conn.fetchrow(
+                    """
+                    SELECT count(*) FILTER (WHERE operation = 'delete') AS deletes,
+                           count(*) FILTER (WHERE operation = 'upsert') AS upserts
+                      FROM catalog_sync_outbox
+                     WHERE table_name = ANY($1::text[])
+                       AND id <= $2
+                    """,
+                    list(tables),
+                    max_id,
+                )
+                LOG.info(
+                    "[dry-run] prefix id<=%s deletes=%s upserts=%s",
+                    max_id,
+                    counts["deletes"],
+                    counts["upserts"],
+                )
+                return totals
+
+        files_dir.mkdir(parents=True, exist_ok=True)
         source_id, state_seq = await load_source_state(conn)
+        if not source_id:
+            raise RuntimeError("catalog_sync_state has no singleton row; re-run catalog export initialization")
 
         manifest = read_manifest(export_dir)
         legacy_manifest = any(
@@ -1468,9 +1504,6 @@ async def export_once(
         manifest["schema"] = schema
         manifest["schema_hash"] = schema_hash
 
-        max_rows = None if max_batches is None else max(0, batch_size * max_batches)
-        if max_batches is not None and max_rows <= 0:
-            return totals
         start_seq = max(state_seq, int(manifest.get("latest_seq") or 0))
         next_seq = start_seq
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1483,25 +1516,6 @@ async def export_once(
         # this read-only snapshot could not see rows changed during the export.
         async with conn.transaction(isolation="repeatable_read", readonly=True):
             max_id = await read_export_max_id(conn, tables, max_rows)
-            if dry_run:
-                counts = await conn.fetchrow(
-                    """
-                    SELECT count(*) FILTER (WHERE operation = 'delete') AS deletes,
-                           count(*) FILTER (WHERE operation = 'upsert') AS upserts
-                      FROM catalog_sync_outbox
-                     WHERE table_name = ANY($1::text[])
-                       AND id <= $2
-                    """,
-                    list(tables),
-                    max_id,
-                )
-                LOG.info(
-                    "[dry-run] prefix id<=%s deletes=%s upserts=%s",
-                    max_id,
-                    counts["deletes"],
-                    counts["upserts"],
-                )
-                return totals
 
             # Deletes first, children before parents.  This frees unique keys
             # before the upserts and makes a delete+recreate in the same prefix
@@ -1924,7 +1938,7 @@ async def import_once(
                     "applied history does not start at sequence 1; set CATALOG_SYNC_BASE_SEQ or re-seed"
                 )
 
-        if applied_rows:
+        if applied_rows and not dry_run:
             # A previous run may have applied the file but failed before the
             # sequence bump.  Re-run it before the fast path can return.
             await sync_sequences(target, tables)
@@ -2039,10 +2053,12 @@ async def import_once(
                 latest_seq,
             )
             last_fetch_at: float | None = None
+            checked_files = 0
             for entry in to_fetch:
                 name = str(entry.get("name") or "")
                 already_applied = name in applied
-                if not already_applied and max_files is not None and totals["files"] >= max_files:
+                processed = totals["files"] if not dry_run else checked_files
+                if not already_applied and max_files is not None and processed >= max_files:
                     break
                 if not FILE_NAME_RE.match(name):
                     raise RuntimeError(f"invalid catalog sync file name: {name!r}")
@@ -2060,12 +2076,15 @@ async def import_once(
                 digest = hashlib.sha256(raw).hexdigest()
                 if digest != entry.get("sha256"):
                     raise RuntimeError(f"catalog sync file checksum mismatch: {name}")
-                if dry_run:
-                    LOG.info("[dry-run] would process %s rows=%s applied=%s", name, entry.get("rows"), already_applied)
-                    break
-                if mirror_enabled:
-                    write_bytes_atomic(mirror_dir / name, raw)
                 if already_applied:
+                    if dry_run:
+                        LOG.info(
+                            "[dry-run] already applied %s seq=%s rows=%s",
+                            name, entry.get("export_seq"), entry.get("rows"),
+                        )
+                        continue
+                    if mirror_enabled:
+                        write_bytes_atomic(mirror_dir / name, raw)
                     LOG.info("mirrored already applied file %s", name)
                     continue
                 decompressed = gzip.decompress(raw)
@@ -2085,6 +2104,16 @@ async def import_once(
                     raise RuntimeError(
                         f"{name}: file schema differs from the target; re-seed the target"
                     )
+                if dry_run:
+                    LOG.info(
+                        "[dry-run] would apply %s seq=%s rows=%s",
+                        name, file_seq, entry.get("rows"),
+                    )
+                    last_seq = file_seq
+                    checked_files += 1
+                    continue
+                if mirror_enabled:
+                    write_bytes_atomic(mirror_dir / name, raw)
                 upserts = {table: data.get("upserts", []) for table, data in payload["tables"].items()}
                 deletes = {table: data.get("deletes", []) for table, data in payload["tables"].items()}
                 operations = await apply_batch(target, meta, order, upserts, deletes, excluded, policies)

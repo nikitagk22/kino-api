@@ -887,5 +887,254 @@ class GapDefaultsTests(unittest.TestCase):
             worker.validate_base_date(manifest, "2026-12-10T08:00:00Z", 4)
 
 
+class _Tx:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class _FakeConn:
+    def __init__(
+        self,
+        *,
+        columns=None,
+        primary_key=None,
+        migrations=None,
+        applied=None,
+        state=None,
+        outbox_max=0,
+        outbox_counts=(0, 0),
+        scratch_rows=None,
+    ):
+        self.columns = columns or [
+            ("id", "integer"),
+            ("media_type", "text"),
+            ("title_ru", "text"),
+        ]
+        self.primary_key = primary_key or ["id", "media_type"]
+        self.migrations = migrations or ["121_catalog_sync_stable_outbox.sql"]
+        self.applied = applied or []
+        self.state = state
+        self.outbox_max = outbox_max
+        self.outbox_counts = outbox_counts
+        self.scratch_rows = scratch_rows or []
+        self.fetch_calls = []
+        self.fetchrow_calls = []
+        self.fetchval_calls = []
+        self.execute_calls = []
+
+    def transaction(self, **kwargs):
+        return _Tx()
+
+    async def fetch(self, sql, *args):
+        self.fetch_calls.append((sql, args))
+        if "attidentity" in sql:
+            return [
+                {
+                    "table_name": "titles",
+                    "column_name": name,
+                    "data_type": data_type,
+                    "identity_kind": "",
+                    "generated_kind": "",
+                }
+                for name, data_type in self.columns
+            ]
+        if "i.indisprimary" in sql and "k.ord" in sql:
+            return [
+                {"table_name": "titles", "column_name": name, "ord": index + 1}
+                for index, name in enumerate(self.primary_key)
+            ]
+        if "con.contype = 'f'" in sql:
+            return []
+        if "SELECT name FROM api_migrations" in sql:
+            return [{"name": name} for name in self.migrations]
+        if "FROM catalog_sync_applied" in sql:
+            return list(self.applied)
+        if "SELECT area, rows FROM" in sql:
+            return list(self.scratch_rows)
+        return []
+
+    async def fetchrow(self, sql, *args):
+        self.fetchrow_calls.append((sql, args))
+        if "SELECT count(*) FILTER" in sql:
+            return {"deletes": self.outbox_counts[0], "upserts": self.outbox_counts[1]}
+        if "FROM catalog_sync_state WHERE singleton" in sql:
+            return self.state
+        return None
+
+    async def fetchval(self, sql, *args):
+        self.fetchval_calls.append((sql, args))
+        if "SELECT pg_try_advisory_lock" in sql:
+            return True
+        if "to_regclass('public.catalog_sync_applied')" in sql:
+            return "catalog_sync_applied"
+        if "COALESCE(max(id), 0)" in sql:
+            return self.outbox_max
+        if "information_schema.columns" in sql:
+            return None
+        if "pg_get_serial_sequence" in sql:
+            return None
+        return None
+
+    async def execute(self, sql, *args):
+        self.execute_calls.append((sql, args))
+        return "OK"
+
+    async def close(self):
+        return None
+
+
+class _FakeHttpSession:
+    def __init__(self, routes):
+        self.routes = routes
+        self.requests = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def get(self, url, *args, **kwargs):
+        self.requests.append(url)
+        for suffix, (status, body) in self.routes.items():
+            if url.endswith(suffix):
+                return _FakeResponse(status, body=body)
+        return _FakeResponse(404)
+
+
+def _meta_columns():
+    return [
+        {"name": "id", "data_type": "integer", "identity": False, "generated": False},
+        {"name": "media_type", "data_type": "text", "identity": False, "generated": False},
+        {"name": "title_ru", "data_type": "text", "identity": False, "generated": False},
+    ]
+
+
+def _manifest_fixture(base_seq=0, source_id="11111111-1111-1111-1111-111111111111", legacy=False):
+    meta = {"titles": meta_for(_meta_columns(), ["id", "media_type"])}
+    table_key = "items_minimal" if legacy else "titles"
+    migrations = ["120_catalog_sync_applied_source_date.sql"]
+    snapshot = worker.schema_snapshot(meta, migrations)
+    if legacy:
+        snapshot["tables"] = {
+            "items_minimal": snapshot["tables"].pop("titles")
+        }
+    schema_hash = worker.legacy_schema_digest(meta) if legacy else worker.schema_digest(meta)
+    files = []
+    payloads = {}
+    for seq in (1, 2):
+        previous = seq - 1
+        if base_seq == 1 and seq == 1:
+            pass
+        payload = {
+            "version": 1,
+            "generated_at": "2026-12-10T09:00:00+00:00",
+            "source_id": source_id,
+            "export_seq": seq,
+            "prev_seq": previous,
+            "schema_hash": schema_hash,
+            "tables": {
+                table_key: {
+                    "upserts": [
+                        {"id": seq, "media_type": "movie", "title_ru": f"Film {seq}"}
+                    ],
+                    "deletes": [],
+                }
+            },
+        }
+        raw = gzip.compress(json.dumps(payload).encode("utf-8"))
+        name = f"catalog-a-{seq}.json.gz"
+        payloads[name] = raw
+        files.append({
+            "name": name,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
+            "rows": 1,
+            "tables": {table_key: 1},
+            "created_at": f"2026-12-10T{8 + seq:02d}:00:00+00:00",
+            "source_id": source_id,
+            "export_seq": seq,
+            "prev_seq": previous,
+            "schema_hash": schema_hash,
+        })
+    manifest = {
+        "version": 1,
+        "generated_at": "2026-12-10T10:00:00+00:00",
+        "source_id": source_id,
+        "latest_seq": 2,
+        "min_seq": 1,
+        "schema": snapshot,
+        "schema_hash": schema_hash,
+        "files": files,
+    }
+    routes = {
+        "/manifest.json": (200, json.dumps(manifest).encode("utf-8")),
+    }
+    for name, raw in payloads.items():
+        routes[f"/files/{name}"] = (200, raw)
+    return meta, manifest, routes, payloads
+
+
+class DryRunTests(unittest.IsolatedAsyncioTestCase):
+    async def test_export_dry_run_is_read_only_and_creates_no_files(self) -> None:
+        conn = _FakeConn(outbox_max=12, outbox_counts=(2, 5))
+        async def connect(*args, **kwargs):
+            return conn
+        with tempfile.TemporaryDirectory() as tmp:
+            export_dir = Path(tmp) / "does-not-exist"
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True):
+                totals = await worker.export_once(
+                    "postgresql://example/test", str(export_dir), ("titles",),
+                    100, 30, True, None,
+                )
+            self.assertFalse(export_dir.exists())
+        self.assertEqual(totals, {"files": 0, "rows": 0, "batches": 0})
+        writes = [
+            sql for sql, _ in conn.execute_calls
+            if not sql.startswith("SELECT pg_advisory_unlock")
+        ]
+        self.assertEqual(writes, [])
+        self.assertFalse(any("catalog_sync_state" in sql for sql, _ in conn.fetchrow_calls))
+        self.assertTrue(any("SELECT count(*) FILTER" in sql for sql, _ in conn.fetchrow_calls))
+
+
+    async def test_import_dry_run_checks_all_files_without_writes(self) -> None:
+        meta, manifest, routes, _ = _manifest_fixture()
+        source_id = manifest["source_id"]
+        conn = _FakeConn(columns=[tuple(c) for c in [
+            ("id", "integer"), ("media_type", "text"), ("title_ru", "text"),
+        ]], migrations=["120_catalog_sync_applied_source_date.sql"])
+        session = _FakeHttpSession(routes)
+        async def connect(*args, **kwargs):
+            return conn
+        apply_calls = []
+        async def fake_apply(*args, **kwargs):
+            apply_calls.append(args)
+            return 1
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True), \
+                 mock.patch.object(worker.aiohttp, "ClientSession", lambda *a, **k: session, create=True), \
+                 mock.patch.object(worker, "apply_batch", fake_apply):
+                totals = await worker.import_once(
+                    "postgresql://example/test", "http://source.test", "",
+                    "2026-12-10T08:00:00Z", 24.0,
+                    ("titles",), {}, 5.0, True, None, False, str(Path(tmp) / "mirror"), 30, {},
+                    base_seq=0, base_source_id=source_id, fetch_interval=0.0,
+                )
+        self.assertEqual(totals, {"files": 0, "rows": 0})
+        self.assertEqual(apply_calls, [])
+        writes = [
+            sql for sql, _ in conn.execute_calls
+            if not sql.startswith("SELECT pg_advisory_unlock")
+        ]
+        self.assertEqual(writes, [])
+        fetched = [url for url in session.requests if "/files/" in url]
+        self.assertEqual(len(fetched), 2)
+        self.assertIn("catalog-a-1.json.gz", fetched[0])
+        self.assertIn("catalog-a-2.json.gz", fetched[1])
+
 if __name__ == "__main__":
     unittest.main()
