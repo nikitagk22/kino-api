@@ -651,6 +651,73 @@ def _real_env_value(name: str, extra: Mapping[str, Any] | None = None) -> bool:
     return _real_value(os.environ.get(name, ""))
 
 
+_COMMON_FINGERPRINT_ENV = frozenset({
+    "DB_HOST",
+    "DB_PORT",
+    "DB_USER",
+    "DB_PASSWORD",
+    "DB_NAME",
+    "DATABASE_URL",
+})
+
+
+def _env_keys_for_prefix(prefix: str) -> set[str]:
+    return {
+        env_name
+        for path, env_name in ENV_MAP.items()
+        if path == prefix or path.startswith(prefix + ".")
+    }
+
+
+def _job_fingerprint_env(
+    config: KinoConfig | None,
+    job: Mapping[str, Any],
+    overrides: Mapping[str, str],
+) -> dict[str, str]:
+    """Only settings relevant to one worker participate in its fingerprint.
+
+    Changing an unrelated YAML key (for example a Telegram token or another
+    worker's option) must not restart every running worker.
+    """
+
+    keys = set(_COMMON_FINGERPRINT_ENV)
+    for provider in job.get("requires") or ():
+        provider = str(provider)
+        keys.update(PROVIDER_KEY_ENV.get(provider, ()))
+        keys.update(_env_keys_for_prefix(f"providers.{provider}"))
+    source = job.get("source")
+    if source:
+        keys.update(_env_keys_for_prefix(f"sources.{source}"))
+    keys.update(str(name) for name in (job.get("options") or {}).values())
+    for field in (
+        "run_at_env",
+        "timezone_env",
+        "weekday_env",
+        "retry_env",
+        "interval_env",
+        "default_enabled_env",
+        "requires_env_true",
+    ):
+        value = job.get(field)
+        if value:
+            keys.add(str(value))
+    keys.update(str(name) for name in job.get("required_env") or ())
+    keys.update(str(name) for name in overrides.keys())
+
+    service_env = config.service_env() if config is not None else {}
+    relevant: dict[str, str] = {}
+    for key in sorted(keys):
+        if key in overrides:
+            value = overrides[key]
+        elif key in service_env:
+            value = service_env[key]
+        else:
+            value = os.environ.get(key)
+        if value is not None:
+            relevant[key] = str(value)
+    return relevant
+
+
 def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str, Any]:
     """Собрать состояние воркера для supervisor-а.
 
@@ -780,7 +847,7 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
             seconds = max(1, round(seconds / 60))
         _put(overrides, str(job["interval_env"]), seconds)
 
-    service_env = config.service_env() if config else {}
+    relevant_env = _job_fingerprint_env(config, job, overrides)
     fingerprint_source = json.dumps(
         {
             "job": name,
@@ -788,7 +855,7 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
             "requires_ok": requires_ok,
             "source_ok": source_ok,
             "overrides": overrides,
-            "service_env": service_env,
+            "env": relevant_env,
         },
         sort_keys=True,
         ensure_ascii=False,

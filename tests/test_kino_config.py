@@ -319,6 +319,51 @@ workers:
             self.assertFalse(missing_tmdb["enabled"])
             self.assertIn("tmdb key", missing_tmdb["reason"])
 
+    def test_worker_fingerprint_ignores_unrelated_config_keys(self) -> None:
+        base = """
+version: 1
+app:
+  public_url: https://one.example
+telegram:
+  bot_token: token-one
+providers:
+  tmdb:
+    api_key: tmdb-one
+  kinopoisk:
+    api_key: kp-one
+workers:
+  kp-audit-worker:
+    enabled: true
+    limit: 100
+  metadata-worker:
+    enabled: true
+"""
+        self.write(base)
+        config1 = load_config(self.path)
+        assert config1 is not None
+        kp1 = worker_state(config1, JOBS["kp-audit-worker"])["fingerprint"]
+        metadata1 = worker_state(config1, JOBS["metadata-worker"])["fingerprint"]
+
+        self.write(base.replace("https://one.example", "https://two.example")
+                      .replace("token-one", "token-two")
+                      .replace("tmdb-one", "tmdb-two"))
+        config2 = load_config(self.path)
+        assert config2 is not None
+        self.assertEqual(worker_state(config2, JOBS["kp-audit-worker"])["fingerprint"], kp1)
+        # metadata-worker depends on TMDB, so its fingerprint must change.
+        self.assertNotEqual(worker_state(config2, JOBS["metadata-worker"])["fingerprint"], metadata1)
+
+        self.write(base.replace("kp-one", "kp-two"))
+        config3 = load_config(self.path)
+        assert config3 is not None
+        self.assertNotEqual(worker_state(config3, JOBS["kp-audit-worker"])["fingerprint"], kp1)
+        self.assertEqual(worker_state(config3, JOBS["metadata-worker"])["fingerprint"], metadata1)
+
+        self.write(base.replace("limit: 100", "limit: 200"))
+        config4 = load_config(self.path)
+        assert config4 is not None
+        self.assertNotEqual(worker_state(config4, JOBS["kp-audit-worker"])["fingerprint"], kp1)
+
     def test_invalid_worker_type_is_reported(self) -> None:
         self.write(
             """
