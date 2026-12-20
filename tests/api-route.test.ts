@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
+import { encodeRecommendationCache } from "../lib/recommendation-cache";
 
 const dbMock = vi.hoisted(() => ({
   query: vi.fn(async (_sql: string, _values: unknown[] = []) => ({ rows: [] as unknown[], rowCount: 0 })),
@@ -488,5 +489,59 @@ describe("similar and recommendations partial links", () => {
     const payload = await response.json();
     expect(payload.data).toHaveLength(2);
     expect(payload.meta).toMatchObject({ count: 2, source: "tmdb" });
+  });
+});
+
+describe("recommendation cache freshness", () => {
+  function recommendationState(staleAgeSeconds: number) {
+    return {
+      target_updated_at: "2026-01-01T00:00:00.000Z",
+      cache_target_updated_at: "2025-12-31T00:00:00.000Z",
+      is_fresh: false,
+      is_not_expired: true,
+      stale_age_seconds: staleAgeSeconds,
+      payload: encodeRecommendationCache([{ id: 550, type: "movie", score: 5 }]),
+    };
+  }
+
+  function mockRecommendationDb(state: ReturnType<typeof recommendationState>) {
+    dbMock.query.mockImplementation(async (sql: string) => {
+      const text = String(sql);
+      if (text.includes("SELECT 1 AS exists FROM titles")) return { rows: [{ exists: 1 }], rowCount: 1 };
+      if (text.includes("FROM title_tmdb_links")) return { rows: [{ ids: [] }], rowCount: 1 };
+      if (text.includes("LEFT JOIN recommendation_cache")) return { rows: [state], rowCount: 1 };
+      if (text.includes("WHERE (i.id,i.media_type) IN") && text.includes("i.tmdb_status='done'")) {
+        return { rows: [titleRowFixture({ id: 550 })], rowCount: 1 };
+      }
+      if (text.includes("WITH target_people")) return { rows: [], rowCount: 0 };
+      if (text.includes("recommendation_features")) {
+        return { rows: [{ ...titleRowFixture({ id: 777, title_ru: "Новый" }), recommendation_score: 9 }], rowCount: 1 };
+      }
+      if (text.includes("INSERT INTO recommendation_cache")) return { rows: [], rowCount: 0 };
+      if (text.includes("recommendation_cache_valid=TRUE")) return { rows: [], rowCount: 0 };
+      return { rows: [], rowCount: 0 };
+    });
+  }
+
+  it("serves a mildly stale cache and refreshes it in the background", async () => {
+    mockRecommendationDb(recommendationState(10));
+    const response = await callGet("titles/movie/550/similar");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data[0].id.tmdb).toBe(550);
+    expect(payload.data[0].recommendationScore).toBe(5);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const insert = dbMock.query.mock.calls.find(([sql]) => String(sql).includes("INSERT INTO recommendation_cache"));
+    expect(insert).toBeDefined();
+    expect(String(insert![1][3])).toContain("777");
+  });
+
+  it("rebuilds synchronously once stale cache exceeds the stale window", async () => {
+    mockRecommendationDb(recommendationState(999_999));
+    const response = await callGet("titles/movie/550/recommendations");
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data[0].id.tmdb).toBe(777);
+    expect(payload.data[0].recommendationScore).toBe(9);
   });
 });

@@ -400,6 +400,7 @@ async function animeTitles(request: NextRequest) {
 }
 
 const titleInFlight = new Map<string, Promise<Response>>();
+const recommendationRefreshes = new Set<string>();
 const TITLE_CACHE_TTL_SECONDS = 21600;
 const DEGRADED_TITLE_CACHE_TTL_SECONDS = 60;
 
@@ -2596,6 +2597,26 @@ async function externalLinkPayload(
 }
 
 
+function recommendationMaxStaleSeconds(): number {
+  const parsed = Number(process.env.RECOMMENDATION_MAX_STALE_SECONDS ?? 3600);
+  return Number.isFinite(parsed) ? Math.min(7 * 86_400, Math.max(60, Math.round(parsed))) : 3600;
+}
+
+function scheduleRecommendationRefresh(key: string, task: () => Promise<unknown>) {
+  if (recommendationRefreshes.has(key)) return;
+  recommendationRefreshes.add(key);
+  const timer = setTimeout(() => {
+    void task()
+      .catch((cause) => {
+        console.warn("[recommendations] background refresh failed", cause);
+      })
+      .finally(() => {
+        recommendationRefreshes.delete(key);
+      });
+  }, 0);
+  timer.unref?.();
+}
+
 async function rankedTitles(
   type: MediaType,
   tmdbId: number,
@@ -2619,11 +2640,19 @@ async function rankedTitles(
       meta: { ...external.meta, count: Math.min(limit, external.data.length) },
     });
   }
-  const runScoring = async () => withSharedSingleflight(`recommendation:${algorithmVersion}:${type}:${tmdbId}:${localeKey(locale)}`, async () => {
-    const cached = await query<{ target_updated_at: string; cache_target_updated_at: string | null; is_fresh: boolean; is_not_expired: boolean; payload: unknown }>(
+  const runScoring = async (allowStale: boolean) => withSharedSingleflight(`recommendation:${algorithmVersion}:${type}:${tmdbId}:${localeKey(locale)}`, async () => {
+    const cached = await query<{
+      target_updated_at: string;
+      cache_target_updated_at: string | null;
+      is_fresh: boolean;
+      is_not_expired: boolean;
+      stale_age_seconds: number | string | null;
+      payload: unknown;
+    }>(
       `SELECT i.recommendation_updated_at AS target_updated_at, c.target_updated_at AS cache_target_updated_at,
               (c.expires_at > NOW()) AS is_not_expired,
               (c.expires_at > NOW() AND abs(extract(epoch from (c.target_updated_at - i.recommendation_updated_at))) < 2) AS is_fresh,
+              extract(epoch from (NOW() - i.recommendation_updated_at)) AS stale_age_seconds,
               c.payload
        FROM titles i
        LEFT JOIN recommendation_cache c
@@ -2631,18 +2660,30 @@ async function rankedTitles(
         AND c.algorithm_version=$3
        WHERE i.id=$1 AND i.media_type=$2 AND i.tmdb_status='done'`, [tmdbId, type, algorithmVersion],
     );
-    const cachedPayload = cached.rows[0]?.payload;
-    if (!force && cached.rows[0]?.is_fresh && cachedPayload) {
+    const state = cached.rows[0];
+    const cachedPayload = state?.payload;
+    if (!force && state?.is_fresh && cachedPayload) {
       const cachedResponse = await cachedRecommendationPayload(cachedPayload, locale);
       if (cachedResponse) return cachedResponse;
     }
-    // A stale result is better than making the first request wait for a full
-    // rebuild. The background precompute worker will refresh it asynchronously.
-    if (!force && cached.rows[0]?.is_not_expired && cachedPayload) {
-      const cachedResponse = await cachedRecommendationPayload(cachedPayload, locale);
-      if (cachedResponse) return cachedResponse;
+    if (allowStale && !force && state?.is_not_expired && cachedPayload) {
+      const staleAge = state.stale_age_seconds === null || state.stale_age_seconds === undefined
+        ? Number.POSITIVE_INFINITY
+        : Number(state.stale_age_seconds);
+      if (staleAge <= recommendationMaxStaleSeconds()) {
+        const cachedResponse = await cachedRecommendationPayload(cachedPayload, locale);
+        if (cachedResponse) {
+          // Serve the stale result immediately and rebuild it in the
+          // background instead of waiting for a full scoring run.
+          scheduleRecommendationRefresh(
+            `${type}:${tmdbId}:${localeKey(locale)}`,
+            () => runScoring(false),
+          );
+          return cachedResponse;
+        }
+      }
     }
-    const targetUpdatedAt = cached.rows[0]?.target_updated_at;
+    const targetUpdatedAt = state?.target_updated_at;
     if (!targetUpdatedAt) return { data: [], meta: { count: 0, scoring: RECOMMENDATION_SCORING, source: "local" } };
     await warmRecommendationPeople(tmdbId, type);
     const result = await query<TitleRow & { recommendation_score: number }>(
@@ -2682,7 +2723,9 @@ async function rankedTitles(
     );
     return responsePayload;
   });
-  const payload = force ? await runScoring() : await memoizeAsync(`titles:ranked:v4:${type}:${tmdbId}:${localeKey(locale)}`, 60_000, runScoring);
+  const payload = force
+    ? await runScoring(false)
+    : await memoizeAsync(`titles:ranked:v4:${type}:${tmdbId}:${localeKey(locale)}`, 60_000, () => runScoring(true));
   return json({
     data: payload.data.slice(0, limit),
     meta: { ...payload.meta, count: Math.min(limit, payload.data.length) },
