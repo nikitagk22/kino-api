@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cache_invalidation import invalidate_title_caches
 from provider_keys import kp_api_key
+from worker_requirements import missing_provider_requirement, missing_required_env
 from image_validation import clean_image_map, tmdb_image_url, valid_image_url
 from mapping_validation import kp_type_matches, normalize_title, title_similarity, titles_match, validate_kp_details
 from metadata_enrichment import people_from_payload, tmdb_external_tvdb_id, tmdb_extras_from_payload, tmdb_link_ids, tmdb_premieres, translation_for
@@ -365,6 +366,9 @@ async def discover_new_tmdb_titles(pool: asyncpg.Pool, session: aiohttp.ClientSe
 # ---------------- STEP 3: DISCOVER AND SYNC RECENT APBUGALL ADDITIONS ----------------
 
 async def sync_recent_apbugall_releases(pool: asyncpg.Pool, session: aiohttp.ClientSession, pages_to_scan: int = 40) -> int:
+    if not APBUGALL_TOKEN:
+        logger.info("🎥 [3/7] APBUGALL_TOKEN не задан; синхронизация Apbugall пропущена.")
+        return 0
     scan_started_at = datetime.now(timezone.utc)
     logger.info(f"🎥 [3/7] Обновление по последним страницам Apbugall (страницы 1-{pages_to_scan})...")
     headers = {"Authorization": f"Bearer {APBUGALL_TOKEN}", "Accept": "application/json"}
@@ -568,6 +572,9 @@ async def sync_full_apbugall_catalog(
     Records with a TMDB ID use that ID; KP-only records use a stable negative
     technical key and are enriched by the normal Kinopoisk stage.
     """
+    if not APBUGALL_TOKEN:
+        logger.info("📚 APBUGALL_TOKEN не задан; полный проход каталога Apbugall пропущен.")
+        return 0
     logger.info("📚 Полный проход каталога Apbugall%s...", f" (до {max_pages} страниц)" if max_pages else "")
     headers = {"Authorization": f"Bearer {APBUGALL_TOKEN}", "Accept": "application/json"}
     imported = 0
@@ -1443,6 +1450,8 @@ async def fetch_apbugall_by_tmdb(
     is_anime: bool,
     imdb_id: Optional[str],
 ) -> Optional[dict]:
+    if not APBUGALL_TOKEN:
+        return None
     headers = {"Authorization": f"Bearer {APBUGALL_TOKEN}", "Accept": "application/json"}
     tmdb_url = f"{APBUGALL_DETAILS_URL}/{tmdb_id}"
 
@@ -2215,6 +2224,9 @@ async def sync_new_introdb_timestamps(pool: asyncpg.Pool, session: aiohttp.Clien
     if not ENABLE_INTRODB_SYNC:
         logger.info("⏱ [5/7] Фоновая синхронизация IntroDB отключена (ENABLE_INTRODB_SYNC=false). Запросы идут только через Lazy Cache.")
         return 0
+    if not INTRODB_API_KEYS:
+        logger.info("⏱ [5/7] INTRODB_API_KEYS не заданы; синхронизация IntroDB пропущена.")
+        return 0
 
     logger.info("⏱ [5/7] Запрос таймингов пропуска заставок (IntroDB) для новых серий...")
 
@@ -2542,6 +2554,8 @@ async def fetch_shikimori_details(session: aiohttp.ClientSession, shikimori_id: 
 
 
 async def fetch_mal_search(session: aiohttp.ClientSession, query: str) -> Optional[list]:
+    if not MAL_CLIENT_ID:
+        return None
     url = f"{MAL_API_BASE}/v2/anime"
     headers = {
         "User-Agent": "MovieDBDailyUpdater/1.0",
@@ -2561,6 +2575,8 @@ async def fetch_mal_search(session: aiohttp.ClientSession, query: str) -> Option
 
 
 async def fetch_mal_details(session: aiohttp.ClientSession, mal_id: int) -> Optional[dict]:
+    if not MAL_CLIENT_ID:
+        return None
     url = f"{MAL_API_BASE}/v2/anime/{mal_id}"
     headers = {
         "User-Agent": "MovieDBDailyUpdater/1.0",
@@ -2612,6 +2628,8 @@ async def find_mal_id(
     item: Dict[str, Any],
     queries: List[str],
 ) -> Optional[int]:
+    if not MAL_CLIENT_ID:
+        return None
     candidates: List[Dict[str, Any]] = []
     shikimori_id = item.get("shikimori_id")
     if shikimori_id:
@@ -4188,14 +4206,38 @@ async def refresh_recent_release_ratings(pool: asyncpg.Pool, session: aiohttp.Cl
 
 # ---------------- MAIN RUNNER ----------------
 
+def missing_configuration(env: Optional[Dict[str, Any]] = None, job: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Return missing required settings using the shared worker job contract.
+
+    Only DB_PASSWORD and TMDB are required.  Kinopoisk, OMDb, Alloha,
+    IntroDB and MAL are optional integrations and are skipped when absent.
+    """
+    if env is None:
+        env = os.environ
+    if job is None:
+        from worker_jobs import JOBS
+
+        job = JOBS["daily-updater"]
+
+    def value_for(name: str):
+        if name == "DB_PASSWORD" and env is os.environ:
+            return DB_PASSWORD or os.environ.get(name)
+        if name == "TMDB_API_KEY" and env is os.environ:
+            return TMDB_API_KEY or os.environ.get(name)
+        return env.get(name)
+
+    missing: List[str] = []
+    for provider in job.get("requires") or ():
+        provider = str(provider)
+        issue = missing_provider_requirement(provider, value_for)
+        if issue:
+            missing.append(issue)
+    missing.extend(missing_required_env(job, value_for))
+    return missing
+
+
 def validate_configuration():
-    missing = [name for name, value in {
-        "DB_PASSWORD": DB_PASSWORD,
-        "TMDB_API_KEY": TMDB_API_KEY,
-        "APBUGALL_TOKEN": APBUGALL_TOKEN,
-        "INTRODB_API_KEY": INTRODB_API_KEY,
-        "MAL_CLIENT_ID": MAL_CLIENT_ID,
-    }.items() if not value]
+    missing = missing_configuration()
     if missing:
         raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
 

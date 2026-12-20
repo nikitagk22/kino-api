@@ -269,6 +269,56 @@ workers:
             state = worker_state(config, JOBS["kp-audit-worker"])
             self.assertTrue(state["enabled"], state)
 
+    def test_daily_updater_requires_only_core_providers(self) -> None:
+        self.write(
+            """
+version: 1
+providers:
+  tmdb:
+    enabled: true
+  kinopoisk:
+    enabled: false
+  omdb:
+    enabled: false
+  alloha:
+    enabled: false
+  anime:
+    enabled: true
+workers:
+  daily-updater:
+    enabled: true
+"""
+        )
+        config = load_config(self.path)
+        assert config is not None
+        with patch.dict(os.environ, {
+            "DB_PASSWORD": "db-secret",
+            "TMDB_API_KEY": "real-tmdb-key",
+            "KP_API_KEY": "",
+            "KP_API_KEYS": "",
+            "OMDB_API_KEY": "",
+            "APBUGALL_TOKEN": "",
+            "INTRODB_API_KEYS": "",
+            "MAL_CLIENT_ID": "",
+        }, clear=False):
+            state = worker_state(config, JOBS["daily-updater"])
+            self.assertTrue(state["enabled"], state)
+            self.assertEqual(state["reason"], "")
+        with patch.dict(os.environ, {
+            "DB_PASSWORD": "",
+            "TMDB_API_KEY": "real-tmdb-key",
+        }, clear=False):
+            missing_db = worker_state(config, JOBS["daily-updater"])
+            self.assertFalse(missing_db["enabled"])
+            self.assertIn("DB_PASSWORD", missing_db["reason"])
+        with patch.dict(os.environ, {
+            "DB_PASSWORD": "db-secret",
+            "TMDB_API_KEY": "",
+        }, clear=False):
+            missing_tmdb = worker_state(config, JOBS["daily-updater"])
+            self.assertFalse(missing_tmdb["enabled"])
+            self.assertIn("tmdb key", missing_tmdb["reason"])
+
     def test_invalid_worker_type_is_reported(self) -> None:
         self.write(
             """

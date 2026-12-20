@@ -19,7 +19,10 @@ JOBS: dict[str, dict[str, Any]] = {
         "timezone_env": "UPDATER_TIMEZONE",
         "retry_env": "UPDATER_RETRY_MINUTES",
         "default_enabled_env": "ENABLE_DAILY_UPDATER",
-        "requires": ["tmdb", "kinopoisk", "omdb", "alloha"],
+        # Core requirements must match daily_updater.validate_configuration.
+        # KP/OMDb/Alloha/IntroDB/MAL are optional and skipped gracefully.
+        "requires": ["tmdb"],
+        "required_env": ["DB_PASSWORD"],
         "options": {},
     },
     "catalog-stats": {

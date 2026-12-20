@@ -35,6 +35,13 @@ try:  # PyYAML ставится в образы воркеров; на хост�
 except ImportError:  # pragma: no cover - проверяется в тестах без зависимости
     yaml = None
 
+from worker_requirements import (  # noqa: E402
+    PROVIDER_KEY_ENV,
+    is_real_value as _real_value,
+    missing_provider_requirement,
+    missing_required_env,
+)
+
 
 CONFIG_VERSION = 1
 DEFAULT_CONFIG_PATHS = (
@@ -48,13 +55,6 @@ DEFAULT_ENV_PATHS = (
     "/etc/kino/defaults.env",
 )
 SECRET_HINTS = ("password", "token", "secret", "api_key", "apikey", "key", "cookie")
-PROVIDER_KEY_ENV: dict[str, tuple[str, ...]] = {
-    "tmdb": ("TMDB_API_KEY",),
-    "kinopoisk": ("KP_API_KEY", "KP_API_KEYS"),
-    "omdb": ("OMDB_API_KEY",),
-    "alloha": ("APBUGALL_TOKEN",),
-    "introdb": ("INTRODB_API_KEYS",),
-}
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
@@ -645,16 +645,6 @@ def _as_bool(value: Any, default: bool) -> bool:
     return default
 
 
-def _real_value(value: Any) -> bool:
-    text = str(value).strip() if value is not None else ""
-    if not text:
-        return False
-    lowered = text.lower()
-    if "replace-with" in lowered or "change-me" in lowered or lowered.startswith("your_"):
-        return False
-    return True
-
-
 def _real_env_value(name: str, extra: Mapping[str, Any] | None = None) -> bool:
     if extra is not None and name in extra:
         return _real_value(extra.get(name))
@@ -698,9 +688,6 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
             return service_env.get(name)
         return os.environ.get(name)
 
-    def has_real_env(name: str) -> bool:
-        return _real_value(effective_env(name))
-
     requires = tuple(job.get("requires") or ())
     requires_ok = True
     missing: list[str] = []
@@ -710,15 +697,14 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
             requires_ok = False
             missing.append(provider)
             continue
-        key_names = PROVIDER_KEY_ENV.get(provider, ())
-        if key_names and not any(has_real_env(key) for key in key_names):
+        provider_missing = missing_provider_requirement(provider, effective_env)
+        if provider_missing:
             requires_ok = False
-            missing.append(f"{provider} key ({' / '.join(key_names)})")
-    for required_name in job.get("required_env") or ():
-        required_name = str(required_name)
-        if not has_real_env(required_name):
-            requires_ok = False
-            missing.append(f"env {required_name}")
+            missing.append(provider_missing)
+    required_missing = missing_required_env(job, effective_env)
+    if required_missing:
+        requires_ok = False
+        missing.extend(required_missing)
 
     source_ok = True
     source_reason = ""
