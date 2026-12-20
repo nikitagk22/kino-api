@@ -1,0 +1,184 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { NextRequest } from "next/server";
+
+const dbMock = vi.hoisted(() => ({
+  query: vi.fn(async (_sql: string, _values: unknown[] = []) => ({ rows: [] as unknown[], rowCount: 0 })),
+  queryPrepared: vi.fn(async (_name: string, _sql: string, _values: unknown[] = []) => ({ rows: [] as unknown[], rowCount: 0 })),
+  withClient: vi.fn(),
+  poolStats: vi.fn(),
+  closePool: vi.fn(),
+}));
+
+const cacheMock = vi.hoisted(() => {
+  type Entry = { payload: unknown; expiresAt: number; ttl: number };
+  const store = new Map<string, Entry>();
+  return {
+    store,
+    read: vi.fn(async <T>(key: string, namespace: string): Promise<T | null> => {
+      const entry = store.get(`${namespace}:${key}`);
+      if (!entry || entry.expiresAt <= Date.now()) return null;
+      return entry.payload as T;
+    }),
+    readAny: vi.fn(async <T>(key: string, namespace: string): Promise<T | null> => {
+      const entry = store.get(`${namespace}:${key}`);
+      return entry ? entry.payload as T : null;
+    }),
+    readEntry: vi.fn(async <T>(key: string, namespace: string) => {
+      const entry = store.get(`${namespace}:${key}`);
+      if (!entry) return null;
+      return { payload: entry.payload as T, expiresAt: new Date(entry.expiresAt), stale: entry.expiresAt <= Date.now() };
+    }),
+    write: vi.fn(async (key: string, namespace: string, payload: unknown, ttlSeconds: number) => {
+      store.set(`${namespace}:${key}`, { payload, ttl: ttlSeconds, expiresAt: Date.now() + ttlSeconds * 1000 });
+    }),
+    singleflight: vi.fn(async <T>(_key: string, loader: () => Promise<T>) => loader()),
+  };
+});
+
+const rateLimitMock = vi.hoisted(() => ({
+  checkIpRateLimit: vi.fn(async () => ({ allowed: true, limit: 8, remaining: 7, retryAfter: 0, banned: false })),
+}));
+
+const lazyMock = vi.hoisted(() => ({
+  enrichTitleImages: vi.fn(async (row: unknown) => row),
+  enrichTitleOmdb: vi.fn(async (row: unknown) => row),
+  getOrFetchSkipMarkers: vi.fn(),
+  getSeasonSkipMarkers: vi.fn(),
+  parseSkipProviders: vi.fn(() => ({ mode: "auto", providers: [] })),
+  resolveSkipEpisode: vi.fn(async (_tmdbId: number, season: number, episode: number) => ({ season, episode, virtual: false })),
+  acquireDistributedQuota: vi.fn(async () => true),
+  lazyCacheEnabled: vi.fn(() => false),
+}));
+
+const providerMock = vi.hoisted(() => {
+  class ProviderRequestError extends Error {
+    constructor(
+      public readonly provider: string,
+      message: string,
+      public readonly status = 0,
+      public readonly retryAfterMs: number | null = null,
+    ) {
+      super(message);
+      this.name = "ProviderRequestError";
+    }
+  }
+  return {
+    ProviderRequestError,
+    providerRequest: vi.fn(async () => ({ status: 200, ok: true, headers: new Headers(), body: "{}" })),
+  };
+});
+
+vi.mock("../lib/db", () => dbMock);
+vi.mock("../lib/database-sync", () => ({
+  applySync: vi.fn(),
+  syncAuthorized: vi.fn(() => true),
+  syncManifest: vi.fn(),
+  syncSchema: vi.fn(),
+}));
+vi.mock("../lib/http", async () => {
+  const actual = await vi.importActual<typeof import("../lib/http")>("../lib/http");
+  return { ...actual, authorize: vi.fn(async () => true) };
+});
+vi.mock("../lib/rate-limit", () => rateLimitMock);
+vi.mock("../lib/memoize", () => ({
+  memoizeAsync: vi.fn(async <T>(_key: string, _ttl: number, loader: () => Promise<T>) => loader()),
+}));
+vi.mock("../lib/lazy-cache", () => lazyMock);
+vi.mock("../lib/shared-cache", async () => {
+  const actual = await vi.importActual<typeof import("../lib/shared-cache")>("../lib/shared-cache");
+  return {
+    ...actual,
+    readSharedCache: cacheMock.read,
+    readSharedCacheAny: cacheMock.readAny,
+    readSharedCacheEntry: cacheMock.readEntry,
+    writeSharedCache: cacheMock.write,
+    withSharedSingleflight: cacheMock.singleflight,
+  };
+});
+vi.mock("../lib/provider-http", () => providerMock);
+
+const route = await import("../app/api/v1/[...path]/route");
+const { GET } = route;
+
+function request(path: string, init: RequestInit = {}) {
+  return new NextRequest(`http://localhost/api/v1/${path}`, {
+    ...init,
+    headers: { authorization: "Bearer test-master-key", ...(init.headers ?? {}) },
+  });
+}
+
+async function callGet(path: string, init: RequestInit = {}) {
+  const url = new URL(`http://localhost/api/v1/${path}`);
+  const requestPath = url.pathname.replace(/^\/api\/v1\/?/, "").split("/").filter(Boolean);
+  return GET(request(`${requestPath.join("/")}${url.search}`, init), { params: Promise.resolve({ path: requestPath }) });
+}
+
+beforeEach(() => {
+  process.env.API_KEYS = "test-master-key";
+  cacheMock.store.clear();
+  dbMock.query.mockReset();
+  dbMock.query.mockResolvedValue({ rows: [], rowCount: 0 });
+  dbMock.queryPrepared.mockReset();
+  dbMock.queryPrepared.mockResolvedValue({ rows: [], rowCount: 0 });
+  lazyMock.enrichTitleImages.mockClear();
+  lazyMock.enrichTitleImages.mockImplementation(async (row: unknown) => row);
+  lazyMock.enrichTitleOmdb.mockClear();
+  lazyMock.enrichTitleOmdb.mockImplementation(async (row: unknown) => row);
+  lazyMock.acquireDistributedQuota.mockClear();
+  lazyMock.acquireDistributedQuota.mockResolvedValue(true);
+  cacheMock.write.mockClear();
+  providerMock.providerRequest.mockReset();
+  providerMock.providerRequest.mockResolvedValue({ status: 200, ok: true, headers: new Headers(), body: "{}" });
+});
+
+describe("changes cursor precision", () => {
+  it("preserves microsecond timestamps through the cursor", () => {
+    const cursor = route.encodeCursor({
+      updatedAt: "2026-01-01T10:00:00.123456Z",
+      id: 550,
+      type: "movie",
+    });
+    expect(route.decodeCursor(cursor)).toEqual({
+      updatedAt: "2026-01-01T10:00:00.123456Z",
+      id: 550,
+      type: "movie",
+    });
+    expect(route.isValidIsoTimestamp("2026-01-01T10:00:00.123456+03:00")).toBe(true);
+    expect(route.isValidIsoTimestamp("2026-02-31T10:00:00Z")).toBe(false);
+    expect(route.isValidIsoTimestamp("not-a-date")).toBe(false);
+  });
+
+  it("returns microsecond updated_at values and feeds the exact cursor back to SQL", async () => {
+    const rows = [
+      { id: 10, media_type: "movie", updated_at: "2026-01-01T10:00:00.000100Z", kp_id: 1 },
+      { id: 11, media_type: "movie", updated_at: "2026-01-01T10:00:00.000200Z", kp_id: 2 },
+      { id: 12, media_type: "movie", updated_at: "2026-01-01T10:00:00.000300Z", kp_id: 3 },
+    ];
+    dbMock.query.mockResolvedValueOnce({ rows, rowCount: rows.length });
+    const first = await callGet("changes?limit=2");
+    expect(first.status).toBe(200);
+    const payload = await first.json();
+    expect(payload.data[1].updatedAt).toBe("2026-01-01T10:00:00.000200Z");
+    const sql = String(dbMock.query.mock.calls[0][0]);
+    expect(sql).toContain("to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')");
+    expect(payload.meta.nextCursor).toBeTruthy();
+    expect(route.decodeCursor(payload.meta.nextCursor)).toEqual({
+      updatedAt: "2026-01-01T10:00:00.000200Z",
+      id: 11,
+      type: "movie",
+    });
+
+    dbMock.query.mockResolvedValueOnce({ rows: [rows[2]], rowCount: 1 });
+    const second = await callGet(`changes?limit=2&cursor=${encodeURIComponent(payload.meta.nextCursor)}`);
+    expect(second.status).toBe(200);
+    expect(dbMock.query.mock.calls[1][1]?.[0]).toBe("2026-01-01T10:00:00.000200Z");
+  });
+
+  it("accepts microsecond since and rejects invalid calendar dates", async () => {
+    const ok = await callGet("changes?since=2026-01-01T10:00:00.123456Z");
+    expect(ok.status).toBe(200);
+    expect(dbMock.query.mock.calls[0][1]?.[0]).toBe("2026-01-01T10:00:00.123456Z");
+    const bad = await callGet("changes?since=2026-02-31T10:00:00Z");
+    expect(bad.status).toBe(400);
+  });
+});

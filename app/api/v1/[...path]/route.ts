@@ -178,18 +178,42 @@ function validDate(value: string | null) {
   return Number.isNaN(parsed.getTime()) ? null : value;
 }
 
-function encodeCursor(value: unknown) {
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:[Zz]|[+-](\d{2}):?(\d{2}))$/;
+
+/** Validate an ISO-8601 timestamp with real calendar components (no JS Date rollover). */
+export function isValidIsoTimestamp(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const match = ISO_TIMESTAMP_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return false;
+  if (match[8] !== undefined) {
+    const offsetHour = Number(match[8]);
+    const offsetMinute = Number(match[9]);
+    if (offsetHour > 14 || offsetMinute > 59 || (offsetHour === 14 && offsetMinute > 0)) return false;
+  }
+  return true;
+}
+
+export function encodeCursor(value: unknown) {
   return Buffer.from(JSON.stringify(value)).toString("base64url");
 }
 
-function decodeCursor(value: string | null): { updatedAt: string; id: number; type: MediaType } | null {
+export function decodeCursor(value: string | null): { updatedAt: string; id: number; type: MediaType } | null {
   if (!value) return null;
   try {
     const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as Record<string, unknown>;
     const parsedId = id(String(parsed.id ?? ""));
     const type = mediaType(String(parsed.type ?? ""));
     const updatedAt = String(parsed.updatedAt ?? "");
-    if (!parsedId || !type || Number.isNaN(Date.parse(updatedAt))) return null;
+    if (!parsedId || !type || !isValidIsoTimestamp(updatedAt)) return null;
     return { updatedAt, id: parsedId, type };
   } catch { return null; }
 }
@@ -2351,7 +2375,7 @@ async function changes(request: NextRequest) {
   const cursor = decodeCursor(cursorValue);
   if (cursorValue && !cursor) return error(400, "INVALID_REQUEST", "Invalid cursor");
   const since = request.nextUrl.searchParams.get("since");
-  if (!cursor && since && Number.isNaN(Date.parse(since))) return error(400, "INVALID_REQUEST", "since must be an ISO date-time");
+  if (!cursor && since && !isValidIsoTimestamp(since)) return error(400, "INVALID_REQUEST", "since must be an ISO date-time");
   const start = cursor?.updatedAt ?? since ?? new Date(Date.now() - 86400_000).toISOString();
   const typeValue = request.nextUrl.searchParams.get("type");
   const type = typeValue ? mediaType(typeValue) : null;
@@ -2360,7 +2384,10 @@ async function changes(request: NextRequest) {
   const cursorType = cursor?.type ?? "movie";
   const typeClause = type ? " AND media_type=$5" : "";
   const result = await query<{ id: number; media_type: MediaType; updated_at: string; kp_id: number | null }>(
-    `SELECT id,media_type,updated_at,kp_id FROM titles
+    `SELECT id,media_type,
+            to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at,
+            kp_id
+     FROM titles
      WHERE tmdb_status='done' AND (updated_at,id,media_type) > ($1::timestamptz,$2,$3)${typeClause}
      ORDER BY updated_at ASC,id ASC,media_type ASC LIMIT $4`, type ? [start, cursorId, cursorType, limit + 1, type] : [start, cursorId, cursorType, limit + 1],
   );
