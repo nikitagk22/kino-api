@@ -184,6 +184,8 @@ describe("atomic backup publishing", () => {
     expect(shouldAttemptMaintenance({ scheduled: true, status: "failed" })).toBe(false);
     expect(shouldAttemptMaintenance({ scheduled: true, status: "running" })).toBe(true);
     expect(shouldAttemptMaintenance({ scheduled: true, status: null })).toBe(true);
+    expect(shouldAttemptMaintenance({ scheduled: true, status: null, attempts: 2, maxAttempts: 3 })).toBe(true);
+    expect(shouldAttemptMaintenance({ scheduled: true, status: null, attempts: 3, maxAttempts: 3 })).toBe(false);
   });
 
   it("validates run time and timestamp files are not left behind", async () => {

@@ -383,9 +383,12 @@ export async function runCleanup(client, cacheOptions = {}) {
   return cleanupExpiredCaches(client, cacheOptions);
 }
 
-export function shouldAttemptMaintenance({ scheduled, status }) {
+export const MAX_DAILY_MAINTENANCE_ATTEMPTS = 3;
+
+export function shouldAttemptMaintenance({ scheduled, status, attempts = 0, maxAttempts = MAX_DAILY_MAINTENANCE_ATTEMPTS }) {
   if (!scheduled) return false;
-  return status !== "succeeded" && status !== "failed";
+  if (status === "succeeded" || status === "failed") return false;
+  return attempts < maxAttempts;
 }
 
 export async function runMaintenance(runDate, settings = getMaintenanceSettings()) {
@@ -464,6 +467,7 @@ export async function daemon(settings = getMaintenanceSettings(), { sleep = (ms)
     enabled: settings.enabled,
   }));
   const loggedFailureDates = new Set();
+  const attemptsByDate = new Map();
   while (true) {
     try {
       await exportMetrics(settings.metricsPath);
@@ -485,7 +489,9 @@ export async function daemon(settings = getMaintenanceSettings(), { sleep = (ms)
       } catch (err) {
         console.warn("[maintenance] failed to read job status", err?.message);
       }
-      if (shouldAttemptMaintenance({ scheduled, status })) {
+      const attempts = attemptsByDate.get(clock.date) ?? 0;
+      if (shouldAttemptMaintenance({ scheduled, status, attempts })) {
+        attemptsByDate.set(clock.date, attempts + 1);
         try {
           await runMaintenance(clock.date, settings);
         } catch (cause) {
@@ -494,6 +500,14 @@ export async function daemon(settings = getMaintenanceSettings(), { sleep = (ms)
       } else if (status === "failed" && !loggedFailureDates.has(clock.date)) {
         loggedFailureDates.add(clock.date);
         console.warn(JSON.stringify({ event: "maintenance_skipped", reason: "already_failed_today", runDate: clock.date }));
+      } else if (
+        scheduled
+        && status !== "failed"
+        && !loggedFailureDates.has(clock.date)
+        && !shouldAttemptMaintenance({ scheduled, status, attempts })
+      ) {
+        loggedFailureDates.add(clock.date);
+        console.warn(JSON.stringify({ event: "maintenance_skipped", reason: "retry_limit_reached", runDate: clock.date }));
       }
     }
     await sleep(60_000);
