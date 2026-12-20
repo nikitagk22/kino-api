@@ -51,16 +51,11 @@ export function isMasterApiKey(request: NextRequest): boolean {
   return Boolean(candidate && keys.includes(candidate));
 }
 
-const authCache = new Map<string, { ok: boolean; expiresAt: number }>();
-
 export async function authorize(request: NextRequest) {
   if (isMasterApiKey(request)) return true;
   const candidate = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") || request.headers.get("x-api-key");
   if (!candidate) return false;
   if (!candidate.startsWith("kino_live_")) return false;
-  const tokenHash = hashToken(candidate);
-  const cached = authCache.get(tokenHash);
-  if (cached && cached.expiresAt > Date.now()) return cached.ok;
   const result = await query<{ id: number }>(
     `WITH candidate AS MATERIALIZED (
        SELECT k.id,k.last_used_at FROM user_api_keys k JOIN users u ON k.user_id=u.id
@@ -69,18 +64,9 @@ export async function authorize(request: NextRequest) {
        UPDATE user_api_keys k SET last_used_at=NOW() FROM candidate c
        WHERE k.id=c.id AND (c.last_used_at IS NULL OR c.last_used_at < NOW()-INTERVAL '5 minutes')
        RETURNING k.id
-     ) SELECT id FROM candidate LIMIT 1`, [tokenHash],
+     ) SELECT id FROM candidate LIMIT 1`, [hashToken(candidate)],
   );
-  const ok = Boolean(result.rows[0]);
-  authCache.set(tokenHash, { ok, expiresAt: Date.now() + 30_000 });
-  if (authCache.size > 2_000) {
-    const now = Date.now();
-    for (const [key, value] of authCache) {
-      if (value.expiresAt <= now) authCache.delete(key);
-    }
-    if (authCache.size > 2_000) authCache.clear();
-  }
-  return ok;
+  return Boolean(result.rows[0]);
 }
 
 export function integer(value: string | null, fallback: number, min: number, max: number) {
