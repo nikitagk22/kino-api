@@ -144,6 +144,7 @@ function compactCard(item: Obj, options: {
     title: compactTitle(item.title),
     release,
     ...(options.genres ? { genres: item.genres ?? [] } : {}),
+    countries: item.countries ?? [],
     ...(options.ratings === false ? {} : { ratings: compactRatings(item.ratings, "primary") }),
     ...(options.poster === false ? {} : { images: compactImages(item.images, "poster") }),
     ...(options.recommendationScore && item.recommendationScore !== undefined

@@ -3184,7 +3184,7 @@ async function tmdbList(request: NextRequest, alias: string) {
   const language = locale.language === "en" ? "en-US" : "ru-RU";
   const cacheKey = `list:${resolved.alias}:${language}:${page}`;
   try {
-    const result = await getCachedEndpoint<TmdbCollectionPayload>(
+    const result = await getCachedEndpoint<TmdbCollectionPayload | null>(
       cacheKey,
       TMDB_COLLECTION_CACHE_NAMESPACE,
       tmdbCacheTtlSeconds(),

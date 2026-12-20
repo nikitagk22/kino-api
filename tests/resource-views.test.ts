@@ -61,6 +61,7 @@ describe("compact views", () => {
     expect(result.meta.view).toBe("compact");
     expect(result.data[0].title).toEqual(title.title);
     expect(result.data[0].genres).toEqual(["фантастика"]);
+    expect(result.data[0].countries).toEqual(["США"]);
     expect(result.data[0].images).toEqual({ poster: title.images.posterW342 });
     expect(result.data[0].ratings.primary).toEqual(title.ratings.primary);
     expect(result.data[0].description).toBeUndefined();

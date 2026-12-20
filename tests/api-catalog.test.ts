@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import packageJson from "../package.json";
 import { GET } from "../app/openapi.json/route";
 import { endpoints, localizedEndpointIds } from "../lib/api-catalog";
 
@@ -56,6 +57,21 @@ describe("API catalog and OpenAPI", () => {
         .sort();
       expect(parameters, endpoint.path).toEqual(placeholders);
     }
+  });
+
+  it("publishes the package version and boolean parameter schemas", async () => {
+    const document = await GET().json();
+    expect(document.info.version).toBe(packageJson.version);
+    const seasonMarkers = document.paths["/api/v1/tv/by/{source}/{id}/seasons/{season}/skip-markers"].get;
+    const refresh = seasonMarkers.parameters.find((parameter: { name: string }) => parameter.name === "refresh");
+    expect(refresh.schema).toEqual({ type: "boolean" });
+    expect(refresh.example).toBe(false);
+    const search = document.paths["/api/v1/titles/search"].get;
+    const exact = search.parameters.find((parameter: { name: string }) => parameter.name === "exact");
+    expect(exact.schema).toEqual({ type: "boolean" });
+    const people = document.paths["/api/v1/people/by/{source}/{id}"].get;
+    const peopleRefresh = people.parameters.find((parameter: { name: string }) => parameter.name === "refresh");
+    expect(peopleRefresh.schema).toEqual({ type: "boolean" });
   });
 
   it("publishes both supported API-key authentication schemes", async () => {
@@ -284,6 +300,7 @@ describe("API catalog and OpenAPI", () => {
     expect(compactList.data[0]).not.toHaveProperty("images.stills");
     expect(compactList.data[0].images.stills).toBeUndefined();
     expect(compactList.data[0].ratings.primary).toBeTruthy();
+    expect(compactList.data[0].countries).toEqual(responseExample(list).data[0].countries);
 
     const seasons = document.paths["/api/v1/tv/by/{source}/{id}/seasons"].get;
     const compactSeason = compactExample(seasons).data[0];
