@@ -341,7 +341,27 @@ volumes:
   - ./catalog-sync-exports:/srv/catalog-sync:ro
 ```
 
-На источнике этот mount не добавляйте. Если нужно отдать файлы статикой внутри доверенной сети, используйте отдельный allowlist/deny в nginx и не публикуйте `/downloads/catalog/updates/` наружу.
+На источнике этот mount не добавляйте. Если нужно отдать файлы статикой внутри доверенной сети, добавьте в оба location `/downloads/catalog/updates/...` явный allowlist и запрет остальных, например:
+
+```nginx
+location = /downloads/catalog/updates/manifest.json {
+  allow 10.0.0.0/8;
+  allow 172.16.0.0/12;
+  allow 192.168.0.0/16;
+  deny all;
+  # ... остальные директивы location ...
+}
+
+location ^~ /downloads/catalog/updates/files/ {
+  allow 10.0.0.0/8;
+  allow 172.16.0.0/12;
+  allow 192.168.0.0/16;
+  deny all;
+  # ... остальные директивы location ...
+}
+```
+
+Не публикуйте `/downloads/catalog/updates/` наружу на источнике: полный набор изменений доступен через keyed API `/api/v1/catalog-sync/`.
 
 ### Целевой узел: публичное зеркало без ключа
 
