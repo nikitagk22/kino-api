@@ -53,8 +53,33 @@ function normalizeKey(value: string): string {
   return value.trim().toLocaleLowerCase("ru").replace(/ё/g, "е").replace(/\s+/g, " ");
 }
 
+const KNOWN_GENRE_KEYS = new Set(Object.keys(GENRE_EN).map(normalizeKey));
+
+/** True only for genres present in the supported localization dictionary. */
+export function isKnownGenre(value: string): boolean {
+  const key = normalizeKey(value);
+  if (!key) return false;
+  return KNOWN_GENRE_KEYS.has(key) || GENRE_RU_LOOKUP.has(key);
+}
+
 export function hasCyrillic(value: string | null | undefined): boolean {
   return Boolean(value && CYRILLIC_RE.test(value));
+}
+
+function localeBase(value: string): string | null {
+  const base = value.trim().toLocaleLowerCase().split(/[-_]/)[0];
+  return base === "ru" || base === "en" ? base : null;
+}
+
+/**
+ * Collapse an arbitrary client locale to the small supported cache-key space.
+ * Only ru/en (and the implicit multi-language mode via null) affect output.
+ */
+export function normalizeLocale(locale: RequestLocale | null): RequestLocale | null {
+  if (!locale) return null;
+  const language: Locale = locale.language === "ru" ? "ru" : "en";
+  const requested = localeBase(locale.requested) ?? language;
+  return { requested, language };
 }
 
 export function parseAcceptLanguage(
@@ -63,9 +88,11 @@ export function parseAcceptLanguage(
 ): RequestLocale | null {
   const explicit = override?.trim().toLocaleLowerCase();
   if (explicit) {
-    if (explicit.startsWith("ru")) return { requested: "ru", language: "ru" };
-    if (explicit.startsWith("en")) return { requested: "en", language: "en" };
-    return { requested: explicit, language: "en" };
+    const base = localeBase(explicit);
+    if (base) return { requested: base, language: base as Locale };
+    // Unsupported explicit language falls back to English, but is normalized
+    // to the supported value so it cannot create unbounded cache keys.
+    return { requested: "en", language: "en" };
   }
   if (!header) return null;
 
@@ -83,12 +110,14 @@ export function parseAcceptLanguage(
     .filter((entry) => entry.tag !== "*" && Number.isFinite(entry.q) && entry.q > 0)
     .sort((left, right) => right.q - left.q);
 
-  const requested = tags[0]?.tag.split("-")[0] ?? null;
-  if (!requested) return null;
+  const rawRequested = tags[0]?.tag.split(/[-_]/)[0] ?? null;
+  if (!rawRequested) return null;
   const supported = tags
-    .map((entry) => entry.tag.split("-")[0])
+    .map((entry) => entry.tag.split(/[-_]/)[0])
     .find((language) => language === "ru" || language === "en");
-  return { requested, language: (supported as Locale | undefined) ?? "en" };
+  const language = (supported as Locale | undefined) ?? "en";
+  const requested = localeBase(rawRequested) ?? language;
+  return { requested, language };
 }
 
 export function requestLocale(
@@ -101,7 +130,8 @@ export function requestLocale(
 }
 
 export function localeKey(locale: RequestLocale | null): string {
-  return locale ? `${locale.requested}:${locale.language}` : "multi";
+  const normalized = normalizeLocale(locale);
+  return normalized ? `${normalized.requested}:${normalized.language}` : "multi";
 }
 
 export function labelLocale(locale: RequestLocale | null): Locale {

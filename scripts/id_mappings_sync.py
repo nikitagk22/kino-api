@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from cache_invalidation import invalidate_title_caches  # noqa: E402
 from http_client import ProviderHttpClient, ProviderHttpError  # noqa: E402
 from id_mapping_data import (  # noqa: E402
     MappingRecord,
@@ -40,6 +41,16 @@ from id_mapping_data import (  # noqa: E402
     stage_rows_for_db,
 )
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import (  # noqa: E402
+    await_with_stop,
+    catch_up_due,
+    fetch_last_successful_run_at,
+    install_stop_handlers,
+    local_run_date,
+    mark_stale_running_failed,
+    parse_run_times,
+    sleep_or_stop,
+)
 
 LOG = logging.getLogger("id-mappings-sync")
 
@@ -364,8 +375,7 @@ async def apply_external_ids(
             matched = int(await conn.fetchval(
                 f"SELECT count(*) FROM ({matches_sql}) q"
             ) or 0)
-            status = await conn.execute(
-                f"""WITH matches AS (
+            update_sql = f"""WITH matches AS (
                        {matches_common.format(join_condition="t.id = s.tmdb_id")}
                        UNION ALL
                        {matches_common.format(join_condition="t.imdb_id = s.imdb_id")}
@@ -386,9 +396,16 @@ async def apply_external_ids(
                        AND (t.tvdb_id IS NULL OR s.tvdb_id IS NULL OR t.tvdb_id = s.tvdb_id)
                        AND (t.tvmaze_id IS NULL OR s.tvmaze_id IS NULL OR t.tvmaze_id = s.tvmaze_id)
                        AND ((t.tvdb_id IS NULL AND s.tvdb_id IS NOT NULL)
-                            OR (t.tvmaze_id IS NULL AND s.tvmaze_id IS NOT NULL))"""
-            )
-            updated = int(str(status).split()[-1]) if str(status).lower().startswith("update ") else 0
+                            OR (t.tvmaze_id IS NULL AND s.tvmaze_id IS NOT NULL))
+                     RETURNING t.id, t.media_type"""
+            updated_rows = await conn.fetch(update_sql)
+            for row in updated_rows:
+                await invalidate_title_caches(
+                    conn,
+                    str(row["media_type"]),
+                    int(row["id"]),
+                )
+            updated = len(updated_rows)
     return updated, conflicts, matched
 
 
@@ -400,10 +417,11 @@ async def record_job_run(
     error_message: Optional[str] = None,
 ) -> None:
     try:
+        run_date = local_run_date(TIMEZONE)
         await pool.execute(
             """INSERT INTO scheduled_job_runs
                  (job_name, run_date, status, started_at, finished_at, details, error_message)
-               VALUES ($1, CURRENT_DATE, $2, $3, NOW(), $4::jsonb, $5)
+               VALUES ($1, $2, $3, $4, NOW(), $5::jsonb, $6)
                ON CONFLICT (job_name, run_date) DO UPDATE SET
                  status=EXCLUDED.status,
                  started_at=EXCLUDED.started_at,
@@ -411,6 +429,7 @@ async def record_job_run(
                  details=EXCLUDED.details,
                  error_message=EXCLUDED.error_message""",
             JOB_NAME,
+            run_date,
             status,
             started_at,
             json.dumps(details, ensure_ascii=False),
@@ -445,6 +464,8 @@ async def run_once(args: argparse.Namespace) -> int:
     }
     errors = 0
     try:
+        if not args.dry_run:
+            await mark_stale_running_failed(pool, JOB_NAME)
         timeout = float(args.timeout or TIMEOUT_SECONDS)
         async with ProviderHttpClient(
             "id-mappings",
@@ -514,7 +535,6 @@ async def run_once(args: argparse.Namespace) -> int:
         if args.dry_run:
             stats["duration_ms"] = int((time.monotonic() - started_monotonic) * 1000)
             LOG.info("dry-run result: %s", json.dumps(stats, ensure_ascii=False))
-            await record_job_run(pool, "succeeded", started, stats)
             return 0
 
         updated, conflicts, matched = await apply_external_ids(pool, rows_by_media)
@@ -548,25 +568,58 @@ async def run_once(args: argparse.Namespace) -> int:
             "some mapping sources unavailable" if errors else None,
         )
         return 1 if errors else 0
+    except asyncio.CancelledError:
+        if not args.dry_run:
+            try:
+                await record_job_run(pool, "failed", started, stats, "interrupted by shutdown")
+            except Exception:  # noqa: BLE001
+                LOG.exception("Could not record interrupted ID mapping sync")
+        raise
     except Exception as error:  # noqa: BLE001
         stats["duration_ms"] = int((time.monotonic() - started_monotonic) * 1000)
         stats["error"] = repr(error)
         LOG.exception("id mapping sync failed")
-        await record_job_run(pool, "failed", started, stats, repr(error)[:2000])
+        if not args.dry_run:
+            await record_job_run(pool, "failed", started, stats, repr(error)[:2000])
         return 1
     finally:
         await pool.close()
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
+    stop = install_stop_handlers()
+    times = parse_run_times(args.run_at)
+    last_success = None
+    try:
+        connection = await asyncpg.connect(
+            host=DB_HOST, port=DB_PORT, user=DB_USER, password=DB_PASSWORD, database=DB_NAME
+        )
+        try:
+            last_success = await fetch_last_successful_run_at(connection, JOB_NAME)
+        finally:
+            await connection.close()
+    except Exception as error:  # noqa: BLE001
+        LOG.warning("catch-up check failed: %s", error)
+    if catch_up_due(datetime.now(timezone.utc), times, args.timezone, last_success):
+        LOG.info("ID mapping sync catch-up run is due")
+        try:
+            await await_with_stop(run_once(args), stop)
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001
+            LOG.exception("ID mapping sync catch-up failed")
+    while not stop.is_set():
         next_at = next_run_at(datetime.now(timezone.utc), args.run_at, args.timezone)
         LOG.info("next ID mapping sync: %s (%s %s)", next_at.isoformat(), args.run_at, args.timezone)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
+        if await sleep_or_stop(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()), stop):
+            break
         try:
-            await run_once(args)
+            await await_with_stop(run_once(args), stop)
+        except asyncio.CancelledError:
+            break
         except Exception:  # noqa: BLE001 - keep the scheduler alive
             LOG.exception("ID mapping sync failed")
+    return 0
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:

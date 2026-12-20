@@ -17,6 +17,8 @@ from typing import Any, Dict
 
 import asyncpg
 
+from worker_runtime import install_stop_handlers, sleep_or_stop
+
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.environ["DB_PORT"])
 DB_USER = os.environ["DB_USER"]
@@ -62,8 +64,9 @@ async def run(args: argparse.Namespace) -> int:
         database=DB_NAME, min_size=1, max_size=1,
         server_settings={"application_name": "catalog-stats"},
     )
+    stop = install_stop_handlers()
     try:
-        while True:
+        while not stop.is_set():
             started = datetime.now(timezone.utc)
             values = await refresh(pool)
             print(
@@ -73,9 +76,11 @@ async def run(args: argparse.Namespace) -> int:
             )
             if not args.daemon:
                 return 0
-            await asyncio.sleep(max(30, args.interval))
+            if await sleep_or_stop(max(30, args.interval), stop):
+                break
     finally:
         await pool.close()
+    return 0
 
 
 def main() -> None:

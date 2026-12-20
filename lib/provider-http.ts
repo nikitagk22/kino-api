@@ -15,10 +15,13 @@ export interface ProviderRequestOptions {
   method?: string;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  /** Overall time budget for all attempts and Retry-After/backoff sleeps. */
+  deadlineMs?: number;
   maxAttempts?: number;
   backoffMs?: number;
   maxBackoffMs?: number;
   maxBytes?: number;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
 
@@ -47,8 +50,24 @@ function isRetryableStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status <= 599);
 }
 
-function redactUrls(value: string): string {
-  return value.replace(/([?&][^=\s&]+)=([^&\s]*)/g, "$1=***");
+/**
+ * Redact credentials from URLs and free-form error/log text. Query values are
+ * masked wholesale, userinfo is stripped and common key/token assignments are
+ * masked even when they are not part of a URL.
+ */
+export function sanitizeSensitiveText(value: string): string {
+  return value
+    .replace(/https?:\/\/[^\s"'<>]+/gi, (url) => url
+      .replace(/\/\/[^/@\s]+@/, "//***@")
+      .replace(/([?&][^=\s&#]+)=([^&\s#]*)/g, "$1=***")
+      .replace(/#.*$/, ""))
+    .replace(/([?&][^=\s&]+)=([^&\s]*)/g, "$1=***")
+    .replace(/\b(api[_-]?key|apikey|token|secret|password|authorization|x-api-key)\b(\s*[:=]\s*)([^\s,;&]+)/gi, "$1$2***");
+}
+
+export function sanitizeErrorText(cause: unknown): string {
+  if (cause instanceof Error) return sanitizeSensitiveText(cause.message);
+  return sanitizeSensitiveText(String(cause));
 }
 
 export function parseRetryAfterMs(value: string | null | undefined, now = Date.now()): number | null {
@@ -62,12 +81,68 @@ export function parseRetryAfterMs(value: string | null | undefined, now = Date.n
   return Math.max(0, timestamp - now);
 }
 
-function abortSignal(ms: number): AbortSignal {
-  return AbortSignal.timeout(Math.max(1, Math.round(ms)));
+export interface ProviderHttpFailure {
+  kind: "rate_limited" | "payment_required" | "unauthorized" | "forbidden";
+  cooldownSec: number;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Classify provider HTTP quota/auth failures and honour Retry-After. */
+export function providerHttpFailure(
+  status: number,
+  headers: Pick<Headers, "get">,
+  fallbackCooldownSec = 60,
+): ProviderHttpFailure | null {
+  const kind = status === 429
+    ? "rate_limited"
+    : status === 402
+      ? "payment_required"
+      : status === 401
+        ? "unauthorized"
+        : status === 403
+          ? "forbidden"
+          : null;
+  if (!kind) return null;
+  const retryAfterMs = parseRetryAfterMs(headers.get("retry-after"));
+  const fallbackSec = Math.max(1, Math.floor(fallbackCooldownSec));
+  const cooldownSec = retryAfterMs === null
+    ? fallbackSec
+    : Math.max(1, Math.ceil(retryAfterMs / 1000));
+  return { kind, cooldownSec };
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (completed: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(completed);
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(true), ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function combineAbortSignals(timeoutMs: number, external?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1, Math.round(timeoutMs)));
+  timer.unref?.();
+  const onAbort = () => controller.abort();
+  if (external?.aborted) controller.abort();
+  else external?.addEventListener("abort", onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      external?.removeEventListener("abort", onAbort);
+    },
+  };
 }
 
 async function readLimitedText(
@@ -118,11 +193,14 @@ export async function providerRequest(url: string, options: ProviderRequestOptio
     backoffMs = 500,
     maxBackoffMs = 5000,
     maxBytes = DEFAULT_MAX_BYTES,
+    signal: externalSignal,
     fetchImpl = fetch,
   } = options;
   const attempts = Math.max(1, Math.floor(maxAttempts));
-  let lastError: unknown = null;
   const startedAt = Date.now();
+  const deadlineMs = Math.max(1, options.deadlineMs ?? Math.max(timeoutMs, 15_000));
+  const deadlineAt = startedAt + deadlineMs;
+  let lastError: unknown = null;
   const observe = (status: number) => {
     try {
       recordApiMetric({
@@ -136,12 +214,26 @@ export async function providerRequest(url: string, options: ProviderRequestOptio
     }
   };
 
+  if (externalSignal?.aborted) {
+    observe(0);
+    throw new ProviderRequestError(provider, `${provider} request aborted`, 0);
+  }
+
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const remainingBeforeAttempt = deadlineAt - Date.now();
+    if (remainingBeforeAttempt <= 0) {
+      lastError = new Error(`deadline of ${deadlineMs}ms exceeded`);
+      break;
+    }
+    const { signal: attemptSignal, cleanup } = combineAbortSignals(
+      Math.min(timeoutMs, remainingBeforeAttempt),
+      externalSignal,
+    );
     try {
       const response = await fetchImpl(url, {
         method,
         headers,
-        signal: abortSignal(timeoutMs),
+        signal: attemptSignal,
         cache: "no-store",
       });
       const declared = Number(response.headers.get("content-length") ?? 0);
@@ -149,15 +241,25 @@ export async function providerRequest(url: string, options: ProviderRequestOptio
         throw new ProviderRequestError(provider, `response exceeds ${maxBytes} bytes`, response.status);
       }
       const body = await readLimitedText(response, maxBytes, provider);
-      if (isRetryableStatus(response.status) && attempt < attempts) {
+      if (isRetryableStatus(response.status)) {
         const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
+        const remaining = deadlineAt - Date.now();
         const jitter = 0.75 + Math.random() * 0.5;
-        const delay = Math.min(
-          maxBackoffMs,
-          retryAfter ?? backoffMs * 2 ** (attempt - 1) * jitter,
-        );
-        await sleep(delay);
-        continue;
+        const backoff = Math.min(maxBackoffMs, backoffMs * 2 ** (attempt - 1) * jitter);
+        // A provider Retry-After is authoritative and must not be truncated to
+        // maxBackoffMs; if it does not fit the remaining request budget, return
+        // the response immediately so callers can surface the hint.
+        const delay = retryAfter ?? backoff;
+        if (attempt < attempts && delay < remaining) {
+          const slept = await sleep(delay, externalSignal);
+          if (!slept) {
+            lastError = new Error("request aborted while waiting to retry");
+            break;
+          }
+          continue;
+        }
+        observe(response.status);
+        return { status: response.status, ok: false, headers: response.headers, body };
       }
       if (response.status >= 200 && response.status < 300) {
         observe(response.status);
@@ -172,14 +274,23 @@ export async function providerRequest(url: string, options: ProviderRequestOptio
       }
       lastError = cause;
       if (attempt >= attempts) break;
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0 || externalSignal?.aborted) break;
       const jitter = 0.75 + Math.random() * 0.5;
-      await sleep(Math.min(maxBackoffMs, backoffMs * 2 ** (attempt - 1) * jitter));
+      const delay = Math.min(maxBackoffMs, backoffMs * 2 ** (attempt - 1) * jitter, remaining);
+      const slept = await sleep(delay, externalSignal);
+      if (!slept) {
+        lastError = new Error("request aborted while waiting to retry");
+        break;
+      }
+    } finally {
+      cleanup();
     }
   }
 
   observe(0);
-  const detail = lastError instanceof Error ? lastError.message : String(lastError);
-  throw new ProviderRequestError(provider, `${provider} request failed after ${attempts} attempts: ${redactUrls(detail)}`);
+  const detail = sanitizeErrorText(lastError);
+  throw new ProviderRequestError(provider, `${provider} request failed after ${attempts} attempts: ${detail}`);
 }
 
 export async function providerRequestJson<T = Record<string, unknown>>(
@@ -191,7 +302,13 @@ export async function providerRequestJson<T = Record<string, unknown>>(
     headers: { Accept: "application/json", ...(options.headers ?? {}) },
   });
   if (!response.ok) {
-    throw new ProviderRequestError(options.provider, `${options.provider} HTTP ${response.status}`, response.status);
+    const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+    throw new ProviderRequestError(
+      options.provider,
+      `${options.provider} HTTP ${response.status}`,
+      response.status,
+      retryAfterMs,
+    );
   }
   try {
     return { data: JSON.parse(response.body) as T, response };

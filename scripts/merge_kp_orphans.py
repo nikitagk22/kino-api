@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
 from kp_audit_worker import fetch_kp  # noqa: E402
 from mapping_validation import validate_kp_details  # noqa: E402
 from provider_quota import (  # noqa: E402
@@ -193,17 +194,12 @@ async def run(args: argparse.Namespace) -> int:
 
 
 async def daemon() -> int:
-    while True:
-        now = datetime.now(timezone.utc)
-        next_at = next_run_at(now, RUN_AT, TIMEZONE)
-        print(f"next orphan merge: {next_at.isoformat()} ({RUN_AT} {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run(argparse.Namespace(
-                limit=DAILY_LIMIT, apply=True, report=DAILY_REPORT,
-            ))
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
+    return await run_scheduled_daemon(
+        lambda: run(argparse.Namespace(limit=DAILY_LIMIT, apply=True, report=DAILY_REPORT)),
+        run_at=RUN_AT,
+        timezone_name=TIMEZONE,
+        label="orphan merge",
+    )
 
 
 def main() -> None:

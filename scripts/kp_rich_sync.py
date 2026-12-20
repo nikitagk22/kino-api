@@ -48,6 +48,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cache_invalidation import invalidate_title_caches  # noqa: E402
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
+from worker_runtime import env_limit, positive_limit  # noqa: E402
+from provider_keys import kp_api_key  # noqa: E402
 from provider_quota import (  # noqa: E402
     KP_LOCK_NAME,
     acquire_provider_lock,
@@ -63,10 +66,10 @@ DB_PASSWORD = os.environ["DB_PASSWORD"]
 DB_NAME = os.environ["DB_NAME"]
 
 KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
-KP_API_KEY = (os.environ["KP_API_KEY"] or "").strip()
+KP_API_KEY = kp_api_key()
 KP_RPS = max(0.5, float(os.environ["KP_RICH_RPS"]))
 KP_DAILY_LIMIT = max(1, int(os.environ["KP_RICH_DAILY_LIMIT"]))
-DEFAULT_LIMIT = max(1, int(os.environ["KP_RICH_LIMIT"]))
+DEFAULT_LIMIT = env_limit("KP_RICH_LIMIT", 20000)
 MAX_RUNTIME_MINUTES = max(0, int(os.environ["KP_RICH_MAX_RUNTIME_MINUTES"]))
 STAFF_LIMIT = max(1, int(os.environ["KP_RICH_STAFF_LIMIT"]))
 ACTOR_LIMIT = max(1, int(os.environ["KP_RICH_ACTOR_LIMIT"]))
@@ -1182,14 +1185,12 @@ async def run_cycle(args: argparse.Namespace) -> int:
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
-        next_at = next_run_at(datetime.now(timezone.utc), RUN_AT, TIMEZONE)
-        print(f"next KP rich sync: {next_at.isoformat()} ({RUN_AT} {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run_cycle(args)
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
-            print(f"KP rich sync failed: {error!r}", flush=True)
+    return await run_scheduled_daemon(
+        lambda: run_cycle(args),
+        run_at=RUN_AT,
+        timezone_name=TIMEZONE,
+        label="KP rich sync",
+    )
 
 
 def parse_ids(value: str) -> List[int]:
@@ -1222,7 +1223,7 @@ def main() -> int:
     except ValueError as error:
         parser.error(str(error))
     args.rps = max(0.1, float(args.rps))
-    args.limit = max(1, int(args.limit))
+    args.limit = positive_limit(args.limit, DEFAULT_LIMIT)
     if args.daemon:
         return asyncio.run(daemon(args))
     return asyncio.run(run_cycle(args))

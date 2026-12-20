@@ -15,6 +15,15 @@ from typing import Optional, List, Dict, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cache_invalidation import invalidate_title_caches
+from provider_keys import kp_api_key
+from worker_requirements import missing_provider_requirement, missing_required_env
+from worker_runtime import (
+    await_with_stop,
+    install_stop_handlers,
+    local_run_date,
+    mark_stale_running_failed,
+    sleep_or_stop,
+)
 from image_validation import clean_image_map, tmdb_image_url, valid_image_url
 from mapping_validation import kp_type_matches, normalize_title, title_similarity, titles_match, validate_kp_details
 from metadata_enrichment import people_from_payload, tmdb_external_tvdb_id, tmdb_extras_from_payload, tmdb_link_ids, tmdb_premieres, translation_for
@@ -63,7 +72,7 @@ ENABLE_INTRODB_SYNC = os.environ["ENABLE_INTRODB_SYNC"].lower() in ("true", "1",
 ENABLE_SKIPDB_API_SYNC = os.environ["ENABLE_SKIPDB_API_SYNC"].lower() in ("true", "1", "yes")
 ENABLE_ANISKIP_DUMP = os.environ["ENABLE_ANISKIP_DUMP"].lower() in ("true", "1", "yes")
 KP_API_BASE = os.environ["KP_API_BASE"]
-KP_API_KEY = os.environ["KP_API_KEY"].strip()
+KP_API_KEY = kp_api_key()
 KP_RPS = float(os.environ["KP_RPS"])
 _kp_rate_lock = asyncio.Lock()
 _kp_next_request_at = 0.0
@@ -364,6 +373,9 @@ async def discover_new_tmdb_titles(pool: asyncpg.Pool, session: aiohttp.ClientSe
 # ---------------- STEP 3: DISCOVER AND SYNC RECENT APBUGALL ADDITIONS ----------------
 
 async def sync_recent_apbugall_releases(pool: asyncpg.Pool, session: aiohttp.ClientSession, pages_to_scan: int = 40) -> int:
+    if not APBUGALL_TOKEN:
+        logger.info("🎥 [3/7] APBUGALL_TOKEN не задан; синхронизация Apbugall пропущена.")
+        return 0
     scan_started_at = datetime.now(timezone.utc)
     logger.info(f"🎥 [3/7] Обновление по последним страницам Apbugall (страницы 1-{pages_to_scan})...")
     headers = {"Authorization": f"Bearer {APBUGALL_TOKEN}", "Accept": "application/json"}
@@ -512,6 +524,7 @@ async def sync_recent_apbugall_releases(pool: asyncpg.Pool, session: aiohttp.Cli
                 
                 if res != "UPDATE 0":
                     updated_count += 1
+                    await invalidate_title_caches(conn, media_type, int(tmdb_id))
 
         await asyncio.sleep(0.5)
 
@@ -567,6 +580,9 @@ async def sync_full_apbugall_catalog(
     Records with a TMDB ID use that ID; KP-only records use a stable negative
     technical key and are enriched by the normal Kinopoisk stage.
     """
+    if not APBUGALL_TOKEN:
+        logger.info("📚 APBUGALL_TOKEN не задан; полный проход каталога Apbugall пропущен.")
+        return 0
     logger.info("📚 Полный проход каталога Apbugall%s...", f" (до {max_pages} страниц)" if max_pages else "")
     headers = {"Authorization": f"Bearer {APBUGALL_TOKEN}", "Accept": "application/json"}
     imported = 0
@@ -685,6 +701,8 @@ async def sync_full_apbugall_catalog(
                          item.get("original_name"), year, item.get("genre"), item.get("country"),
                          str((rating.get("age") or "")) or None, rating.get("kp"), rating.get("imdb"),
                          item.get("poster"), json.dumps(voices), kp_id, imdb_id)
+                    if existing is not None:
+                        await invalidate_title_caches(conn, target_type, int(target_id))
                     imported += 1
 
         if page % 20 == 0:
@@ -1373,6 +1391,13 @@ async def enrich_tmdb_item_added_by_apbugall(
             await update_tmdb_release_dates(conn, tmdb_id, media_type, data_ru)
             await update_tmdb_extras(conn, tmdb_id, media_type, data_ru)
             await update_tmdb_links(conn, tmdb_id, media_type, data_ru)
+            await invalidate_title_caches(
+                conn,
+                media_type,
+                int(tmdb_id),
+                credits=bool(people),
+                tv=media_type == "tv",
+            )
     return True
 
 
@@ -1442,6 +1467,8 @@ async def fetch_apbugall_by_tmdb(
     is_anime: bool,
     imdb_id: Optional[str],
 ) -> Optional[dict]:
+    if not APBUGALL_TOKEN:
+        return None
     headers = {"Authorization": f"Bearer {APBUGALL_TOKEN}", "Accept": "application/json"}
     tmdb_url = f"{APBUGALL_DETAILS_URL}/{tmdb_id}"
 
@@ -1639,6 +1666,7 @@ async def refresh_single_apbugall_id(pool: asyncpg.Pool, session: aiohttp.Client
         """, new_kp_id, new_imdb_id, kp_rating, imdb_rating, apb_poster,
              json.dumps(voiceovers), kp_changed, ids_complete, expired,
              item["id"], item["media_type"])
+        await invalidate_title_caches(conn, item["media_type"], int(item["id"]))
 
     return bool(kp_changed)
 
@@ -1809,6 +1837,7 @@ async def process_single_ongoing_tv(pool: asyncpg.Pool, session: aiohttp.ClientS
                                    OR cast_crew.profile_path IS DISTINCT FROM COALESCE(EXCLUDED.profile_path, cast_crew.profile_path)
                             """, g_id, g_en, g_ru, g_pic)
 
+            await invalidate_title_caches(pool, "tv", int(tmdb_id), tv=True)
             if idx % 10 == 0 or added > 0:
                 logger.info(f"    [{idx}/{total}] Сериал '{title}': новых серий +{added}")
             return added
@@ -2003,6 +2032,7 @@ async def mark_kp_conflict(pool, tmdb_id, media_type, reason: str, kp_id=None):
             WHERE id=$1 AND media_type=$2
               AND ($4::bigint IS NULL OR kp_id = $4)
         """, tmdb_id, media_type, reason[:500], kp_id)
+        await invalidate_title_caches(conn, media_type, int(tmdb_id), credits=True)
 
 
 async def enrich_single_new_kp_item(pool, session, item, index, total, semaphore):
@@ -2164,6 +2194,12 @@ async def enrich_single_new_kp_item(pool, session, item, index, total, semaphore
                                 "UPDATE cast_crew SET name_ru=COALESCE(name_ru,$1) WHERE id=$2",
                                 name_ru, person_id,
                             )
+                await invalidate_title_caches(
+                    conn,
+                    item["media_type"],
+                    int(item["id"]),
+                    credits=bool(staff),
+                )
 
         if index % 10 == 0 or index == total:
             logger.info("    [KP %s/%s] обработан Kinopoisk ID %s", index, total, kp_id)
@@ -2213,6 +2249,9 @@ async def enrich_all_pending_kp_items(pool, session, only_kp_only: bool = False)
 async def sync_new_introdb_timestamps(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> int:
     if not ENABLE_INTRODB_SYNC:
         logger.info("⏱ [5/7] Фоновая синхронизация IntroDB отключена (ENABLE_INTRODB_SYNC=false). Запросы идут только через Lazy Cache.")
+        return 0
+    if not INTRODB_API_KEYS:
+        logger.info("⏱ [5/7] INTRODB_API_KEYS не заданы; синхронизация IntroDB пропущена.")
         return 0
 
     logger.info("⏱ [5/7] Запрос таймингов пропуска заставок (IntroDB) для новых серий...")
@@ -2356,6 +2395,8 @@ async def sync_new_introdb_timestamps(pool: asyncpg.Pool, session: aiohttp.Clien
                 updated_intro += 1
 
             await conn.execute("UPDATE episodes SET introdb_status = $1, introdb_updated_at = NOW() WHERE id = $2", episode_status, ep["ep_id"])
+            if episode_status == "done":
+                await invalidate_title_caches(conn, "tv", int(ep["tmdb_id"]), tv=True)
 
         if idx % 50 == 0:
             logger.info(f"    [{idx}/{len(episodes_to_check)}] Обработано серий в IntroDB, найдено таймингов: {updated_intro}")
@@ -2541,6 +2582,8 @@ async def fetch_shikimori_details(session: aiohttp.ClientSession, shikimori_id: 
 
 
 async def fetch_mal_search(session: aiohttp.ClientSession, query: str) -> Optional[list]:
+    if not MAL_CLIENT_ID:
+        return None
     url = f"{MAL_API_BASE}/v2/anime"
     headers = {
         "User-Agent": "MovieDBDailyUpdater/1.0",
@@ -2560,6 +2603,8 @@ async def fetch_mal_search(session: aiohttp.ClientSession, query: str) -> Option
 
 
 async def fetch_mal_details(session: aiohttp.ClientSession, mal_id: int) -> Optional[dict]:
+    if not MAL_CLIENT_ID:
+        return None
     url = f"{MAL_API_BASE}/v2/anime/{mal_id}"
     headers = {
         "User-Agent": "MovieDBDailyUpdater/1.0",
@@ -2611,6 +2656,8 @@ async def find_mal_id(
     item: Dict[str, Any],
     queries: List[str],
 ) -> Optional[int]:
+    if not MAL_CLIENT_ID:
+        return None
     candidates: List[Dict[str, Any]] = []
     shikimori_id = item.get("shikimori_id")
     if shikimori_id:
@@ -2760,6 +2807,7 @@ async def enrich_single_anime(pool: asyncpg.Pool, session: aiohttp.ClientSession
              json.dumps(screenshots), json.dumps(videos), description_ru, description_en,
              shikimori_status, mal_status, complete, expired, tmdb_id, media_type,
              _russian_text(russian_title), validated)
+        await invalidate_title_caches(conn, media_type, int(tmdb_id))
 
     return bool(shikimori_details or mal_details)
 
@@ -2886,6 +2934,7 @@ async def enrich_shikimori_russian(pool: asyncpg.Pool, session: aiohttp.ClientSe
                     WHERE id = $7 AND media_type = $8
                 """, target_id, name_ru, desc_ru, score, genres_ru, studios,
                      item["id"], item["media_type"], trusted_shikimori_id)
+                await invalidate_title_caches(conn, item["media_type"], int(item["id"]))
             enriched_titles += 1
             await asyncio.sleep(0.2)
         except Exception as exc:
@@ -2935,6 +2984,7 @@ async def enrich_shikimori_russian(pool: asyncpg.Pool, session: aiohttp.ClientSe
                                 END
                             WHERE id = $3
                         """, desc_ru, name_ru, s_row["season_id"])
+                        await invalidate_title_caches(conn, "tv", int(s_row["tmdb_id"]), tv=True)
                     enriched_seasons += 1
                 await asyncio.sleep(0.2)
             except Exception as exc:
@@ -3955,9 +4005,17 @@ async def refresh_recent_release_ratings(pool: asyncpg.Pool, session: aiohttp.Cl
                             season["season_id"],
                         )
                         try:
-                            stats["episodes_imdb_updated"] += int(result.split()[-1])
+                            changed_episodes = int(result.split()[-1])
+                            stats["episodes_imdb_updated"] += changed_episodes
                         except (IndexError, ValueError):
-                            pass
+                            changed_episodes = 0
+                        if changed_episodes:
+                            await invalidate_title_caches(
+                                conn,
+                                season["media_type"],
+                                int(season["tmdb_id"]),
+                                tv=True,
+                            )
                     await conn.execute(
                         SEASON_IMDB_CHECKED_SQL,
                         season["season_id"],
@@ -4113,6 +4171,8 @@ async def refresh_recent_release_ratings(pool: asyncpg.Pool, session: aiohttp.Cl
                 if not (tmdb_changed or kp_changed or imdb_changed):
                     await conn.execute(RATING_CHECKED_ONLY_SQL, tmdb_id, media_type)
                     stats["unchanged"] += 1
+                else:
+                    await invalidate_title_caches(conn, media_type, int(tmdb_id))
 
         if tmdb_changed:
             stats["tmdb_changed"] += 1
@@ -4187,14 +4247,38 @@ async def refresh_recent_release_ratings(pool: asyncpg.Pool, session: aiohttp.Cl
 
 # ---------------- MAIN RUNNER ----------------
 
+def missing_configuration(env: Optional[Dict[str, Any]] = None, job: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Return missing required settings using the shared worker job contract.
+
+    Only DB_PASSWORD and TMDB are required.  Kinopoisk, OMDb, Alloha,
+    IntroDB and MAL are optional integrations and are skipped when absent.
+    """
+    if env is None:
+        env = os.environ
+    if job is None:
+        from worker_jobs import JOBS
+
+        job = JOBS["daily-updater"]
+
+    def value_for(name: str):
+        if name == "DB_PASSWORD" and env is os.environ:
+            return DB_PASSWORD or os.environ.get(name)
+        if name == "TMDB_API_KEY" and env is os.environ:
+            return TMDB_API_KEY or os.environ.get(name)
+        return env.get(name)
+
+    missing: List[str] = []
+    for provider in job.get("requires") or ():
+        provider = str(provider)
+        issue = missing_provider_requirement(provider, value_for)
+        if issue:
+            missing.append(issue)
+    missing.extend(missing_required_env(job, value_for))
+    return missing
+
+
 def validate_configuration():
-    missing = [name for name, value in {
-        "DB_PASSWORD": DB_PASSWORD,
-        "TMDB_API_KEY": TMDB_API_KEY,
-        "APBUGALL_TOKEN": APBUGALL_TOKEN,
-        "INTRODB_API_KEY": INTRODB_API_KEY,
-        "MAL_CLIENT_ID": MAL_CLIENT_ID,
-    }.items() if not value]
+    missing = missing_configuration()
     if missing:
         raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
 
@@ -4220,10 +4304,11 @@ async def run_update():
         await disable_sync_tracking(pool)
 
     lock_connection = await pool.acquire()
+    locked = False
     try:
-        locked = await lock_connection.fetchval(
+        locked = bool(await lock_connection.fetchval(
             "SELECT pg_try_advisory_lock(hashtext($1))", UPDATER_JOB_NAME
-        )
+        ))
         if not locked:
             logger.warning("Другой Daily Update уже выполняется; повторный запуск пропущен.")
             return False
@@ -4278,9 +4363,10 @@ async def run_update():
             await refresh_recent_release_ratings(pool, session)
             await sync_database(pool, session)
     finally:
-        await lock_connection.execute(
-            "SELECT pg_advisory_unlock(hashtext($1))", UPDATER_JOB_NAME
-        )
+        if locked:
+            await lock_connection.execute(
+                "SELECT pg_advisory_unlock(hashtext($1))", UPDATER_JOB_NAME
+            )
         await pool.release(lock_connection)
         await pool.close()
 
@@ -4545,15 +4631,25 @@ async def record_job_run(job_name: str, status: str, error_message: Optional[str
         await connection.execute(
             """INSERT INTO scheduled_job_runs
                  (job_name,run_date,status,started_at,finished_at,error_message)
-               VALUES ($1, CURRENT_DATE, $2, NOW(),
-                       CASE WHEN $2='running' THEN NULL ELSE NOW() END, $3)
+               VALUES ($1, $2, $3, NOW(),
+                       CASE WHEN $3='running' THEN NULL ELSE NOW() END, $4)
                ON CONFLICT (job_name,run_date) DO UPDATE SET
                  status=EXCLUDED.status,
                  started_at=CASE WHEN EXCLUDED.status='running' THEN NOW() ELSE scheduled_job_runs.started_at END,
                  finished_at=EXCLUDED.finished_at,
                  error_message=EXCLUDED.error_message""",
-            job_name, status, error_message,
+            job_name, local_run_date(UPDATER_TIMEZONE), status, error_message,
         )
+    finally:
+        await connection.close()
+
+
+async def clear_stale_running() -> None:
+    connection = await asyncpg.connect(
+        host=DB_HOST, port=DB_PORT, user=DB_USER, password=DB_PASSWORD, database=DB_NAME
+    )
+    try:
+        await mark_stale_running_failed(connection, UPDATER_JOB_NAME)
     finally:
         await connection.close()
 
@@ -4565,10 +4661,15 @@ async def daemon():
         "Daily Update scheduler active: %s at %s (%s)",
         UPDATER_RUN_AT, UPDATER_TIMEZONE, UPDATER_JOB_NAME,
     )
+    stop = install_stop_handlers()
+    try:
+        await clear_stale_running()
+    except Exception as cause:  # noqa: BLE001
+        logger.warning("Не удалось очистить stale running daily-updater: %s", cause)
     daily_retry_count = 0
     last_attempt_date = None
 
-    while True:
+    while not stop.is_set():
         now = datetime.now(scheduler_zone)
         today = now.date()
         if today != last_attempt_date:
@@ -4586,24 +4687,51 @@ async def daemon():
                 daily_retry_count += 1
                 await save_run_status(today, "running")
                 try:
-                    completed = await run_update()
+                    completed = await await_with_stop(run_update(), stop)
+                    if stop.is_set():
+                        await save_run_status(today, "failed", "terminated by signal")
+                        break
                     if completed:
                         await save_run_status(today, "succeeded")
                         daily_retry_count = 0
+                    else:
+                        # Another daily updater holds the advisory lock: record
+                        # an explicit failure and retry later today instead of
+                        # skipping the whole day with a stuck running row.
+                        logger.warning(
+                            "Daily Update не получил advisory lock; повтор через %s мин.",
+                            UPDATER_RETRY_MINUTES,
+                        )
+                        await save_run_status(
+                            today,
+                            "failed",
+                            "another daily update holds the advisory lock; retry scheduled",
+                        )
+                        daily_retry_count = 0
+                        if await sleep_or_stop(max(1, UPDATER_RETRY_MINUTES) * 60, stop):
+                            break
+                        continue
+                except asyncio.CancelledError:
+                    await save_run_status(today, "failed", "terminated by signal")
+                    break
                 except Exception as cause:
                     logger.exception("Daily Update failed (попытка %s); повтор через %s мин.", daily_retry_count, UPDATER_RETRY_MINUTES)
                     await save_run_status(today, "failed", str(cause)[:2000])
                     if daily_retry_count < 2:
-                        await asyncio.sleep(max(1, UPDATER_RETRY_MINUTES) * 60)
+                        if await sleep_or_stop(max(1, UPDATER_RETRY_MINUTES) * 60, stop):
+                            break
                         continue
 
+        if stop.is_set():
+            break
         now = datetime.now(scheduler_zone)
         next_run = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if next_run <= now:
             next_run += timedelta(days=1)
         delay = max(1, (next_run.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds())
         logger.info("Следующий Daily Update: %s", next_run.isoformat())
-        await asyncio.sleep(delay)
+        if await sleep_or_stop(delay, stop):
+            break
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Daily database updater")

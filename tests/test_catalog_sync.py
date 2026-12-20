@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import importlib.util
 import json
 import os
@@ -9,10 +11,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -871,6 +875,538 @@ class DeferrableArbiterGuardTests(unittest.TestCase):
             <= set(worker.SCRATCH_COLUMNS)
         )
 
+
+class GapDefaultsTests(unittest.TestCase):
+    def test_default_gap_covers_export_schedule_after_dump_snapshot(self) -> None:
+        # Dump snapshot at 08:00, next change file at 23:30 (15.5h later).
+        manifest = {"files": [{"created_at": "2026-12-10T23:30:00+00:00"}]}
+        worker.validate_base_date(manifest, "2026-12-10T08:00:00Z", worker.DEFAULT_MAX_GAP_HOURS)
+        rows = [{"source_created_at": datetime(2026, 12, 10, 23, 30, tzinfo=timezone.utc)}]
+        worker.validate_applied_history(rows, "2026-12-10T08:00:00Z", worker.DEFAULT_MAX_GAP_HOURS)
+        with self.assertRaisesRegex(RuntimeError, "re-seed"):
+            worker.validate_base_date(manifest, "2026-12-10T08:00:00Z", 4)
+
+
+class _Tx:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class _FakeConn:
+    def __init__(
+        self,
+        *,
+        columns=None,
+        primary_key=None,
+        migrations=None,
+        applied=None,
+        state=None,
+        outbox_max=0,
+        outbox_counts=(0, 0),
+        scratch_rows=None,
+    ):
+        self.columns = columns or [
+            ("id", "integer"),
+            ("media_type", "text"),
+            ("title_ru", "text"),
+        ]
+        self.primary_key = primary_key or ["id", "media_type"]
+        self.migrations = migrations or ["121_catalog_sync_stable_outbox.sql"]
+        self.applied = applied or []
+        self.state = state
+        self.outbox_max = outbox_max
+        self.outbox_counts = outbox_counts
+        self.scratch_rows = scratch_rows or []
+        self.fetch_calls = []
+        self.fetchrow_calls = []
+        self.fetchval_calls = []
+        self.execute_calls = []
+
+    def transaction(self, **kwargs):
+        return _Tx()
+
+    async def fetch(self, sql, *args):
+        self.fetch_calls.append((sql, args))
+        if "attidentity" in sql:
+            return [
+                {
+                    "table_name": "titles",
+                    "column_name": name,
+                    "data_type": data_type,
+                    "identity_kind": "",
+                    "generated_kind": "",
+                }
+                for name, data_type in self.columns
+            ]
+        if "i.indisprimary" in sql and "k.ord" in sql:
+            return [
+                {"table_name": "titles", "column_name": name, "ord": index + 1}
+                for index, name in enumerate(self.primary_key)
+            ]
+        if "con.contype = 'f'" in sql:
+            return []
+        if "SELECT name FROM api_migrations" in sql:
+            return [{"name": name} for name in self.migrations]
+        if "FROM catalog_sync_applied" in sql:
+            return list(self.applied)
+        if "SELECT area, rows FROM" in sql:
+            return list(self.scratch_rows)
+        return []
+
+    async def fetchrow(self, sql, *args):
+        self.fetchrow_calls.append((sql, args))
+        if "SELECT count(*) FILTER" in sql:
+            return {"deletes": self.outbox_counts[0], "upserts": self.outbox_counts[1]}
+        if "FROM catalog_sync_state WHERE singleton" in sql:
+            return self.state
+        return None
+
+    async def fetchval(self, sql, *args):
+        self.fetchval_calls.append((sql, args))
+        if "SELECT pg_try_advisory_lock" in sql:
+            return True
+        if "to_regclass('public.catalog_sync_applied')" in sql:
+            return "catalog_sync_applied"
+        if "COALESCE(max(id), 0)" in sql:
+            return self.outbox_max
+        if "information_schema.columns" in sql:
+            return None
+        if "pg_get_serial_sequence" in sql:
+            return None
+        return None
+
+    async def execute(self, sql, *args):
+        self.execute_calls.append((sql, args))
+        return "OK"
+
+    async def close(self):
+        return None
+
+
+class _FakeHttpSession:
+    def __init__(self, routes):
+        self.routes = routes
+        self.requests = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def get(self, url, *args, **kwargs):
+        self.requests.append(url)
+        for suffix, (status, body) in self.routes.items():
+            if url.endswith(suffix):
+                return _FakeResponse(status, body=body)
+        return _FakeResponse(404)
+
+
+def _meta_columns():
+    return [
+        {"name": "id", "data_type": "integer", "identity": False, "generated": False},
+        {"name": "media_type", "data_type": "text", "identity": False, "generated": False},
+        {"name": "title_ru", "data_type": "text", "identity": False, "generated": False},
+    ]
+
+
+def _manifest_fixture(base_seq=0, source_id="11111111-1111-1111-1111-111111111111", legacy=False):
+    meta = {"titles": meta_for(_meta_columns(), ["id", "media_type"])}
+    table_key = "items_minimal" if legacy else "titles"
+    migrations = ["120_catalog_sync_applied_source_date.sql"]
+    snapshot = worker.schema_snapshot(meta, migrations)
+    if legacy:
+        snapshot["tables"] = {
+            "items_minimal": snapshot["tables"].pop("titles")
+        }
+    schema_hash = worker.legacy_schema_digest(meta) if legacy else worker.schema_digest(meta)
+    files = []
+    payloads = {}
+    for seq in (1, 2):
+        previous = seq - 1
+        if base_seq == 1 and seq == 1:
+            pass
+        payload = {
+            "version": 1,
+            "generated_at": "2026-12-10T09:00:00+00:00",
+            "source_id": source_id,
+            "export_seq": seq,
+            "prev_seq": previous,
+            "schema_hash": schema_hash,
+            "tables": {
+                table_key: {
+                    "upserts": [
+                        {"id": seq, "media_type": "movie", "title_ru": f"Film {seq}"}
+                    ],
+                    "deletes": [],
+                }
+            },
+        }
+        raw = gzip.compress(json.dumps(payload).encode("utf-8"))
+        name = f"catalog-a-{seq}.json.gz"
+        payloads[name] = raw
+        files.append({
+            "name": name,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
+            "rows": 1,
+            "tables": {table_key: 1},
+            "created_at": f"2026-12-10T{8 + seq:02d}:00:00+00:00",
+            "source_id": source_id,
+            "export_seq": seq,
+            "prev_seq": previous,
+            "schema_hash": schema_hash,
+        })
+    manifest = {
+        "version": 1,
+        "generated_at": "2026-12-10T10:00:00+00:00",
+        "source_id": source_id,
+        "latest_seq": 2,
+        "min_seq": 1,
+        "schema": snapshot,
+        "schema_hash": schema_hash,
+        "files": files,
+    }
+    routes = {
+        "/manifest.json": (200, json.dumps(manifest).encode("utf-8")),
+    }
+    for name, raw in payloads.items():
+        routes[f"/files/{name}"] = (200, raw)
+    return meta, manifest, routes, payloads
+
+
+class DryRunTests(unittest.IsolatedAsyncioTestCase):
+    async def test_export_dry_run_is_read_only_and_creates_no_files(self) -> None:
+        conn = _FakeConn(outbox_max=12, outbox_counts=(2, 5))
+        async def connect(*args, **kwargs):
+            return conn
+        with tempfile.TemporaryDirectory() as tmp:
+            export_dir = Path(tmp) / "does-not-exist"
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True):
+                totals = await worker.export_once(
+                    "postgresql://example/test", str(export_dir), ("titles",),
+                    100, 30, True, None,
+                )
+            self.assertFalse(export_dir.exists())
+        self.assertEqual(totals, {"files": 0, "rows": 0, "batches": 0})
+        writes = [
+            sql for sql, _ in conn.execute_calls
+            if not sql.startswith("SELECT pg_advisory_unlock")
+        ]
+        self.assertEqual(writes, [])
+        self.assertFalse(any("catalog_sync_state" in sql for sql, _ in conn.fetchrow_calls))
+        self.assertTrue(any("SELECT count(*) FILTER" in sql for sql, _ in conn.fetchrow_calls))
+
+
+    async def test_import_dry_run_checks_all_files_without_writes(self) -> None:
+        meta, manifest, routes, _ = _manifest_fixture()
+        source_id = manifest["source_id"]
+        conn = _FakeConn(columns=[tuple(c) for c in [
+            ("id", "integer"), ("media_type", "text"), ("title_ru", "text"),
+        ]], migrations=["120_catalog_sync_applied_source_date.sql"])
+        session = _FakeHttpSession(routes)
+        async def connect(*args, **kwargs):
+            return conn
+        apply_calls = []
+        async def fake_apply(*args, **kwargs):
+            apply_calls.append(args)
+            return 1
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True), \
+                 mock.patch.object(worker.aiohttp, "ClientSession", lambda *a, **k: session, create=True), \
+                 mock.patch.object(worker, "apply_batch", fake_apply):
+                totals = await worker.import_once(
+                    "postgresql://example/test", "http://source.test", "",
+                    "2026-12-10T08:00:00Z", 24.0,
+                    ("titles",), {}, 5.0, True, None, False, str(Path(tmp) / "mirror"), 30, {},
+                    base_seq=0, base_source_id=source_id, fetch_interval=0.0,
+                )
+        self.assertEqual(totals, {"files": 0, "rows": 0})
+        self.assertEqual(apply_calls, [])
+        writes = [
+            sql for sql, _ in conn.execute_calls
+            if not sql.startswith("SELECT pg_advisory_unlock")
+        ]
+        self.assertEqual(writes, [])
+        fetched = [url for url in session.requests if "/files/" in url]
+        self.assertEqual(len(fetched), 2)
+        self.assertIn("catalog-a-1.json.gz", fetched[0])
+        self.assertIn("catalog-a-2.json.gz", fetched[1])
+
+class ScratchTests(unittest.TestCase):
+    def test_build_scratch_update_kp_season_cards_uses_positive_range(self) -> None:
+        meta = meta_for(
+            [
+                {"name": "tmdb_id", "data_type": "integer", "identity": False, "generated": False},
+                {"name": "media_type", "data_type": "text", "identity": False, "generated": False},
+                {"name": "season_number", "data_type": "integer", "identity": False, "generated": False},
+            ],
+            ["tmdb_id", "media_type", "season_number"],
+        )
+        sql = worker.build_scratch_update(
+            meta,
+            "kp_season_cards",
+            [{"tmdb_id": 1, "media_type": "tv", "season_number": 1}],
+            frozenset(),
+        )
+        self.assertIn('"season_number" = 1000000000 + v.rn', sql)
+    def test_validate_no_scratch_values_covers_kp_season_cards_and_range(self) -> None:
+        captured: list[str] = []
+
+        class Conn:
+            async def fetch(self, sql, *args):
+                captured.append(sql)
+                return []
+
+        import asyncio
+        asyncio.run(worker.validate_no_scratch_values(Conn()))
+        self.assertEqual(len(captured), 1)
+        sql = captured[0]
+        self.assertIn('public."kp_season_cards"', sql)
+        self.assertIn('"season_number" >= 1000000000', sql)
+        self.assertIn('"episode_number" <= -1000000', sql)
+        self.assertNotIn('public."titles"', sql)
+    def test_validate_no_scratch_values_raises_on_leftovers(self) -> None:
+        class Conn:
+            async def fetch(self, sql, *args):
+                return [{"area": "episodes.episode_number", "rows": 2}]
+
+        import asyncio
+        with self.assertRaisesRegex(RuntimeError, "scratch values"):
+            asyncio.run(worker.validate_no_scratch_values(Conn()))
+
+class MixedOptionalBatchTests(unittest.TestCase):
+    def test_mixed_optional_distinguishes_missing_key_from_explicit_null(self) -> None:
+        meta = {
+            "titles": meta_for(
+                [
+                    {"name": "id", "data_type": "integer", "identity": False, "generated": False},
+                    {"name": "media_type", "data_type": "text", "identity": False, "generated": False},
+                    {"name": "tvdb_id", "data_type": "bigint", "identity": False, "generated": False},
+                ],
+                ["id", "media_type"],
+            )
+        }
+        rows = [
+            {"id": 1, "media_type": "movie"},
+            {"id": 2, "media_type": "movie", "tvdb_id": None},
+            {"id": 3, "media_type": "movie", "tvdb_id": 42},
+        ]
+        sql, payload = worker.build_upsert(meta["titles"], "titles", rows, frozenset())
+        self.assertIn("CASE WHEN j.data ? 'tvdb_id' THEN r.\"tvdb_id\" ELSE existing.\"tvdb_id\" END", sql)
+        self.assertIn('LEFT JOIN public."titles" AS existing', sql)
+        self.assertIn('"tvdb_id" = EXCLUDED."tvdb_id"', sql)
+        self.assertNotIn("COALESCE(EXCLUDED", sql)
+        decoded = json.loads(payload)
+        self.assertNotIn("tvdb_id", decoded[0])
+        self.assertIsNone(decoded[1]["tvdb_id"])
+        self.assertEqual(decoded[2]["tvdb_id"], 42)
+
+class LegacyCompatibilityTests(unittest.TestCase):
+    def _meta(self):
+        return {
+            "titles": meta_for(
+                [
+                    {"name": "id", "data_type": "integer", "identity": False, "generated": False},
+                    {"name": "media_type", "data_type": "text", "identity": False, "generated": False},
+                    {"name": "title_ru", "data_type": "text", "identity": False, "generated": False},
+                ],
+                ["id", "media_type"],
+            )
+        }
+
+    def test_legacy_items_minimal_manifest_and_payload_are_remapped(self) -> None:
+        meta = self._meta()
+        legacy_info = {"items_minimal": meta["titles"]}
+        legacy_snapshot = worker.schema_snapshot(legacy_info, ["125_recommendation_sync_guard.sql"])
+        self.assertIn("items_minimal", legacy_snapshot["tables"])
+        worker.validate_manifest_schema(
+            {"schema": legacy_snapshot}, meta,
+            ["125_recommendation_sync_guard.sql", "126_rename_items_minimal_to_titles.sql"],
+            ["titles"],
+        )
+        legacy_payload = {
+            "version": 1,
+            "tables": {
+                "items_minimal": {
+                    "upserts": [{"id": 1, "media_type": "movie", "title_ru": "Фильм"}],
+                    "deletes": [],
+                }
+            },
+        }
+        worker.validate_payload(legacy_payload, meta, ["titles"])
+        normalized = worker.normalize_legacy_payload_tables(legacy_payload)
+        self.assertIn("titles", normalized["tables"])
+        self.assertNotIn("items_minimal", normalized["tables"])
+
+    def test_legacy_schema_digest_matches_items_minimal_shape(self) -> None:
+        meta = self._meta()
+        legacy_digest = worker.schema_digest({"items_minimal": meta["titles"]})
+        self.assertEqual(worker.legacy_schema_digest(meta), legacy_digest)
+        self.assertNotEqual(worker.schema_digest(meta), legacy_digest)
+
+    def test_mixed_legacy_and_titles_payload_requires_reseed(self) -> None:
+        meta = self._meta()
+        with self.assertRaisesRegex(RuntimeError, "re-seed"):
+            worker.normalize_legacy_payload_tables({
+                "version": 1,
+                "tables": {"items_minimal": {}, "titles": {}},
+            })
+        snapshot = worker.schema_snapshot(meta, ["126"])
+        snapshot["tables"]["items_minimal"] = snapshot["tables"]["titles"]
+        with self.assertRaisesRegex(RuntimeError, "re-seed"):
+            worker.validate_manifest_schema(
+                {"schema": snapshot}, meta, ["126"], ["titles"],
+            )
+
+
+
+class LegacyImportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_import_accepts_legacy_items_minimal_file(self) -> None:
+        meta, manifest, routes, _ = _manifest_fixture(legacy=True)
+        source_id = manifest["source_id"]
+        manifest_one = {**manifest, "files": [manifest["files"][0]], "latest_seq": 1, "min_seq": 1}
+        routes = dict(routes)
+        routes["/manifest.json"] = (200, json.dumps(manifest_one).encode("utf-8"))
+        conn = _FakeConn(
+            columns=[("id", "integer"), ("media_type", "text"), ("title_ru", "text")],
+            migrations=["120_catalog_sync_applied_source_date.sql", "126_rename_items_minimal_to_titles.sql"],
+        )
+        session = _FakeHttpSession(routes)
+        async def connect(*args, **kwargs):
+            return conn
+        captured = {}
+        async def fake_apply(target, meta_arg, order, upserts, deletes, excluded, policies):
+            captured.update(upserts)
+            return 1
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True), \
+                 mock.patch.object(worker.aiohttp, "ClientSession", lambda *a, **k: session, create=True), \
+                 mock.patch.object(worker, "apply_batch", fake_apply):
+                totals = await worker.import_once(
+                    "postgresql://example/test", "http://source.test", "",
+                    "2026-12-10T08:00:00Z", 24.0,
+                    ("titles",), {}, 5.0, False, None, False, str(Path(tmp) / "mirror"), 30, {},
+                    base_seq=0, base_source_id=source_id, fetch_interval=0.0,
+                )
+        self.assertEqual(totals["files"], 1)
+        self.assertIn("titles", captured)
+        self.assertNotIn("items_minimal", captured)
+
+class PreflightSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preflight_version_uses_base_source_id_with_empty_applied(self) -> None:
+        source_id = "11111111-1111-1111-1111-111111111111"
+        wrong_source_id = "22222222-2222-2222-2222-222222222222"
+        meta = {"titles": meta_for(_meta_columns(), ["id", "media_type"])}
+        version_payload = {
+            "version": 1,
+            "source_id": wrong_source_id,
+            "latest_seq": 5,
+            "min_seq": 1,
+            "schema_hash": worker.schema_digest(meta),
+            "migrations": ["120_catalog_sync_applied_source_date.sql"],
+        }
+        routes = {"/version": (200, json.dumps(version_payload).encode("utf-8"))}
+        conn = _FakeConn(
+            columns=[("id", "integer"), ("media_type", "text"), ("title_ru", "text")],
+            migrations=["120_catalog_sync_applied_source_date.sql"],
+        )
+        session = _FakeHttpSession(routes)
+        async def connect(*args, **kwargs):
+            return conn
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True), \
+                 mock.patch.object(worker.aiohttp, "ClientSession", lambda *a, **k: session, create=True):
+                with self.assertRaisesRegex(RuntimeError, "source_id changed"):
+                    await worker.import_once(
+                        "postgresql://example/test", "http://source.test", "",
+                        "2026-12-10T08:00:00Z", 24.0,
+                        ("titles",), {}, 5.0, False, None, False, str(Path(tmp) / "mirror"), 30, {},
+                        base_seq=5, base_source_id=source_id, fetch_interval=0.0,
+                    )
+        # Version preflight must fail before downloading the manifest.
+        self.assertFalse(any(url.endswith("/manifest.json") for url in session.requests))
+
+        # Matching source_id + latest_seq == base_seq may return up to date.
+        version_payload["source_id"] = source_id
+        routes = {"/version": (200, json.dumps(version_payload).encode("utf-8"))}
+        conn = _FakeConn(
+            columns=[("id", "integer"), ("media_type", "text"), ("title_ru", "text")],
+            migrations=["120_catalog_sync_applied_source_date.sql"],
+        )
+        session = _FakeHttpSession(routes)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True), \
+                 mock.patch.object(worker.aiohttp, "ClientSession", lambda *a, **k: session, create=True):
+                totals = await worker.import_once(
+                    "postgresql://example/test", "http://source.test", "",
+                    "2026-12-10T08:00:00Z", 24.0,
+                    ("titles",), {}, 5.0, False, None, False, str(Path(tmp) / "mirror"), 30, {},
+                    base_seq=5, base_source_id=source_id, fetch_interval=0.0,
+                )
+        self.assertEqual(totals, {"files": 0, "rows": 0})
+        self.assertFalse(any(url.endswith("/manifest.json") for url in session.requests))
+
+class ImportCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_import_invalidates_api_cache_after_applying_changes(self) -> None:
+        meta, manifest, routes, _ = _manifest_fixture()
+        source_id = manifest["source_id"]
+        # Only one pending file: target already applied seq 1.
+        manifest_one = {**manifest, "files": [manifest["files"][1]], "latest_seq": 2, "min_seq": 2}
+        routes = dict(routes)
+        routes["/manifest.json"] = (200, json.dumps(manifest_one).encode("utf-8"))
+        conn = _FakeConn(
+            columns=[("id", "integer"), ("media_type", "text"), ("title_ru", "text")],
+            migrations=["120_catalog_sync_applied_source_date.sql"],
+            applied=[{
+                "file_name": "catalog-a-1.json.gz",
+                "sha256": "x",
+                "source_id": source_id,
+                "export_seq": 1,
+                "source_created_at": datetime(2026, 12, 10, 9, tzinfo=timezone.utc),
+                "applied_at": datetime(2026, 12, 10, 10, tzinfo=timezone.utc),
+            }],
+        )
+        session = _FakeHttpSession(routes)
+        async def connect(*args, **kwargs):
+            return conn
+        async def fake_apply(*args, **kwargs):
+            return 3
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(worker.asyncpg, "connect", connect, create=True), \
+                 mock.patch.object(worker.aiohttp, "ClientSession", lambda *a, **k: session, create=True), \
+                 mock.patch.object(worker, "apply_batch", fake_apply):
+                totals = await worker.import_once(
+                    "postgresql://example/test", "http://source.test", "",
+                    "2026-12-10T08:00:00Z", 24.0,
+                    ("titles",), {}, 5.0, False, None, False, str(Path(tmp) / "mirror"), 30, {},
+                    base_seq=0, base_source_id=source_id, fetch_interval=0.0,
+                )
+        self.assertEqual(totals["files"], 1)
+        self.assertEqual(totals["rows"], 3)
+        cache_deletes = [
+            (sql, args) for sql, args in conn.execute_calls
+            if "DELETE FROM api_response_cache" in sql
+        ]
+        self.assertEqual(len(cache_deletes), 1)
+        sql, args = cache_deletes[0]
+        self.assertIn("namespace LIKE ANY", sql)
+        self.assertEqual(tuple(args), ("title", "title@e%", "catalog", "catalog@e%", "tmdb-collection", "tmdb-collection@e%"))
+        self.assertTrue(any("INSERT INTO catalog_sync_applied" in sql for sql, _ in conn.execute_calls))
+
+class Legacy131Tests(unittest.TestCase):
+    def test_migration_131_is_optional_for_legacy_manifest(self) -> None:
+        self.assertIn("131", worker.OPTIONAL_MIGRATIONS)
+        self.assertEqual(
+            worker.manifest_migrations([
+                "130_cache_namespace_primary_key.sql",
+                "131_audit_performance_indexes.sql",
+            ]),
+            [],
+        )
 
 if __name__ == "__main__":
     unittest.main()

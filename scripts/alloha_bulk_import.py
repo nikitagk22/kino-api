@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from image_validation import valid_image_url  # noqa: E402
 from imdb_dataset import next_weekday_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
 from mapping_validation import normalize_title, title_similarity  # noqa: E402
 
 CATALOG_URL = os.environ["APBUGALL_CATALOG_URL"].rstrip("/")
@@ -929,16 +930,13 @@ async def run(
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
-        next_at = next_weekday_run_at(
-            datetime.now(timezone.utc), RUN_AT, TIMEZONE, WEEKDAY
-        )
-        print(f"next Alloha catalog: {next_at.isoformat()} ({RUN_AT} {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run(args)
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
-            print(f"Alloha catalog failed: {error!r}", flush=True)
+    return await run_scheduled_daemon(
+        lambda: run(args),
+        run_at=RUN_AT,
+        timezone_name=TIMEZONE,
+        weekday=WEEKDAY,
+        label="Alloha catalog",
+    )
 
 
 def main() -> None:

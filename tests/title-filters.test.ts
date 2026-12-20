@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countryFilterClause, minVotesClause, parseMinVotes } from "../lib/title-filters";
+import { countryFilterClause, createBoundedBooleanCache, minVotesClause, parseMinVotes } from "../lib/title-filters";
 
 describe("minVotes filter", () => {
   it("leaves the filter disabled when the parameter is absent", () => {
@@ -47,5 +47,23 @@ describe("country filter clause", () => {
       + " OR ((i.country_codes IS NULL OR cardinality(i.country_codes) = 0) AND string_to_array(replace(i.countries_ru, ', ', ','), ',') && $2::text[]))",
     );
     expect(clause.indexOf("i.country_codes @>")).toBeLessThan(clause.indexOf("i.countries_ru"));
+  });
+});
+
+describe("bounded boolean cache", () => {
+  it("evicts the least recently used entries and stays bounded", () => {
+    const cache = createBoundedBooleanCache(3);
+    cache.set("a", true);
+    cache.set("b", false);
+    cache.set("c", true);
+    expect(cache.get("a")).toBe(true);
+    cache.set("d", true);
+    expect(cache.size).toBe(3);
+    expect(cache.get("b")).toBeUndefined();
+    expect(cache.get("a")).toBe(true);
+    expect(cache.get("c")).toBe(true);
+    expect(cache.get("d")).toBe(true);
+    for (let index = 0; index < 100; index += 1) cache.set(`k${index}`, index % 2 === 0);
+    expect(cache.size).toBe(3);
   });
 });

@@ -112,22 +112,132 @@ function resetFromHeaders(headers: Pick<Headers, "get">): Date | null {
   return parseResetAt(headers.get("x-usagelimit-reset") ?? headers.get("x-ratelimit-reset"));
 }
 
-export async function acquireProviderToken(
+export interface ProviderQuotaOptions {
+  /** Overall deadline for acquiring a token/quota slot. */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface ProviderTokenResult {
+  acquired: boolean;
+  /** Estimated wait until the next token is available when not acquired. */
+  retryAfterSec: number;
+}
+
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (completed: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(completed);
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(true), ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+const DEFAULT_QUOTA_TIMEOUT_MS = 10_000;
+const MAX_TOKEN_ATTEMPTS = 1_000;
+
+/**
+ * Acquire a provider token without holding a DB client during waits.
+ * Returns the token decision plus an estimated retry delay instead of silently
+ * succeeding after a fixed attempt count.
+ */
+export async function acquireProviderTokenWithRetryAfter(
   provider: string,
   capacity: number,
   refillPerSec: number,
-): Promise<void> {
-  for (let attempt = 0; attempt < 120; attempt += 1) {
+  options: ProviderQuotaOptions = {},
+): Promise<ProviderTokenResult> {
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS);
+  const deadline = Date.now() + timeoutMs;
+  let lastWaitSec = 0;
+
+  for (let attempt = 0; attempt < MAX_TOKEN_ATTEMPTS; attempt += 1) {
+    if (options.signal?.aborted) {
+      return { acquired: false, retryAfterSec: Math.max(1, Math.ceil(lastWaitSec || 1)) };
+    }
     const result = await query<{ wait_seconds: number }>(
       "SELECT acquire_provider_token($1,$2,$3) AS wait_seconds",
       [provider, capacity, refillPerSec],
     );
     const waitSeconds = Number(result.rows[0]?.wait_seconds ?? 0);
-    if (!Number.isFinite(waitSeconds) || waitSeconds <= 0) return;
-
+    if (!Number.isFinite(waitSeconds) || waitSeconds <= 0) {
+      return { acquired: true, retryAfterSec: 0 };
+    }
+    lastWaitSec = waitSeconds;
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      return { acquired: false, retryAfterSec: Math.max(1, Math.ceil(waitSeconds)) };
+    }
     const jitter = Math.floor(Math.random() * 50);
     const waitMs = Math.min(5_000, Math.max(25, Math.ceil(waitSeconds * 1_000) + jitter));
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    if (waitMs >= remainingMs) {
+      // Waiting for the refill would exceed the caller's request budget.
+      return { acquired: false, retryAfterSec: Math.max(1, Math.ceil(waitSeconds)) };
+    }
+    const completed = await abortableSleep(waitMs, options.signal);
+    if (!completed) {
+      return { acquired: false, retryAfterSec: Math.max(1, Math.ceil(waitSeconds)) };
+    }
+  }
+  return { acquired: false, retryAfterSec: Math.max(1, Math.ceil(lastWaitSec || 1)) };
+}
+
+export async function acquireProviderToken(
+  provider: string,
+  capacity: number,
+  refillPerSec: number,
+  options: ProviderQuotaOptions = {},
+): Promise<boolean> {
+  return (await acquireProviderTokenWithRetryAfter(provider, capacity, refillPerSec, options)).acquired;
+}
+
+/**
+ * Fixed one-second distributed window shared by API replicas. Never holds a
+ * query-pool client while waiting and gives up at the deadline/abort signal.
+ */
+export async function acquireDistributedQuota(
+  provider: string,
+  limit: number,
+  options: ProviderQuotaOptions = {},
+): Promise<boolean> {
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (options.signal?.aborted) return false;
+    const result = await query<{ requests: number; window_started_at: string | Date }>(
+      `INSERT INTO provider_rate_limits (provider,window_started_at,requests,updated_at)
+       VALUES ($1,NOW(),1,NOW())
+       ON CONFLICT (provider) DO UPDATE SET
+         requests=CASE
+           WHEN provider_rate_limits.window_started_at < NOW()-INTERVAL '1 second' THEN 1
+           WHEN provider_rate_limits.requests < $2 THEN provider_rate_limits.requests+1
+           ELSE provider_rate_limits.requests
+         END,
+         window_started_at=CASE
+           WHEN provider_rate_limits.window_started_at < NOW()-INTERVAL '1 second' THEN NOW()
+           ELSE provider_rate_limits.window_started_at
+         END,
+         updated_at=NOW()
+       RETURNING requests,window_started_at`, [provider, limit],
+    );
+    const row = result.rows[0];
+    if (!row || row.requests <= limit) return true;
+    const elapsed = Date.now() - new Date(row.window_started_at).getTime();
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return false;
+    const waitMs = Math.min(remainingMs, Math.max(25, Math.min(1_000, 1_000 - elapsed)));
+    const completed = await abortableSleep(waitMs, options.signal);
+    if (!completed) return false;
   }
 }
 

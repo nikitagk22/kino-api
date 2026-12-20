@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parse } from "yaml";
+import { checkRuntimeConfig } from "./runtime-config";
 
 /**
  * Единый файл конфигурации Kino API.
@@ -154,30 +155,23 @@ function expand(value: unknown, env: NodeJS.ProcessEnv, warnings: string[]): unk
 }
 
 export function findKinoConfigPath(explicit?: string): string | null {
-  const candidates: string[] = [];
-  if (explicit) candidates.push(explicit);
-  if (process.env.KINO_CONFIG_FILE) candidates.push(process.env.KINO_CONFIG_FILE);
-  candidates.push(...DEFAULT_PATHS);
-  const seen = new Set<string>();
+  // Explicit path (argument or KINO_CONFIG_FILE) disables the default search:
+  // a missing explicit file means compatibility mode, not a silent fallback to
+  // another installation's config.
+  const explicitPath = explicit ?? process.env.KINO_CONFIG_FILE;
+  const candidates = explicitPath ? [explicitPath] : DEFAULT_PATHS;
   for (const candidate of candidates) {
     const path = resolve(candidate);
-    if (seen.has(path)) continue;
-    seen.add(path);
     if (existsSync(path)) return path;
   }
   return null;
 }
 
 export function findKinoDefaultsPath(explicit?: string): string | null {
-  const candidates: string[] = [];
-  if (explicit) candidates.push(explicit);
-  if (process.env.KINO_DEFAULTS_FILE) candidates.push(process.env.KINO_DEFAULTS_FILE);
-  candidates.push(...DEFAULT_ENV_PATHS);
-  const seen = new Set<string>();
+  const explicitPath = explicit ?? process.env.KINO_DEFAULTS_FILE;
+  const candidates = explicitPath ? [explicitPath] : DEFAULT_ENV_PATHS;
   for (const candidate of candidates) {
     const path = resolve(candidate);
-    if (seen.has(path)) continue;
-    seen.add(path);
     if (existsSync(path)) return path;
   }
   return null;
@@ -230,50 +224,71 @@ export function buildKinoConfigEnv(
   return { applied, warnings };
 }
 
-const appliedEnv = new Map<string, string | undefined>();
-const appliedDefaults = new Map<string, string | undefined>();
+// Original process environment values for every key mutated by YAML or
+// defaults.  Interpolation must always see the pre-YAML baseline so that
+// `literal -> ${VAR}` does not freeze to the previous YAML value.
+const mutatedEnv = new Map<string, string | undefined>();
 let loaded: LoadedKinoConfig | null = null;
 let watchedPath: string | null = null;
 let watchedMtime = 0;
+let watchedMissing = false;
 let watcherStarted = false;
 let watcherTimer: NodeJS.Timeout | null = null;
 
-function restoreMissing(next: Record<string, string>): void {
-  for (const [key, previous] of appliedEnv) {
-    if (key in next) continue;
-    if (previous === undefined) delete process.env[key];
-    else process.env[key] = previous;
-    appliedEnv.delete(key);
+function rememberOriginal(key: string): void {
+  if (!mutatedEnv.has(key)) mutatedEnv.set(key, process.env[key]);
+}
+
+function restoreMutatedEnv(): void {
+  for (const [key, original] of mutatedEnv) {
+    if (original === undefined) delete process.env[key];
+    else process.env[key] = original;
   }
 }
 
-function applyDefaults(defaults: Record<string, string>, skip: Set<string>): Record<string, string> {
-  const applied: Record<string, string> = {};
+function expansionEnv(defaults: Record<string, string>): NodeJS.ProcessEnv {
+  const baseline: NodeJS.ProcessEnv = { ...process.env };
+  for (const [key, original] of mutatedEnv) {
+    if (original === undefined) delete baseline[key];
+    else baseline[key] = original;
+  }
+  return { ...defaults, ...baseline };
+}
+
+function candidateEnv(
+  defaults: Record<string, string>,
+  applied: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const candidate = expansionEnv(defaults);
+  for (const [key, value] of Object.entries(applied)) candidate[key] = value;
+  return candidate;
+}
+
+function applyEnv(
+  defaults: Record<string, string>,
+  applied: Record<string, string>,
+): void {
+  restoreMutatedEnv();
   for (const [key, value] of Object.entries(defaults)) {
-    if (skip.has(key) || process.env[key] !== undefined) continue;
-    appliedDefaults.set(key, process.env[key]);
+    if (key in applied || process.env[key] !== undefined) continue;
+    rememberOriginal(key);
     process.env[key] = value;
-    applied[key] = value;
   }
-  return applied;
-}
-
-function restoreDefaults(): void {
-  for (const [key, previous] of appliedDefaults) {
-    if (previous === undefined) delete process.env[key];
-    else process.env[key] = previous;
+  for (const [key, value] of Object.entries(applied)) {
+    rememberOriginal(key);
+    process.env[key] = value;
   }
-  appliedDefaults.clear();
 }
 
 export function loadKinoConfig(explicit?: string): KinoConfigLoadResult {
   const defaults = loadKinoDefaults();
   const path = findKinoConfigPath(explicit);
   if (!path) {
-    if (loaded) restoreMissing({});
+    applyEnv(defaults, {});
     loaded = null;
     watchedPath = null;
-    applyDefaults(defaults, new Set());
+    watchedMtime = 0;
+    watchedMissing = false;
     return { config: null, applied: {}, warnings: [] };
   }
   const text = readFileSync(/*turbopackIgnore: true*/ path, "utf8");
@@ -290,16 +305,18 @@ export function loadKinoConfig(explicit?: string): KinoConfigLoadResult {
     throw new Error(`kino.yml: поддерживается version=${KINO_CONFIG_VERSION}, получено ${String(version)}`);
   }
 
-  const { applied, warnings } = buildKinoConfigEnv(data, { ...defaults, ...process.env });
-  restoreMissing(applied);
-  applyDefaults(defaults, new Set(Object.keys(applied)));
-  for (const [key, value] of Object.entries(applied)) {
-    if (!appliedEnv.has(key)) appliedEnv.set(key, process.env[key]);
-    process.env[key] = value;
+  const { applied, warnings } = buildKinoConfigEnv(data, expansionEnv(defaults));
+  if (process.env.NODE_ENV === "production") {
+    const check = checkRuntimeConfig(candidateEnv(defaults, applied));
+    if (!check.valid) {
+      throw new Error(`Runtime configuration is invalid: ${check.issues.join("; ")}`);
+    }
   }
+  applyEnv(defaults, applied);
   loaded = { path, data, warnings };
   watchedPath = path;
   watchedMtime = statSync(/*turbopackIgnore: true*/ path).mtimeMs;
+  watchedMissing = false;
   return { config: loaded, applied, warnings };
 }
 
@@ -327,16 +344,33 @@ export function startKinoConfigWatcher(): LoadedKinoConfig | null {
       return;
     }
     try {
-      const mtime = statSync(/*turbopackIgnore: true*/ watchedPath).mtimeMs;
+      let mtime: number;
+      try {
+        mtime = statSync(/*turbopackIgnore: true*/ watchedPath).mtimeMs;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          if (!watchedMissing) {
+            console.warn("[config] file removed; keeping current values until restart");
+            watchedMissing = true;
+            watchedMtime = -1;
+          }
+          return;
+        }
+        throw error;
+      }
       if (mtime === watchedMtime) return;
       const reloaded = loadKinoConfig(watchedPath);
       if (reloaded.config) {
         console.info(`[config] reloaded ${reloaded.config.path}`);
       }
+      watchedMissing = false;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        console.warn("[config] file removed; keeping current values until restart");
-        watchedPath = null;
+        if (!watchedMissing) {
+          console.warn("[config] file removed; keeping current values until restart");
+          watchedMissing = true;
+          watchedMtime = -1;
+        }
         return;
       }
       console.error(`[config] reload failed: ${(error as Error).message}`);
@@ -355,10 +389,10 @@ export function resetKinoConfigForTests(): void {
   if (watcherTimer) clearInterval(watcherTimer);
   watcherTimer = null;
   watcherStarted = false;
-  restoreMissing({});
-  restoreDefaults();
-  appliedEnv.clear();
+  restoreMutatedEnv();
+  mutatedEnv.clear();
   loaded = null;
   watchedPath = null;
   watchedMtime = 0;
+  watchedMissing = false;
 }

@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
 
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.environ["DB_PORT"])
@@ -356,18 +357,12 @@ async def run_once(args: argparse.Namespace) -> int:
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
-        next_at = next_run_at(datetime.now(timezone.utc), args.run_at, args.timezone)
-        print(
-            f"next TMDB collections sync: {next_at.isoformat()} "
-            f"({args.run_at} {args.timezone})",
-            flush=True,
-        )
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run_once(args)
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
-            print(f"TMDB collections sync failed: {error!r}", flush=True)
+    return await run_scheduled_daemon(
+        lambda: run_once(args),
+        run_at=args.run_at,
+        timezone_name=args.timezone,
+        label="TMDB collections sync",
+    )
 
 
 def main() -> None:

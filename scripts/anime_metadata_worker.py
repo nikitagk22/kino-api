@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import anime_id_audit  # noqa: E402
 import anime_ratings_refresh  # noqa: E402
+from worker_runtime import await_with_stop, install_stop_handlers, sleep_or_stop  # noqa: E402
 
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.environ["DB_PORT"])
@@ -117,19 +118,20 @@ async def run(args: argparse.Namespace) -> int:
         max_size=1,
         server_settings={"application_name": "anime-metadata-worker"},
     )
+    stop = install_stop_handlers()
     try:
-        while True:
+        while not stop.is_set():
             lock_connection = await acquire_lock(pool)
             if lock_connection is None:
                 print("anime cycle skipped: another worker holds the lock", flush=True)
             else:
                 try:
-                    await cycle(args)
+                    await await_with_stop(cycle(args), stop)
                 except Exception as error:  # noqa: BLE001 - keep the daemon alive
                     print(f"anime cycle failed: {error!r}", flush=True)
                 finally:
                     await release_lock(pool, lock_connection)
-            if not args.daemon:
+            if not args.daemon or stop.is_set():
                 return 0
             next_at = datetime.now(timezone.utc).timestamp() + INTERVAL
             print(
@@ -137,9 +139,11 @@ async def run(args: argparse.Namespace) -> int:
                 f"({datetime.fromtimestamp(next_at, timezone.utc).isoformat()})",
                 flush=True,
             )
-            await asyncio.sleep(INTERVAL)
+            if await sleep_or_stop(INTERVAL, stop):
+                break
     finally:
         await pool.close()
+    return 0
 
 
 def main() -> None:

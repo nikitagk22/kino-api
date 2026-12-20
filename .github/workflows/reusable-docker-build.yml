@@ -87,6 +87,18 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v4.4.1
 
+      - name: Verify image tags do not already exist
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          for tag in "${VERSION}" "v${VERSION}"; do
+            if docker buildx imagetools inspect "${REGISTRY}/${IMAGE}:${tag}" >/dev/null 2>&1; then
+              echo "::error::Image tag ${REGISTRY}/${IMAGE}:${tag} already exists; refusing to overwrite an existing release image."
+              exit 1
+            fi
+          done
+
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v6.2.0

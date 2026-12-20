@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
 
 ALIASES = ("top250-movies", "top250-tv", "popular-movies", "popular-tv", "popular")
 DEFAULT_BASE_URL = os.environ["API_BASE_URL"]
@@ -59,7 +60,7 @@ def pages_to_fetch(total_pages: int, max_pages: int) -> List[int]:
 
 
 def api_key_from_env() -> str:
-    raw = os.environ["API_KEYS"]
+    raw = os.environ.get("API_KEYS", "")
     for value in raw.split(","):
         value = value.strip()
         if value:
@@ -181,18 +182,12 @@ async def run(args: argparse.Namespace) -> int:
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
-        next_at = next_run_at(datetime.now(timezone.utc), args.run_at, args.timezone)
-        print(
-            f"next collections sync: {next_at.isoformat()} "
-            f"({args.run_at} {args.timezone})",
-            flush=True,
-        )
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run(args)
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
-            print(f"collections sync failed: {error!r}", flush=True)
+    return await run_scheduled_daemon(
+        lambda: run(args),
+        run_at=args.run_at,
+        timezone_name=args.timezone,
+        label="collections sync",
+    )
 
 
 def positive_int(value: str) -> int:

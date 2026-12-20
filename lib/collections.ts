@@ -16,9 +16,10 @@ const COLLECTIONS: Record<CollectionAlias, string> = {
 };
 
 export function resolveCollection(value: string): { alias: CollectionAlias; type: string } | null {
-  const alias = value.trim().toLowerCase() as CollectionAlias;
-  const type = COLLECTIONS[alias];
-  return type ? { alias, type } : null;
+  const alias = value.trim().toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(COLLECTIONS, alias)) return null;
+  const typedAlias = alias as CollectionAlias;
+  return { alias: typedAlias, type: COLLECTIONS[typedAlias] };
 }
 
 function text(value: unknown): string | null {

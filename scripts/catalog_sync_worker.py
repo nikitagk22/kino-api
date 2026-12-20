@@ -73,7 +73,7 @@ DATA_UNRELATED_MIGRATIONS = frozenset({"124", "127"})
 # schema.  Targets that have not applied the migration keep validating and
 # importing the old table shape; newer targets accept payloads both with and
 # without the optional keys and never null out local values from old files.
-OPTIONAL_MIGRATIONS = frozenset({"128", "129", "130"})
+OPTIONAL_MIGRATIONS = frozenset({"128", "129", "130", "131"})
 OPTIONAL_SYNC_COLUMNS: dict[str, frozenset[str]] = {
     "titles": frozenset({
         "tmdb_collection",
@@ -122,6 +122,8 @@ MIRROR_FULL_SHA_MAX_BYTES = 1024 * 1024 * 1024
 # hot path.  Partial unique indexes cannot be deferred, and the source workers
 # use the corresponding ON CONFLICT arbiters, so deferrable constraints are not
 # an option.
+SCRATCH_NEGATIVE_BASE = -1_000_000
+SCRATCH_POSITIVE_BASE = 1_000_000_000
 SCRATCH_COLUMNS: dict[str, tuple[str, ...]] = {
     "titles": ("kp_id", "rating_kp", "votes_kp", "imdb_id", "rating_imdb", "votes_imdb"),
     "episodes": ("episode_number",),
@@ -155,6 +157,27 @@ UNIQUE_CONFLICT_KEYS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# The export schedule is 09:00/23:30 (at most 14.5 hours apart), and a dump
+# can finish on a retry hours after the 08:00 start.  The first change file
+# after a fresh seed may therefore be older than the old 4-hour default.
+DEFAULT_MAX_GAP_HOURS = 24.0
+
+# Table rename from migration 126.  Old pre-126 manifests/files are remapped
+# when both the legacy and new table shape are unambiguous; a mixed payload
+# requires a fresh seed instead of guessing.
+LEGACY_TABLE_RENAMES = {"items_minimal": "titles"}
+
+# Catalog sync invalidates only API-derived response cache namespaces.  Worker
+# technical caches (mapping source ETags, etc.) stay untouched.
+API_CACHE_NAMESPACE_PATTERNS = (
+    "title",
+    "title@e%",
+    "catalog",
+    "catalog@e%",
+    "tmdb-collection",
+    "tmdb-collection@e%",
+)
+
 TABLE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 FILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 RUN_AT_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -166,6 +189,10 @@ def quote_ident(value: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError("identifier must be a non-empty string")
     return '"' + value.replace('"', '""') + '"'
+
+
+def sql_string_literal(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
 
 
 def validate_table_name(value: str) -> str:
@@ -424,6 +451,7 @@ def validate_manifest_schema(
     local_migrations: Iterable[str],
     tables: Iterable[str],
 ) -> None:
+    manifest = normalize_legacy_manifest_tables(manifest)
     schema = manifest.get("schema")
     if not isinstance(schema, dict):
         raise RuntimeError("sync manifest has no schema")
@@ -470,6 +498,22 @@ def schema_tables(meta: Mapping[str, TableMeta]) -> dict[str, Any]:
     }
 
 
+def legacy_schema_digest(meta: Mapping[str, TableMeta]) -> str:
+    """Digest of the same schema as it was exported before migration 126."""
+    reverse_renames = {new: old for old, new in LEGACY_TABLE_RENAMES.items()}
+    tables = {
+        reverse_renames.get(table, table): info
+        for table, info in schema_tables(meta).items()
+    }
+    payload = json.dumps(
+        {"tables": tables},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def schema_digest(meta: Mapping[str, TableMeta]) -> str:
     """Stable hash of the synced table shapes, comparable on source and target."""
     payload = json.dumps(
@@ -479,6 +523,61 @@ def schema_digest(meta: Mapping[str, TableMeta]) -> str:
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def normalize_legacy_manifest_tables(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Map pre-126 ``items_minimal`` entries to ``titles``.
+
+    Migration 126 was a pure rename, so old manifests/files remain valid for a
+    renamed target.  A manifest that contains both names is ambiguous and must
+    be re-seeded instead of guessing which snapshot it describes.
+    """
+    normalized = dict(manifest)
+    schema = normalized.get("schema")
+    if isinstance(schema, dict):
+        tables = schema.get("tables")
+        if isinstance(tables, dict) and "items_minimal" in tables:
+            if "titles" in tables:
+                raise RuntimeError(
+                    "sync manifest contains both items_minimal and titles; re-seed the target from a fresh dump"
+                )
+            renamed = dict(tables)
+            renamed["titles"] = renamed.pop("items_minimal")
+            normalized["schema"] = {**schema, "tables": renamed}
+    files = normalized.get("files")
+    if isinstance(files, list):
+        changed = False
+        normalized_files = []
+        for entry in files:
+            if isinstance(entry, dict) and isinstance(entry.get("tables"), dict):
+                entry_tables = entry["tables"]
+                if "items_minimal" in entry_tables:
+                    if "titles" in entry_tables:
+                        raise RuntimeError(
+                            "sync manifest file contains both items_minimal and titles; re-seed the target from a fresh dump"
+                        )
+                    renamed = dict(entry_tables)
+                    renamed["titles"] = renamed.pop("items_minimal")
+                    entry = {**entry, "tables": renamed}
+                    changed = True
+            normalized_files.append(entry)
+        if changed:
+            normalized["files"] = normalized_files
+    return normalized
+
+
+def normalize_legacy_payload_tables(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Map a pre-126 ``items_minimal`` payload table key to ``titles``."""
+    data = payload.get("tables")
+    if not isinstance(data, dict) or "items_minimal" not in data:
+        return dict(payload)
+    if "titles" in data:
+        raise RuntimeError(
+            "catalog sync file contains both items_minimal and titles; re-seed the target from a fresh dump"
+        )
+    tables = dict(data)
+    tables["titles"] = tables.pop("items_minimal")
+    return {**payload, "tables": tables}
 
 
 def version_schema_matches(
@@ -755,10 +854,12 @@ def build_upsert(
 ) -> tuple[str, str]:
     columns = [column for column in meta["columns"] if not column["generated"]]
     optional = OPTIONAL_SYNC_COLUMNS.get(table, frozenset())
-    uniform_optional: set[str] = set()
+    nonuniform_optional: set[str] = set()
     if optional and rows:
         # Mixed exports can appear around a migration.  Include an optional
-        # column when any row carries it; rows missing the key populate NULL.
+        # column when any row carries it.  Distinguish a missing JSON key
+        # (legacy row: preserve the target value) from an explicit null
+        # (row carrying the key: clear the target value).
         present = {
             name for name in optional
             if any(name in row for row in rows)
@@ -767,6 +868,7 @@ def build_upsert(
             name for name in present
             if all(name in row for row in rows)
         }
+        nonuniform_optional = present - uniform_optional
         columns = [
             column for column in columns
             if column["name"] not in optional or column["name"] in present
@@ -787,16 +889,10 @@ def build_upsert(
         raise RuntimeError(f"newer_wins requires an updated_at column on {table}")
     conflict = f"ON CONFLICT ({', '.join(quote_ident(name) for name in primary_key)}) DO "
     if updates:
-        assignments = []
-        for name in updates:
-            if name in optional and name not in uniform_optional:
-                # A legacy row without this optional key must not null out a
-                # newer target value; rows that carry the key still upsert it.
-                assignments.append(
-                    f"{quote_ident(name)} = COALESCE(EXCLUDED.{quote_ident(name)}, t.{quote_ident(name)})"
-                )
-            else:
-                assignments.append(f"{quote_ident(name)} = EXCLUDED.{quote_ident(name)}")
+        assignments = [
+            f"{quote_ident(name)} = EXCLUDED.{quote_ident(name)}"
+            for name in updates
+        ]
         conflict += "UPDATE SET " + ", ".join(assignments)
         if policy == "newer_wins":
             conflict += (
@@ -805,11 +901,38 @@ def build_upsert(
             )
     else:
         conflict += "NOTHING"
-    sql = (
-        f"INSERT INTO public.{quote_ident(table)} AS t ({column_sql}){override} "
-        f"SELECT {column_sql} FROM jsonb_populate_recordset(NULL::public.{quote_ident(table)}, $1::jsonb) "
-        f"{conflict}"
-    )
+    if nonuniform_optional:
+        # For rows without the optional key, prefill EXCLUDED from the
+        # existing target row.  A row with the key (including an explicit
+        # JSON null) still overwrites it via plain EXCLUDED assignment.
+        expressions = []
+        for name in column_names:
+            if name in nonuniform_optional:
+                expressions.append(
+                    f"CASE WHEN j.data ? {sql_string_literal(name)} "
+                    f"THEN r.{quote_ident(name)} ELSE existing.{quote_ident(name)} END"
+                )
+            else:
+                expressions.append(f"r.{quote_ident(name)}")
+        join_conditions = " AND ".join(
+            f"existing.{quote_ident(name)} = r.{quote_ident(name)}"
+            for name in primary_key
+        )
+        source = (
+            "FROM jsonb_array_elements($1::jsonb) AS j(data) "
+            f"CROSS JOIN LATERAL jsonb_populate_record(NULL::public.{quote_ident(table)}, j.data) AS r "
+            f"LEFT JOIN public.{quote_ident(table)} AS existing ON {join_conditions}"
+        )
+        sql = (
+            f"INSERT INTO public.{quote_ident(table)} AS t ({column_sql}){override} "
+            f"SELECT {', '.join(expressions)} {source} {conflict}"
+        )
+    else:
+        sql = (
+            f"INSERT INTO public.{quote_ident(table)} AS t ({column_sql}){override} "
+            f"SELECT {column_sql} FROM jsonb_populate_recordset(NULL::public.{quote_ident(table)}, $1::jsonb) "
+            f"{conflict}"
+        )
     return sql, json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -914,10 +1037,16 @@ def build_scratch_update(
     else:
         # kp_season_cards has CHECK (season_number > 0); the other numeric
         # unique keys have no positive CHECK and safely accept negative values.
-        base = 1000000000 if table == "kp_season_cards" else -1000000
-        assignments = ", ".join(
-            f"{quote_ident(name)} = {base} - v.rn" for name in columns
-        )
+        if table == "kp_season_cards":
+            assignments = ", ".join(
+                f"{quote_ident(name)} = {SCRATCH_POSITIVE_BASE} + v.rn"
+                for name in columns
+            )
+        else:
+            assignments = ", ".join(
+                f"{quote_ident(name)} = {SCRATCH_NEGATIVE_BASE} - v.rn"
+                for name in columns
+            )
         source = (
             "(SELECT *, row_number() OVER () AS rn "
             "FROM jsonb_populate_recordset(NULL::public.%s, $1::jsonb))"
@@ -1046,16 +1175,20 @@ async def apply_batch(
 
 
 async def validate_no_scratch_values(target: asyncpg.Connection) -> None:
-    """Fail the import if a previous conflict left a negative scratch key."""
+    """Fail the import if a previous conflict left a scratch unique key."""
     checks: list[str] = []
     for table, columns in SCRATCH_COLUMNS.items():
-        if table in {"titles", "kp_season_cards"}:
+        if table == "titles":
             continue
         for column in columns:
+            if table == "kp_season_cards":
+                condition = f"{quote_ident(column)} >= {SCRATCH_POSITIVE_BASE}"
+            else:
+                condition = f"{quote_ident(column)} <= {SCRATCH_NEGATIVE_BASE}"
             checks.append(
                 f"SELECT '{table}.{column}' AS area, count(*) AS rows "
                 f"FROM public.{quote_ident(table)} "
-                f"WHERE {quote_ident(column)} <= -1000000000"
+                f"WHERE {condition}"
             )
     if not checks:
         return
@@ -1308,7 +1441,11 @@ async def release_advisory_lock(conn: asyncpg.Connection, name: str) -> None:
         LOG.exception("could not release catalog sync advisory lock %s", name)
 
 
-async def load_source_state(conn: asyncpg.Connection) -> tuple[str, int]:
+async def load_source_state(
+    conn: asyncpg.Connection,
+    *,
+    create: bool = True,
+) -> tuple[str | None, int]:
     try:
         row = await conn.fetchrow(
             "SELECT source_id::text AS source_id, last_export_seq "
@@ -1320,6 +1457,8 @@ async def load_source_state(conn: asyncpg.Connection) -> tuple[str, int]:
         raise RuntimeError("catalog_sync_state is missing; apply migration 123") from exc
     if row is not None:
         return str(row["source_id"]), int(row["last_export_seq"])
+    if not create:
+        return None, 0
     source_id = str(uuid.uuid4())
     await conn.execute(
         "INSERT INTO catalog_sync_state (singleton, source_id, last_export_seq) "
@@ -1426,7 +1565,6 @@ async def export_once(
     max_file_bytes: int = 0,
 ) -> dict[str, int]:
     files_dir = Path(export_dir) / "files"
-    files_dir.mkdir(parents=True, exist_ok=True)
     conn = await asyncpg.connect(source_dsn, command_timeout=180)
     totals = {"files": 0, "rows": 0, "batches": 0}
     locked = False
@@ -1439,7 +1577,38 @@ async def export_once(
         meta = await load_meta(conn, tables)
         order = topological_order(meta)
         migrations = [row["name"] for row in await conn.fetch("SELECT name FROM api_migrations ORDER BY name")]
+        max_rows = None if max_batches is None else max(0, batch_size * max_batches)
+        if max_batches is not None and max_rows <= 0:
+            return totals
+        if dry_run:
+            # Dry-run is strictly read-only: no state insert, no files, no
+            # manifest write.  Use the same snapshot query to report the
+            # pending prefix that a real export would process.
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                max_id = await read_export_max_id(conn, tables, max_rows)
+                counts = await conn.fetchrow(
+                    """
+                    SELECT count(*) FILTER (WHERE operation = 'delete') AS deletes,
+                           count(*) FILTER (WHERE operation = 'upsert') AS upserts
+                      FROM catalog_sync_outbox
+                     WHERE table_name = ANY($1::text[])
+                       AND id <= $2
+                    """,
+                    list(tables),
+                    max_id,
+                )
+                LOG.info(
+                    "[dry-run] prefix id<=%s deletes=%s upserts=%s",
+                    max_id,
+                    counts["deletes"],
+                    counts["upserts"],
+                )
+                return totals
+
+        files_dir.mkdir(parents=True, exist_ok=True)
         source_id, state_seq = await load_source_state(conn)
+        if not source_id:
+            raise RuntimeError("catalog_sync_state has no singleton row; re-run catalog export initialization")
 
         manifest = read_manifest(export_dir)
         legacy_manifest = any(
@@ -1463,9 +1632,6 @@ async def export_once(
         manifest["schema"] = schema
         manifest["schema_hash"] = schema_hash
 
-        max_rows = None if max_batches is None else max(0, batch_size * max_batches)
-        if max_batches is not None and max_rows <= 0:
-            return totals
         start_seq = max(state_seq, int(manifest.get("latest_seq") or 0))
         next_seq = start_seq
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1478,25 +1644,6 @@ async def export_once(
         # this read-only snapshot could not see rows changed during the export.
         async with conn.transaction(isolation="repeatable_read", readonly=True):
             max_id = await read_export_max_id(conn, tables, max_rows)
-            if dry_run:
-                counts = await conn.fetchrow(
-                    """
-                    SELECT count(*) FILTER (WHERE operation = 'delete') AS deletes,
-                           count(*) FILTER (WHERE operation = 'upsert') AS upserts
-                      FROM catalog_sync_outbox
-                     WHERE table_name = ANY($1::text[])
-                       AND id <= $2
-                    """,
-                    list(tables),
-                    max_id,
-                )
-                LOG.info(
-                    "[dry-run] prefix id<=%s deletes=%s upserts=%s",
-                    max_id,
-                    counts["deletes"],
-                    counts["upserts"],
-                )
-                return totals
 
             # Deletes first, children before parents.  This frees unique keys
             # before the upserts and makes a delete+recreate in the same prefix
@@ -1727,6 +1874,7 @@ async def fetch_bytes(
 
 
 def validate_payload(payload: Mapping[str, Any], meta: Mapping[str, TableMeta], tables: Iterable[str]) -> None:
+    payload = normalize_legacy_payload_tables(payload)
     if payload.get("version") != 1:
         raise RuntimeError("unsupported catalog sync file version")
     data = payload.get("tables")
@@ -1790,6 +1938,21 @@ async def sync_sequences(conn: asyncpg.Connection, tables: Iterable[str]) -> Non
             await conn.execute(
                 "SELECT setval($1::regclass, $2, true)", sequence, max_id
             )
+
+
+async def invalidate_api_response_cache(conn: asyncpg.Connection) -> str:
+    """Drop API response cache rows derived from catalog tables.
+
+    Only title/catalog namespaces (including epoch-suffixed variants) are
+    removed.  Technical namespaces such as mapping source ETags are not API
+    responses and stay intact.
+    """
+    patterns = list(API_CACHE_NAMESPACE_PATTERNS)
+    placeholders = ", ".join(f"${index}" for index in range(1, len(patterns) + 1))
+    return await conn.execute(
+        f"DELETE FROM api_response_cache WHERE namespace LIKE ANY(ARRAY[{placeholders}]::text[])",
+        *patterns,
+    )
 
 
 def plan_pending_files(
@@ -1897,6 +2060,7 @@ async def import_once(
         effective_source_id = next(iter(source_ids), None)
         if base_source_id and effective_source_id and effective_source_id != base_source_id:
             raise RuntimeError("target seed source_id differs from CATALOG_SYNC_BASE_SOURCE_ID; re-seed")
+        preflight_source_id = effective_source_id or (base_source_id or None)
         last_seq = max(
             ([int(row["export_seq"]) for row in applied_rows] or [int(base_seq or 0)])
         )
@@ -1919,12 +2083,13 @@ async def import_once(
                     "applied history does not start at sequence 1; set CATALOG_SYNC_BASE_SEQ or re-seed"
                 )
 
-        if applied_rows:
+        if applied_rows and not dry_run:
             # A previous run may have applied the file but failed before the
             # sequence bump.  Re-run it before the fast path can return.
             await sync_sequences(target, tables)
 
         schema_hash = schema_digest(meta)
+        legacy_schema_hash = legacy_schema_digest(meta)
         async with aiohttp.ClientSession() as session:
             # Cheap preflight: a target polling every hour must not download a
             # manifest (and certainly not files) when nothing changed.
@@ -1937,7 +2102,7 @@ async def import_once(
                     schema_ok = False
                     reason = "version has no source_id/latest_seq"
                 v_source = str(version.get("source_id") or "") or None
-                if v_source and effective_source_id and v_source != effective_source_id:
+                if v_source and preflight_source_id and v_source != preflight_source_id:
                     raise RuntimeError("source_id changed; re-seed the target")
                 v_latest = version.get("latest_seq")
                 v_min = version.get("min_seq")
@@ -1951,7 +2116,7 @@ async def import_once(
                             "target is behind the retained export window; re-seed the target"
                         )
                 if schema_ok and version_matches_local(
-                    version, latest_applied(applied_rows), last_seq, effective_source_id,
+                    version, latest_applied(applied_rows), last_seq, preflight_source_id,
                 ):
                     if not mirror_enabled or dry_run or mirror_is_current(export_dir, version):
                         LOG.info(
@@ -1971,6 +2136,7 @@ async def import_once(
             manifest = json.loads(raw_manifest)
             if not isinstance(manifest, dict) or manifest.get("version") != 1:
                 raise RuntimeError("unsupported catalog sync manifest version")
+            manifest = normalize_legacy_manifest_tables(manifest)
             validate_manifest_schema(manifest, meta, local_migrations, tables)
 
             manifest_source = str(manifest.get("source_id") or "") or None
@@ -2034,10 +2200,12 @@ async def import_once(
                 latest_seq,
             )
             last_fetch_at: float | None = None
+            checked_files = 0
             for entry in to_fetch:
                 name = str(entry.get("name") or "")
                 already_applied = name in applied
-                if not already_applied and max_files is not None and totals["files"] >= max_files:
+                processed = totals["files"] if not dry_run else checked_files
+                if not already_applied and max_files is not None and processed >= max_files:
                     break
                 if not FILE_NAME_RE.match(name):
                     raise RuntimeError(f"invalid catalog sync file name: {name!r}")
@@ -2055,18 +2223,24 @@ async def import_once(
                 digest = hashlib.sha256(raw).hexdigest()
                 if digest != entry.get("sha256"):
                     raise RuntimeError(f"catalog sync file checksum mismatch: {name}")
-                if dry_run:
-                    LOG.info("[dry-run] would process %s rows=%s applied=%s", name, entry.get("rows"), already_applied)
-                    break
-                if mirror_enabled:
-                    write_bytes_atomic(mirror_dir / name, raw)
                 if already_applied:
+                    if dry_run:
+                        LOG.info(
+                            "[dry-run] already applied %s seq=%s rows=%s",
+                            name, entry.get("export_seq"), entry.get("rows"),
+                        )
+                        continue
+                    if mirror_enabled:
+                        write_bytes_atomic(mirror_dir / name, raw)
                     LOG.info("mirrored already applied file %s", name)
                     continue
                 decompressed = gzip.decompress(raw)
                 if len(decompressed) > 64 * 1024 * 1024:
                     raise RuntimeError(f"{name}: decompressed payload exceeds the 64 MB safety limit")
-                payload = json.loads(decompressed)
+                raw_payload = json.loads(decompressed)
+                payload_tables = raw_payload.get("tables") if isinstance(raw_payload, dict) else None
+                legacy_payload = isinstance(payload_tables, dict) and "items_minimal" in payload_tables
+                payload = normalize_legacy_payload_tables(raw_payload)
                 validate_payload(payload, meta, tables)
                 file_source = str(payload.get("source_id") or entry.get("source_id") or "") or None
                 if file_source != effective_source_id:
@@ -2076,10 +2250,23 @@ async def import_once(
                 if file_seq != int(entry["export_seq"]) or file_prev != last_seq:
                     raise RuntimeError(f"{name}: export_seq/prev_seq mismatch; re-seed the target")
                 file_schema = payload.get("schema_hash") or entry.get("schema_hash")
-                if file_schema != schema_hash:
+                acceptable_hashes = {schema_hash}
+                if legacy_payload or entry.get("schema_hash") == legacy_schema_hash:
+                    acceptable_hashes.add(legacy_schema_hash)
+                if file_schema not in acceptable_hashes:
                     raise RuntimeError(
                         f"{name}: file schema differs from the target; re-seed the target"
                     )
+                if dry_run:
+                    LOG.info(
+                        "[dry-run] would apply %s seq=%s rows=%s",
+                        name, file_seq, entry.get("rows"),
+                    )
+                    last_seq = file_seq
+                    checked_files += 1
+                    continue
+                if mirror_enabled:
+                    write_bytes_atomic(mirror_dir / name, raw)
                 upserts = {table: data.get("upserts", []) for table, data in payload["tables"].items()}
                 deletes = {table: data.get("deletes", []) for table, data in payload["tables"].items()}
                 operations = await apply_batch(target, meta, order, upserts, deletes, excluded, policies)
@@ -2107,6 +2294,8 @@ async def import_once(
                 totals["rows"] += operations
                 LOG.info("applied %s seq=%s operations=%s", name, file_seq, operations)
 
+            if not dry_run and totals["files"] > 0 and totals["rows"] > 0:
+                await invalidate_api_response_cache(target)
             if not dry_run:
                 await validate_no_scratch_values(target)
             if totals["files"] > 0 and not dry_run:
@@ -2404,7 +2593,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--base-date", default=os.environ["CATALOG_SYNC_BASE_DATE"])
     parser.add_argument("--base-seq", type=int, default=int(os.environ["CATALOG_SYNC_BASE_SEQ"]))
     parser.add_argument("--base-source-id", default=os.environ["CATALOG_SYNC_BASE_SOURCE_ID"])
-    parser.add_argument("--max-gap-hours", type=float, default=float(os.environ["CATALOG_SYNC_MAX_GAP_HOURS"]))
+    parser.add_argument("--max-gap-hours", type=float, default=float(os.environ.get("CATALOG_SYNC_MAX_GAP_HOURS") or DEFAULT_MAX_GAP_HOURS))
     parser.add_argument("--mirror", action="store_true", default=env_flag("CATALOG_SYNC_MIRROR_ENABLED"))
     parser.add_argument("--retention-days", type=int, default=int(os.environ["CATALOG_SYNC_RETENTION_DAYS"]))
     parser.add_argument("--http-timeout", type=float, default=float(os.environ["CATALOG_SYNC_HTTP_TIMEOUT_SECONDS"]))

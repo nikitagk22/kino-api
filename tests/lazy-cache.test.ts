@@ -79,6 +79,14 @@ vi.mock("../lib/db", () => ({
 const imdbMock = vi.hoisted(() => ({ resolveImdbId: vi.fn() }));
 vi.mock("../lib/imdb", () => ({ resolveImdbId: imdbMock.resolveImdbId }));
 
+const lockMock = vi.hoisted(() => ({
+  acquired: 0,
+  tryAcquireAdvisoryLockDetailed: vi.fn(),
+}));
+vi.mock("../lib/shared-cache", () => ({
+  tryAcquireAdvisoryLockDetailed: (...args: unknown[]) => lockMock.tryAcquireAdvisoryLockDetailed(...args),
+}));
+
 function restoreEnv(name: string, value: string | undefined) {
   if (value === undefined) delete process.env[name];
   else process.env[name] = value;
@@ -117,6 +125,13 @@ beforeEach(() => {
   dbMock.state.locked = false;
   dbMock.query.mockClear();
   dbMock.withClient.mockClear();
+  lockMock.tryAcquireAdvisoryLockDetailed.mockReset();
+  lockMock.tryAcquireAdvisoryLockDetailed.mockImplementation(async () => {
+    lockMock.acquired += 1;
+    return dbMock.state.locked
+      ? { status: "acquired", session: { unlock: async () => undefined, end: async () => undefined } }
+      : { status: "busy" };
+  });
   imdbMock.resolveImdbId.mockReset();
   imdbMock.resolveImdbId.mockResolvedValue("tt1234567");
 });
@@ -301,7 +316,8 @@ describe("OMDb rate limit cooldown", () => {
   it("stamps the status and never treats rate_limited as terminal", () => {
     const source = readFileSync(new URL("../lib/lazy-cache.ts", import.meta.url), "utf8");
     expect(source).toContain("SET omdb_status='rate_limited', updated_at=NOW()");
-    expect(source).toContain('if (row.omdb_status === "rate_limited" && !omdbRateLimitExpired(row.updated_at)) return row;');
+    expect(omdbRateLimitExpired(new Date(Date.now() - 25 * 3_600_000))).toBe(true);
+    expect(omdbRateLimitExpired(new Date())).toBe(false);
   });
 
   it("shares the daily OMDb budget with the updater", () => {
@@ -469,12 +485,13 @@ describe("Kinopoisk image enrichment freshness", () => {
     try {
       const old = titleRow({ kp_details_checked_at: new Date(Date.now() - 91 * 86_400_000).toISOString() });
       await enrichTitleImages(old);
-      expect(dbMock.withClient).toHaveBeenCalledTimes(1);
+      expect(lockMock.tryAcquireAdvisoryLockDetailed).toHaveBeenCalledTimes(1);
+      expect(dbMock.withClient).not.toHaveBeenCalled();
 
-      dbMock.withClient.mockClear();
+      lockMock.tryAcquireAdvisoryLockDetailed.mockClear();
       const missing = titleRow({ kp_details_checked_at: null });
       await enrichTitleImages(missing);
-      expect(dbMock.withClient).toHaveBeenCalledTimes(1);
+      expect(lockMock.tryAcquireAdvisoryLockDetailed).toHaveBeenCalledTimes(1);
     } finally {
       delete process.env.KP_API_KEY;
     }
@@ -484,15 +501,15 @@ describe("Kinopoisk image enrichment freshness", () => {
     process.env.KP_API_KEY = "test-key";
     dbMock.state.locked = false;
     try {
-      dbMock.withClient.mockClear();
+      lockMock.tryAcquireAdvisoryLockDetailed.mockClear();
       await enrichTitleImages(titleRow({ kp_status: "pending", kp_details_checked_at: new Date().toISOString() }));
-      expect(dbMock.withClient).toHaveBeenCalledTimes(1);
+      expect(lockMock.tryAcquireAdvisoryLockDetailed).toHaveBeenCalledTimes(1);
 
       for (const status of ["not_found", "ignored", "processing"]) {
-        dbMock.withClient.mockClear();
+        lockMock.tryAcquireAdvisoryLockDetailed.mockClear();
         const row = titleRow({ kp_status: status, kp_details_checked_at: new Date().toISOString() });
         expect(await enrichTitleImages(row)).toBe(row);
-        expect(dbMock.withClient).not.toHaveBeenCalled();
+        expect(lockMock.tryAcquireAdvisoryLockDetailed).not.toHaveBeenCalled();
       }
     } finally {
       delete process.env.KP_API_KEY;

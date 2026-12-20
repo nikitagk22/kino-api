@@ -190,6 +190,180 @@ workers:
         self.assertFalse(importer["enabled"])
         self.assertIn("role is export", importer["reason"])
 
+    def test_catalog_sync_requires_explicit_role(self) -> None:
+        self.write(
+            """
+version: 1
+sources:
+  catalog_sync:
+    enabled: true
+workers:
+  catalog-sync-export:
+    enabled: true
+  catalog-sync-import:
+    enabled: true
+"""
+        )
+        config = load_config(self.path)
+        assert config is not None
+        exporter = worker_state(config, JOBS["catalog-sync-export"])
+        importer = worker_state(config, JOBS["catalog-sync-import"])
+        self.assertFalse(exporter["enabled"])
+        self.assertFalse(importer["enabled"])
+        self.assertIn("role is not configured", exporter["reason"])
+        self.assertIn("role is not configured", importer["reason"])
+
+    def test_kp_collections_requires_api_keys_not_kinopoisk(self) -> None:
+        self.write(
+            """
+version: 1
+providers:
+  kinopoisk:
+    enabled: true
+workers:
+  kp-collections:
+    enabled: true
+"""
+        )
+        config = load_config(self.path)
+        assert config is not None
+        with patch.dict(os.environ, {"KP_API_KEY": "real-kp", "API_KEYS": ""}, clear=False):
+            state = worker_state(config, JOBS["kp-collections"])
+            self.assertFalse(state["enabled"])
+            self.assertIn("API_KEYS", state["reason"])
+        with patch.dict(os.environ, {"KP_API_KEY": "", "API_KEYS": "real-api-key"}, clear=False):
+            state = worker_state(config, JOBS["kp-collections"])
+            self.assertTrue(state["enabled"], state)
+
+    def test_provider_key_from_config_is_seen_by_gate(self) -> None:
+        self.write(
+            """
+version: 1
+providers:
+  tmdb:
+    enabled: true
+    api_key: literal-tmdb-key
+workers:
+  metadata-worker:
+    enabled: true
+"""
+        )
+        config = load_config(self.path, environ={})
+        assert config is not None
+        with patch.dict(os.environ, {"TMDB_API_KEY": ""}, clear=False):
+            state = worker_state(config, JOBS["metadata-worker"])
+            self.assertTrue(state["enabled"], state)
+
+    def test_kp_gate_accepts_key_list(self) -> None:
+        self.write(
+            """
+version: 1
+workers:
+  kp-audit-worker:
+    enabled: true
+"""
+        )
+        config = load_config(self.path)
+        assert config is not None
+        with patch.dict(os.environ, {"KP_API_KEY": "", "KP_API_KEYS": "key1,key2"}, clear=False):
+            state = worker_state(config, JOBS["kp-audit-worker"])
+            self.assertTrue(state["enabled"], state)
+
+    def test_daily_updater_requires_only_core_providers(self) -> None:
+        self.write(
+            """
+version: 1
+providers:
+  tmdb:
+    enabled: true
+  kinopoisk:
+    enabled: false
+  omdb:
+    enabled: false
+  alloha:
+    enabled: false
+  anime:
+    enabled: true
+workers:
+  daily-updater:
+    enabled: true
+"""
+        )
+        config = load_config(self.path)
+        assert config is not None
+        with patch.dict(os.environ, {
+            "DB_PASSWORD": "db-secret",
+            "TMDB_API_KEY": "real-tmdb-key",
+            "KP_API_KEY": "",
+            "KP_API_KEYS": "",
+            "OMDB_API_KEY": "",
+            "APBUGALL_TOKEN": "",
+            "INTRODB_API_KEYS": "",
+            "MAL_CLIENT_ID": "",
+        }, clear=False):
+            state = worker_state(config, JOBS["daily-updater"])
+            self.assertTrue(state["enabled"], state)
+            self.assertEqual(state["reason"], "")
+        with patch.dict(os.environ, {
+            "DB_PASSWORD": "",
+            "TMDB_API_KEY": "real-tmdb-key",
+        }, clear=False):
+            missing_db = worker_state(config, JOBS["daily-updater"])
+            self.assertFalse(missing_db["enabled"])
+            self.assertIn("DB_PASSWORD", missing_db["reason"])
+        with patch.dict(os.environ, {
+            "DB_PASSWORD": "db-secret",
+            "TMDB_API_KEY": "",
+        }, clear=False):
+            missing_tmdb = worker_state(config, JOBS["daily-updater"])
+            self.assertFalse(missing_tmdb["enabled"])
+            self.assertIn("tmdb key", missing_tmdb["reason"])
+
+    def test_worker_fingerprint_ignores_unrelated_config_keys(self) -> None:
+        base = """
+version: 1
+app:
+  public_url: https://one.example
+telegram:
+  bot_token: token-one
+providers:
+  tmdb:
+    api_key: tmdb-one
+  kinopoisk:
+    api_key: kp-one
+workers:
+  kp-audit-worker:
+    enabled: true
+    limit: 100
+  metadata-worker:
+    enabled: true
+"""
+        self.write(base)
+        config1 = load_config(self.path)
+        assert config1 is not None
+        kp1 = worker_state(config1, JOBS["kp-audit-worker"])["fingerprint"]
+        metadata1 = worker_state(config1, JOBS["metadata-worker"])["fingerprint"]
+
+        self.write(base.replace("https://one.example", "https://two.example")
+                      .replace("token-one", "token-two")
+                      .replace("tmdb-one", "tmdb-two"))
+        config2 = load_config(self.path)
+        assert config2 is not None
+        self.assertEqual(worker_state(config2, JOBS["kp-audit-worker"])["fingerprint"], kp1)
+        # metadata-worker depends on TMDB, so its fingerprint must change.
+        self.assertNotEqual(worker_state(config2, JOBS["metadata-worker"])["fingerprint"], metadata1)
+
+        self.write(base.replace("kp-one", "kp-two"))
+        config3 = load_config(self.path)
+        assert config3 is not None
+        self.assertNotEqual(worker_state(config3, JOBS["kp-audit-worker"])["fingerprint"], kp1)
+        self.assertEqual(worker_state(config3, JOBS["metadata-worker"])["fingerprint"], metadata1)
+
+        self.write(base.replace("limit: 100", "limit: 200"))
+        config4 = load_config(self.path)
+        assert config4 is not None
+        self.assertNotEqual(worker_state(config4, JOBS["kp-audit-worker"])["fingerprint"], kp1)
+
     def test_invalid_worker_type_is_reported(self) -> None:
         self.write(
             """
@@ -262,6 +436,73 @@ app:
             self.assertTrue(reload_if_changed())
             self.assertEqual(os.environ["PUBLIC_BASE_URL"], "https://env.example")
 
+    def test_explicit_missing_config_does_not_fall_back_to_default_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as cwd:
+            default = Path(cwd) / "config" / "kino.yml"
+            default.parent.mkdir(parents=True)
+            default.write_text("version: 1\n", encoding="utf-8")
+            missing = Path(cwd) / "missing.yml"
+            previous = os.getcwd()
+            os.chdir(cwd)
+            try:
+                with patch.dict(os.environ, {"KINO_CONFIG_FILE": str(missing)}, clear=False):
+                    from scripts.kino_config import find_config_path
+
+                    self.assertIsNone(find_config_path())
+                    self.assertIsNone(load_config())
+                self.assertIsNone(load_config(missing))
+            finally:
+                os.chdir(previous)
+
+    def test_reload_literal_to_env_placeholder_uses_baseline_environment(self) -> None:
+        self.write(
+            """
+version: 1
+app:
+  public_url: https://literal.example
+"""
+        )
+        with patch.dict(os.environ, {"PUBLIC_BASE_URL": "https://env.example"}, clear=False):
+            load_into_env(self.path)
+            self.assertEqual(os.environ["PUBLIC_BASE_URL"], "https://literal.example")
+            self.write(
+                """
+version: 1
+app:
+  public_url: "${PUBLIC_BASE_URL}"
+"""
+            )
+            os.utime(self.path, (self.path.stat().st_atime, self.path.stat().st_mtime + 2))
+            self.assertTrue(reload_if_changed())
+            self.assertEqual(os.environ["PUBLIC_BASE_URL"], "https://env.example")
+
+    def test_removed_config_keeps_current_values_and_worker_opt_in(self) -> None:
+        self.write(
+            """
+version: 1
+app:
+  public_url: https://config.example
+workers:
+  catalog-stats:
+    enabled: false
+"""
+        )
+        with patch.dict(os.environ, {"PUBLIC_BASE_URL": "https://env.example"}, clear=False):
+            load_into_env(self.path)
+            self.assertEqual(os.environ["PUBLIC_BASE_URL"], "https://config.example")
+            self.path.unlink()
+            self.assertFalse(reload_if_changed())
+            self.assertEqual(os.environ["PUBLIC_BASE_URL"], "https://config.example")
+            config = kino_config_module.current_config()
+            self.assertIsNotNone(config)
+            assert config is not None
+            state = worker_state(config, JOBS["kp-audit-worker"])
+            self.assertFalse(state["enabled"])
+            self.assertEqual(
+                worker_state(config, JOBS["catalog-stats"])["enabled"],
+                False,
+            )
+
     def test_worker_is_opt_in_when_config_exists(self) -> None:
         self.write(
             """
@@ -323,6 +564,44 @@ workers:
         self.assertTrue(anime["enabled"])
         self.assertEqual(anime["env"]["ANIME_OVERLAY_SYNC_RUN_AT"], "03:00")
         self.assertEqual(anime["env"]["ANIME_OVERLAY_CACHE_TTL_DAYS"], "30")
+
+    def test_example_worker_limits_are_positive_defaults(self) -> None:
+        config = load_config(EXAMPLE, environ={})
+        assert config is not None
+        expected = {
+            "people-enrichment": ("PEOPLE_LIMIT", 200000),
+            "kp-stills-sync": ("KP_STILLS_LIMIT", 2500),
+            "kp-seasons-sync": ("KP_SEASONS_LIMIT", 1500),
+            "tmdb-alias-backfill": ("TMDB_ALIAS_LIMIT", 80000),
+            "kp-rich-sync": ("KP_RICH_LIMIT", 20000),
+            "episode-backfill": ("EPISODE_BACKFILL_LIMIT", 500),
+            "kp-collection-ids": ("KP_COLLECTION_IDS_LIMIT", 200),
+        }
+        for worker, (env_name, expected_value) in expected.items():
+            with self.subTest(worker=worker):
+                env = worker_state(config, JOBS[worker])["env"]
+                self.assertIn(env_name, env)
+                self.assertEqual(int(env[env_name]), expected_value)
+                self.assertNotEqual(int(env[env_name]), 1)
+        audit_env = worker_state(config, JOBS["imdb-graphql-audit"])["env"]
+        if "IMDB_GRAPHQL_AUDIT_LIMIT" in audit_env:
+            self.assertNotEqual(audit_env["IMDB_GRAPHQL_AUDIT_LIMIT"], "1")
+
+    def test_env_example_matches_catalog_sync_gap_default(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+
+        def read_value(path: Path, name: str) -> str:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith(f"{name}="):
+                    return line.split("=", 1)[1].strip()
+            self.fail(f"{name} not found in {path}")
+
+        example = read_value(root / ".env.example", "CATALOG_SYNC_MAX_GAP_HOURS")
+        defaults = read_value(root / "config" / "defaults.env", "CATALOG_SYNC_MAX_GAP_HOURS")
+        self.assertEqual(example, "24")
+        self.assertEqual(defaults, "24")
+        self.assertEqual(example, defaults)
 
     def test_load_into_env_uses_config(self) -> None:
         self.write(

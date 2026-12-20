@@ -8,14 +8,25 @@ afterEach(() => {
   else process.env.PUBLIC_BASE_URL = originalPublicUrl;
 });
 
-function request(origin: string, options: { url?: string; host?: string; site?: string } = {}) {
+function request(origin: string | null, options: {
+  url?: string;
+  host?: string;
+  site?: string | null;
+  forwardedHost?: string;
+  userAgent?: string;
+  extraHeaders?: Record<string, string>;
+} = {}) {
+  const headers = new Headers({
+    host: options.host ?? "192.168.31.218:3000",
+    ...options.extraHeaders,
+  });
+  if (origin !== null) headers.set("origin", origin);
+  if (options.site !== null) headers.set("sec-fetch-site", options.site ?? "same-origin");
+  if (options.forwardedHost) headers.set("x-forwarded-host", options.forwardedHost);
+  if (options.userAgent) headers.set("user-agent", options.userAgent);
   return {
     nextUrl: new URL(options.url ?? "http://kino_api:3000/api/auth/api-key"),
-    headers: new Headers({
-      origin,
-      host: options.host ?? "192.168.31.218:3000",
-      "sec-fetch-site": options.site ?? "same-origin",
-    }),
+    headers,
   };
 }
 
@@ -34,6 +45,35 @@ describe("mutation origin validation", () => {
     process.env.PUBLIC_BASE_URL = "http://192.168.31.218:3000";
     expect(isAllowedMutationOrigin(request("https://evil.example", { site: "cross-site" }))).toBe(false);
     expect(isAllowedMutationOrigin(request("https://evil.example", { site: "same-site" }))).toBe(false);
+    expect(isAllowedMutationOrigin(request("http://192.168.31.218:3000", { site: "cross-site" }))).toBe(false);
+  });
+
+  it("does not trust Host or X-Forwarded-Host when PUBLIC_BASE_URL is configured", () => {
+    process.env.PUBLIC_BASE_URL = "https://api.example.com";
+    const spoofed = request("https://evil.example", {
+      url: "http://kino_api:3000/api/auth/api-key",
+      host: "evil.example",
+      forwardedHost: "evil.example",
+    });
+    expect(isAllowedMutationOrigin(spoofed)).toBe(false);
+  });
+
+  it("requires Origin or same-origin Fetch Metadata for browser mutations", () => {
+    process.env.PUBLIC_BASE_URL = "https://api.example.com";
+    expect(isAllowedMutationOrigin(request(null, { site: "same-origin" }))).toBe(true);
+    expect(isAllowedMutationOrigin(request(null, { site: "cross-site" }))).toBe(false);
+    expect(isAllowedMutationOrigin(request(null, { site: "same-site" }))).toBe(false);
+    expect(isAllowedMutationOrigin(request(null, { site: null, userAgent: "Mozilla/5.0 (X11; Linux x86_64)" }))).toBe(false);
+    expect(isAllowedMutationOrigin(request(null, {
+      site: null,
+      extraHeaders: { "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" },
+    }))).toBe(false);
+  });
+
+  it("keeps CLI and API clients without Origin working", () => {
+    process.env.PUBLIC_BASE_URL = "https://api.example.com";
+    expect(isAllowedMutationOrigin(request(null, { site: null, userAgent: "curl/8.7.1" }))).toBe(true);
+    expect(isAllowedMutationOrigin(request(null, { site: null }))).toBe(true);
   });
 });
 

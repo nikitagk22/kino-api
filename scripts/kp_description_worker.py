@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 import aiohttp
 import asyncpg
 
+from cache_invalidation import invalidate_title_caches
 from image_validation import clean_image_map, valid_image_url
 from imdb_dataset import next_run_at, next_weekday_run_at
 from mapping_validation import validate_kp_details
@@ -50,11 +51,19 @@ DB_PASSWORD = os.environ["DB_PASSWORD"]
 DB_NAME = os.environ["DB_NAME"]
 
 KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
-KP_KEYS = [
-    value.strip()
-    for value in re.split(r"[,;\s]+", os.environ["KP_API_KEYS"] or os.environ["KP_API_KEY"])
-    if value.strip()
-]
+from provider_keys import kp_api_keys  # noqa: E402
+from worker_runtime import (  # noqa: E402
+    await_with_stop,
+    catch_up_due,
+    fetch_last_successful_run_at,
+    install_stop_handlers,
+    local_run_date,
+    mark_stale_running_failed,
+    parse_run_times,
+    sleep_or_stop,
+)
+
+KP_KEYS = kp_api_keys()
 KP_RPS = max(0.5, float(os.environ["KP_DESCRIPTION_RPS"]))
 KP_LIMIT = max(1, int(os.environ["KP_DESCRIPTION_LIMIT"]))
 RUN_AT = os.environ["KP_DESCRIPTION_RUN_AT"]
@@ -123,13 +132,14 @@ def pool_kwargs() -> Dict[str, Any]:
 
 
 async def record_job_run(pool: asyncpg.Pool, status: str, error: Optional[str] = None) -> None:
+    run_date = local_run_date(TIMEZONE)
     async with pool.acquire() as conn:
         await conn.execute(
             """
             INSERT INTO scheduled_job_runs
               (job_name, run_date, status, started_at, finished_at, error_message)
-            VALUES ($1, CURRENT_DATE, $2, NOW(),
-                    CASE WHEN $2 = 'running' THEN NULL ELSE NOW() END, $3)
+            VALUES ($1, $2, $3, NOW(),
+                    CASE WHEN $3 = 'running' THEN NULL ELSE NOW() END, $4)
             ON CONFLICT (job_name, run_date) DO UPDATE SET
               status = EXCLUDED.status,
               started_at = CASE
@@ -140,6 +150,7 @@ async def record_job_run(pool: asyncpg.Pool, status: str, error: Optional[str] =
               error_message = EXCLUDED.error_message
             """,
             JOB_NAME,
+            run_date,
             status,
             (error or "")[:2000] or None,
         )
@@ -180,6 +191,7 @@ async def run_once(limit: int, dry_run: bool = False) -> int:
             logger.info("Another KP job is running; skipping description backfill")
             return 0
         if not dry_run:
+            await mark_stale_running_failed(pool, JOB_NAME)
             await record_job_run(pool, "running")
         async with pool.acquire() as conn:
             rows = await conn.fetch(CANDIDATE_SQL, limit)
@@ -275,8 +287,9 @@ async def run_once(limit: int, dry_run: bool = False) -> int:
                         kp_cover,
                         kp_logo,
                     )
-                if result.endswith(" 1"):
-                    updated += 1
+                    if result.endswith(" 1"):
+                        updated += 1
+                        await invalidate_title_caches(conn, row["media_type"], int(row["id"]))
                 if position % 500 == 0:
                     logger.info(
                         "Kinopoisk backfill progress: %s/%s, updated=%s, not_found=%s, skipped=%s, invalid=%s",
@@ -294,6 +307,13 @@ async def run_once(limit: int, dry_run: bool = False) -> int:
             time.monotonic() - started, checked, updated, not_found, skipped, invalid,
         )
         return 1 if fatal else 0
+    except asyncio.CancelledError:
+        if not dry_run:
+            try:
+                await record_job_run(pool, "failed", "interrupted by shutdown")
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not record interrupted description run")
+        raise
     except Exception as error:  # noqa: BLE001
         logger.exception("Kinopoisk description backfill failed")
         if not dry_run:
@@ -309,18 +329,44 @@ async def run_once(limit: int, dry_run: bool = False) -> int:
 
 
 async def daemon() -> int:
-    while True:
+    stop = install_stop_handlers()
+    times = parse_run_times(RUN_AT)
+    weekly_weekday = WEEKDAY if WEEKDAY >= 0 else None
+    last_success = None
+    try:
+        connection = await asyncpg.connect(
+            host=DB_HOST, port=DB_PORT, user=DB_USER, password=DB_PASSWORD, database=DB_NAME
+        )
+        try:
+            last_success = await fetch_last_successful_run_at(connection, JOB_NAME)
+        finally:
+            await connection.close()
+    except Exception as error:  # noqa: BLE001
+        logger.warning("Catch-up check failed: %s", error)
+    if catch_up_due(datetime.now(timezone.utc), times, TIMEZONE, last_success, weekday=weekly_weekday):
+        logger.info("Kinopoisk description catch-up run is due")
+        try:
+            await await_with_stop(run_once(KP_LIMIT), stop)
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001
+            logger.exception("Kinopoisk description catch-up failed; keeping daemon alive")
+    while not stop.is_set():
         if WEEKDAY < 0:
             next_at = next_run_at(datetime.now(timezone.utc), RUN_AT, TIMEZONE)
             logger.info("Next Kinopoisk description backfill: %s (daily %s %s)", next_at.isoformat(), RUN_AT, TIMEZONE)
         else:
             next_at = next_weekday_run_at(datetime.now(timezone.utc), RUN_AT, TIMEZONE, WEEKDAY)
             logger.info("Next Kinopoisk description backfill: %s (weekly, weekday=%s %s %s)", next_at.isoformat(), WEEKDAY, RUN_AT, TIMEZONE)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
+        if await sleep_or_stop(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()), stop):
+            break
         try:
-            await run_once(KP_LIMIT)
+            await await_with_stop(run_once(KP_LIMIT), stop)
+        except asyncio.CancelledError:
+            break
         except Exception:  # noqa: BLE001
             logger.exception("Kinopoisk description backfill failed; keeping daemon alive")
+    return 0
 
 
 def main() -> None:

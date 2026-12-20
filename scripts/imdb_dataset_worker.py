@@ -44,6 +44,14 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import aiohttp
 import asyncpg
 
+from cache_invalidation import invalidate_title_caches_many  # noqa: E402
+from worker_runtime import (
+    await_with_stop,
+    install_stop_handlers,
+    local_run_date,
+    mark_stale_running_failed,
+    sleep_or_stop,
+)
 from imdb_dataset import (
     AKAS_COLUMNS,
     EPISODE_COLUMNS,
@@ -187,13 +195,14 @@ async def record_job_run(
     status: str,
     error_message: Optional[str] = None,
 ) -> None:
+    run_date = local_run_date(TIMEZONE)
     async with pool.acquire() as conn:
         await conn.execute(
             """
             INSERT INTO scheduled_job_runs
               (job_name, run_date, status, started_at, finished_at, error_message)
-            VALUES ($1, CURRENT_DATE, $2, NOW(),
-                    CASE WHEN $2 = 'running' THEN NULL ELSE NOW() END, $3)
+            VALUES ($1, $2, $3, NOW(),
+                    CASE WHEN $3 = 'running' THEN NULL ELSE NOW() END, $4)
             ON CONFLICT (job_name, run_date) DO UPDATE SET
               status = EXCLUDED.status,
               started_at = CASE
@@ -204,6 +213,7 @@ async def record_job_run(
               error_message = EXCLUDED.error_message
             """,
             JOB_NAME,
+            run_date,
             status,
             (error_message or "")[:2000] or None,
         )
@@ -609,6 +619,7 @@ LEFT JOIN stg_imdb_ratings r
 WHERE e.season_id = s.id
   AND e.episode_number = ep.episode_number
   AND e.imdb_id IS NULL
+RETURNING i.id, i.media_type
 """
 
 MAPPING_SQL_COVERED = """
@@ -641,6 +652,7 @@ LEFT JOIN stg_imdb_ratings r
 WHERE e.season_id = s.id
   AND e.episode_number = ep.episode_number
   AND e.imdb_id IS NULL
+RETURNING i.id, i.media_type
 """
 
 RATING_UPDATE_SQL = """
@@ -657,6 +669,7 @@ WHERE e.imdb_id = r.tconst
   AND r.average_rating > 0
   AND r.average_rating <= 10
   AND e.rating_imdb IS DISTINCT FROM r.average_rating
+RETURNING i.id, i.media_type
 """
 
 TITLE_RATING_UPDATE_SQL = """
@@ -671,6 +684,7 @@ WHERE i.imdb_id = r.tconst
   AND r.num_votes >= 1
   AND (i.rating_imdb IS DISTINCT FROM r.average_rating
        OR i.votes_imdb IS DISTINCT FROM r.num_votes)
+RETURNING i.id, i.media_type
 """
 
 ALIAS_INSERT_SQL = """
@@ -732,10 +746,16 @@ async def apply_episode_updates(
         async with conn.transaction():
             await conn.execute("SET LOCAL statement_timeout = '45min'")
             await conn.execute("SET LOCAL lock_timeout = '30s'")
-            mapped = _affected(await conn.execute(mapping_sql))
-            ratings = _affected(await conn.execute(RATING_UPDATE_SQL))
+            mapped_rows = await conn.fetch(mapping_sql)
+            rating_rows = await conn.fetch(RATING_UPDATE_SQL)
+            touched = {
+                (str(row["media_type"]), int(row["id"]))
+                for row in (*mapped_rows, *rating_rows)
+            }
+            if touched:
+                await invalidate_title_caches_many(conn, touched, tv=True)
         await conn.execute("ANALYZE episodes")
-    return mapped, ratings
+    return len(mapped_rows), len(rating_rows)
 
 
 async def apply_title_ratings(pool: asyncpg.Pool) -> int:
@@ -743,7 +763,11 @@ async def apply_title_ratings(pool: asyncpg.Pool) -> int:
         async with conn.transaction():
             await conn.execute("SET LOCAL statement_timeout = '30min'")
             await conn.execute("SET LOCAL lock_timeout = '30s'")
-            return _affected(await conn.execute(TITLE_RATING_UPDATE_SQL))
+            rows = await conn.fetch(TITLE_RATING_UPDATE_SQL)
+            if rows:
+                touched = {(str(row["media_type"]), int(row["id"])) for row in rows}
+                await invalidate_title_caches_many(conn, touched)
+            return len(rows)
 
 
 async def apply_aliases(pool: asyncpg.Pool) -> int:
@@ -992,6 +1016,15 @@ def validate_thresholds(
         )
 
 
+def title_ratings_enabled(
+    args: argparse.Namespace,
+    env_value: Optional[bool] = None,
+) -> bool:
+    """Title ratings are controlled by env/config or an explicit CLI flag."""
+    enabled = TITLE_RATINGS_ENABLED if env_value is None else bool(env_value)
+    return bool(getattr(args, "title_ratings", False) or enabled)
+
+
 async def run_sync(
     args: argparse.Namespace,
     pool: Optional[asyncpg.Pool] = None,
@@ -1035,6 +1068,7 @@ async def run_sync(
 
         if not args.dry_run:
             if record_job:
+                await mark_stale_running_failed(pool, JOB_NAME)
                 await record_job_run(pool, "running")
 
         DATASET_DIR.mkdir(parents=True, exist_ok=True)
@@ -1114,7 +1148,7 @@ async def run_sync(
             "required" if REQUIRE_COVERAGE else "off",
         )
 
-        if args.title_ratings or TITLE_RATINGS_ENABLED:
+        if title_ratings_enabled(args):
             result.title_ratings_updated = await apply_title_ratings(pool)
             logger.info(
                 "Title ratings: updated=%s (this invalidates recommendation cache for those rows)",
@@ -1183,6 +1217,13 @@ async def run_sync(
         if record_job:
             await record_job_run(pool, result.status, result.error)
         return 0 if result.status == "succeeded" else 1
+    except asyncio.CancelledError:
+        if record_job:
+            try:
+                await record_job_run(pool, "failed", "interrupted by shutdown")
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not record interrupted IMDb sync")
+        raise
     except Exception as error:  # noqa: BLE001 - record the failure and keep the daemon alive
         logger.exception("IMDb dataset sync failed")
         if record_job:
@@ -1209,22 +1250,27 @@ async def daemon_should_catch_up(pool: asyncpg.Pool) -> bool:
     if not catch_up_due(now, RUN_AT, TIMEZONE, CATCH_UP_MINUTES):
         return False
     row = await pool.fetchrow(
-        "SELECT status FROM scheduled_job_runs WHERE job_name = $1 AND run_date = CURRENT_DATE",
+        "SELECT status FROM scheduled_job_runs WHERE job_name = $1 AND run_date = $2",
         JOB_NAME,
+        local_run_date(TIMEZONE),
     )
     return row is None or row["status"] != "succeeded"
 
 
 async def run_daemon(args: argparse.Namespace) -> int:
     pool = await create_pool()
+    stop = install_stop_handlers()
     try:
-        while True:
+        while not stop.is_set():
             if await daemon_should_catch_up(pool):
                 logger.info("Catch-up window is open; running the IMDb dataset sync now")
-                status = await run_sync(args, pool=pool)
+                status = await await_with_stop(run_sync(args, pool=pool), stop)
+                if stop.is_set():
+                    break
                 if status != 0:
                     logger.warning("Sync failed; retrying in 30 minutes while the catch-up window is open")
-                    await asyncio.sleep(30 * 60)
+                    if await sleep_or_stop(30 * 60, stop):
+                        break
                     continue
             next_at = next_run_at(datetime.now(timezone.utc), RUN_AT, TIMEZONE)
             delay = max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds())
@@ -1234,9 +1280,11 @@ async def run_daemon(args: argparse.Namespace) -> int:
                 RUN_AT,
                 TIMEZONE,
             )
-            await asyncio.sleep(delay)
+            if await sleep_or_stop(delay, stop):
+                break
     finally:
         await pool.close()
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:

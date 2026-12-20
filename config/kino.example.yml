@@ -236,7 +236,7 @@ workers:
   people-enrichment:
     enabled: true
     schedule: "19:30"
-    limit: 0
+    limit: 200000
     concurrency: 4
     rps: 8
 
@@ -279,17 +279,17 @@ workers:
   kp-stills-sync:
     enabled: true
     schedule: "23:00"
-    limit: 0
+    limit: 2500
 
   kp-seasons-sync:
     enabled: true
     schedule: "04:15"
-    limit: 0
+    limit: 1500
 
   tmdb-alias-backfill:
     enabled: true
     schedule: "03:40"
-    limit: 0
+    limit: 80000
 
   anime-metadata-worker:
     enabled: true
@@ -308,21 +308,21 @@ workers:
   kp-rich-sync:
     enabled: true
     schedule: "05:30"
-    limit: 0
+    limit: 20000
     rps: 10
     actor_limit: 40
 
   episode-backfill:
     enabled: true
     schedule: "07:00"
-    limit: 0
+    limit: 500
     concurrency: 4
     rps: 8
 
   kp-collection-ids:
     enabled: true
     schedule: "04:45"
-    limit: 0
+    limit: 200
 
   kp-collections:
     enabled: true
@@ -386,7 +386,8 @@ workers:
     schedule: "06:00"
     weekday: 0
     daily_schedule: "02:00"
-    limit: 0
+    # limit не задан: 0 (IMDB_GRAPHQL_AUDIT_LIMIT) означает без ограничения,
+    # ротация all ограничена all_limit.
     daily_limit: 20000
     all_limit: 10000
     min_year: 1980

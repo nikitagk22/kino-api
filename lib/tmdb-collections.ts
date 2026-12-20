@@ -26,8 +26,8 @@ export const TMDB_LISTS: Record<string, TmdbListDefinition> = {
 
 export function resolveTmdbList(value: string): { alias: string; path: string; defaultType: TmdbCardType | "all" } | null {
   const alias = value.trim().toLowerCase();
-  const definition = TMDB_LISTS[alias];
-  return definition ? { alias, ...definition } : null;
+  if (!Object.prototype.hasOwnProperty.call(TMDB_LISTS, alias)) return null;
+  return { alias, ...TMDB_LISTS[alias] };
 }
 
 export function tmdbCollectionAlias(id: number): string {
@@ -73,11 +73,22 @@ function positiveNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
-function validDate(value: unknown): string | null {
+export function validDate(value: unknown): string | null {
   const raw = text(value);
-  if (!raw || !/^\d{4}-\d{2}-\d{2}/.test(raw)) return null;
-  const date = raw.slice(0, 10);
-  return Number.isNaN(Date.parse(`${date}T00:00:00Z`)) ? null : date;
+  if (!raw) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/.exec(raw);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const date = new Date(0);
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCFullYear(year, month - 1, day);
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    return null;
+  }
+  return `${match[1]}-${match[2]}-${match[3]}`;
 }
 
 export function tmdbImageUrl(value: unknown, imageBase = "https://image.tmdb.org/t/p/original"): string | null {

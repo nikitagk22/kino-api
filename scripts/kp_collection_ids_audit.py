@@ -39,7 +39,10 @@ for entry in (ROOT, SCRIPTS):
         sys.path.insert(0, str(entry))
 
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
+from worker_runtime import env_limit  # noqa: E402
 from imdb_graphql_audit import GraphqlClient, _decision, _imdb, _runtime_minutes, _search_match, _search_terms  # noqa: E402
+from provider_keys import kp_api_key  # noqa: E402
 from provider_quota import (  # noqa: E402
     KP_LOCK_NAME,
     KpBudgetExhausted,
@@ -55,12 +58,12 @@ DB_PASSWORD = os.environ["DB_PASSWORD"]
 DB_NAME = os.environ["DB_NAME"]
 
 KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
-KP_API_KEY = (os.environ["KP_API_KEY"] or "").strip()
+KP_API_KEY = kp_api_key()
 KP_RPS = max(0.5, float(os.environ["KP_COLLECTION_IDS_RPS"]))
 KP_DAILY_LIMIT = max(1, int(os.environ["KP_COLLECTION_IDS_DAILY_LIMIT"]))
 RUN_AT = os.environ["KP_COLLECTION_IDS_RUN_AT"]
 TIMEZONE = os.environ["KP_COLLECTION_IDS_TIMEZONE"]
-LIMIT = max(1, int(os.environ["KP_COLLECTION_IDS_LIMIT"]))
+LIMIT = env_limit("KP_COLLECTION_IDS_LIMIT", 200)
 RECHECK_DAYS = max(1, int(os.environ["KP_COLLECTION_IDS_RECHECK_DAYS"]))
 IMDB_ID_RE = re.compile(r"^tt\d{5,12}$")
 
@@ -273,14 +276,12 @@ async def run(args: argparse.Namespace) -> int:
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
-        next_at = next_run_at(datetime.now(timezone.utc), RUN_AT, TIMEZONE)
-        print(f"next collection id audit: {next_at.isoformat()} ({RUN_AT} {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run(args)
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
-            print(f"collection id audit failed: {error!r}", flush=True)
+    return await run_scheduled_daemon(
+        lambda: run(args),
+        run_at=RUN_AT,
+        timezone_name=TIMEZONE,
+        label="collection id audit",
+    )
 
 
 def main() -> None:

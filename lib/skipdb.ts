@@ -473,7 +473,23 @@ export async function fetchSkipdbApiEntry(
     };
   }
 
-  await acquireProviderToken("skipdb_api", SKIPDB_API_CAPACITY, SKIPDB_API_REFILL_PER_SEC);
+  const acquired = await acquireProviderToken(
+    "skipdb_api",
+    SKIPDB_API_CAPACITY,
+    SKIPDB_API_REFILL_PER_SEC,
+    { timeoutMs: 2_000 },
+  );
+  if (!acquired) {
+    return {
+      status: "rate_limited",
+      markers: null,
+      updatedAt: null,
+      variants: [],
+      flags: emptySkipFlags(),
+      durationMs: identity.durationMs,
+      retryAfter: Math.max(1, Math.ceil(1 / Math.max(0.1, SKIPDB_API_REFILL_PER_SEC))),
+    };
+  }
 
   const params = new URLSearchParams({ imdb_id: identity.imdbId, adjust: "conservative" });
   if (identity.mediaType === "series") {

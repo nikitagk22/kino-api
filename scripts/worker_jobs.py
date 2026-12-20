@@ -19,7 +19,10 @@ JOBS: dict[str, dict[str, Any]] = {
         "timezone_env": "UPDATER_TIMEZONE",
         "retry_env": "UPDATER_RETRY_MINUTES",
         "default_enabled_env": "ENABLE_DAILY_UPDATER",
-        "requires": ["tmdb", "kinopoisk", "omdb", "alloha"],
+        # Core requirements must match daily_updater.validate_configuration.
+        # KP/OMDb/Alloha/IntroDB/MAL are optional and skipped gracefully.
+        "requires": ["tmdb"],
+        "required_env": ["DB_PASSWORD"],
         "options": {},
     },
     "catalog-stats": {
@@ -64,7 +67,7 @@ JOBS: dict[str, dict[str, Any]] = {
     },
     "imdb-dataset-worker": {
         "script": "scripts/imdb_dataset_worker.py",
-        "args": ["--daemon", "--title-ratings"],
+        "args": ["--daemon"],
         "run_at_env": "IMDB_DATASET_RUN_AT",
         "timezone_env": "IMDB_DATASET_TIMEZONE",
         "requires": ["imdb"],
@@ -274,7 +277,8 @@ JOBS: dict[str, dict[str, Any]] = {
         "args": ["--daemon"],
         "run_at_env": "KP_COLLECTIONS_RUN_AT",
         "timezone_env": "KP_COLLECTIONS_TIMEZONE",
-        "requires": ["kinopoisk"],
+        "requires": [],
+        "required_env": ["API_KEYS"],
         "options": {
             "rps": "KP_COLLECTIONS_RPS",
             "timeout": "KP_COLLECTIONS_TIMEOUT",

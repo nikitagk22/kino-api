@@ -33,8 +33,10 @@ import asyncpg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cache_invalidation import invalidate_title_caches  # noqa: E402
 from mapping_validation import normalize_title, title_similarity  # noqa: E402
 from imdb_dataset import dataset_is_fresh, next_run_at, next_weekday_run_at  # noqa: E402
+from worker_runtime import await_with_stop, catch_up_due, install_stop_handlers, sleep_or_stop  # noqa: E402
 
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.environ["DB_PORT"])
@@ -403,6 +405,7 @@ async def resolve(
                     row["media_type"],
                     current,
                 )
+                await invalidate_title_caches(pool, row["media_type"], int(row["id"]), credits=True)
                 cleared += 1
                 report_rows.append({**row, "action": "cleared", "candidate": ""})
             continue
@@ -453,6 +456,7 @@ async def resolve(
                     current,
                     chosen,
                 )
+            await invalidate_title_caches(pool, row["media_type"], int(row["id"]), credits=True)
             replaced += 1
         else:
             await pool.execute(
@@ -461,6 +465,7 @@ async def resolve(
                 row["id"],
                 row["media_type"],
             )
+            await invalidate_title_caches(pool, row["media_type"], int(row["id"]), credits=True)
             filled += 1
         report_rows.append({**row, "action": "replaced" if current else "filled", "candidate": chosen, **describe(chosen)})
     return filled, replaced, valid, invalid, ambiguous, cleared, owned, report_rows
@@ -582,26 +587,51 @@ def daily_args(limit: int) -> argparse.Namespace:
 
 
 async def daemon() -> int:
-    while True:
+    stop = install_stop_handlers()
+
+    async def run_kind(kind: str) -> None:
+        if kind == "daily":
+            await await_with_stop(run(daily_args(DAILY_LIMIT)), stop)
+            return
+        await await_with_stop(run(russian_args()), stop)
+        # The daily pass now covers every missing title, so the weekly
+        # popular batch is only needed when the daily pass is disabled.
+        if not stop.is_set() and DAILY_LIMIT == 0 and POPULAR_LIMIT > 0:
+            await await_with_stop(run(daily_args(POPULAR_LIMIT)), stop)
+
+    now = datetime.now(timezone.utc)
+    if DAILY_LIMIT > 0 and catch_up_due(now, DAILY_RUN_AT, TIMEZONE, None):
+        print(f"IMDb resolver daily catch-up ({DAILY_RUN_AT} {TIMEZONE})", flush=True)
+        try:
+            await run_kind("daily")
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+    elif catch_up_due(now, RUN_AT, TIMEZONE, None, weekday=WEEKDAY):
+        print(f"IMDb resolver weekly catch-up ({RUN_AT} {TIMEZONE})", flush=True)
+        try:
+            await run_kind("weekly")
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+
+    while not stop.is_set():
         now = datetime.now(timezone.utc)
         events = [(next_weekday_run_at(now, RUN_AT, TIMEZONE, WEEKDAY), "weekly")]
         if DAILY_LIMIT > 0:
             events.append((next_run_at(now, DAILY_RUN_AT, TIMEZONE), "daily"))
         next_at, kind = min(events)
         print(f"next IMDb resolver run: {next_at.isoformat()} ({kind}, {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
+        if await sleep_or_stop(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()), stop):
+            break
+        if stop.is_set():
+            break
         try:
-            if kind == "daily":
-                await run(daily_args(DAILY_LIMIT))
-                continue
-            await run(russian_args())
-            # The daily pass now covers every missing title, so the weekly
-            # popular batch is only needed when the daily pass is disabled.
-            if DAILY_LIMIT == 0 and POPULAR_LIMIT > 0:
-                await run(daily_args(POPULAR_LIMIT))
+            await run_kind(kind)
         except Exception:  # noqa: BLE001
             import traceback
             traceback.print_exc()
+    return 0
 
 
 def main() -> None:

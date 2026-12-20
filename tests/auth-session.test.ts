@@ -45,8 +45,9 @@ describe("Telegram account session", () => {
     expect(isAdminUser({ telegram_id: "111" })).toBe(true);
     expect(isAdminUser({ telegram_id: "222" })).toBe(true);
     expect(isAdminUser({ telegram_username: "@special_admin" })).toBe(true);
-    expect(isAdminUser({ username: "OTHER_BOSS" })).toBe(true);
+    expect(isAdminUser({ telegram_username: "@OTHER_BOSS" })).toBe(true);
     expect(isAdminUser({ telegram_id: "333", telegram_username: "stranger" })).toBe(false);
+    expect(isAdminUser({ username: "OTHER_BOSS", telegram_id: "333", telegram_username: "stranger" })).toBe(false);
     delete process.env.ADMIN_TELEGRAM_IDS;
     delete process.env.ADMIN_USERNAMES;
   });

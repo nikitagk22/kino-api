@@ -19,7 +19,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import {
-  chmod, copyFile, mkdir, readdir, rename, rm, stat, symlink, writeFile,
+  appendFile, chmod, copyFile, mkdir, readdir, rename, rm, stat, symlink, writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -74,23 +74,69 @@ export const PUBLIC_DATA_EXTRA_TABLES = Object.freeze([
 ]);
 
 /**
- * Safe objects that keep recommendation_features current after restore and
- * catalog-sync imports.  Other triggers/functions write to technical outbox or
- * cache tables and must stay out of the public dump.
+ * Runtime SQL functions and triggers that a restored public database needs.
+ *
+ * The dump intentionally keeps these objects because migrations are already
+ * recorded as applied in api_migrations and are not re-run after restore:
+ * - recommendation feature refresh and its catalog-sync guard;
+ * - provider quota accounting used by the API and enrichment workers;
+ * - data-integrity guards (rating normalization, duplicate external ids,
+ *   is_fully_scanned);
+ * - catalog-sync capture functions/triggers and their truncate blocker;
+ * - legacy database-sync helpers still invoked by the daily updater.
+ *
+ * They only read/write tables that are either part of the catalog/public
+ * schema or technical tables whose schema is present (data is excluded).
  */
 export const PUBLIC_FUNCTION_NAMES = Object.freeze([
   "refresh_recommendation_features",
   "set_recommendation_updated_at",
+  "acquire_provider_token",
+  "reserve_provider_request",
+  "record_provider_response",
+  "record_provider_media_response",
+  "prevent_duplicate_external_ids",
+  "normalize_imdb_rating",
+  "compute_is_fully_scanned",
+  "set_is_fully_scanned",
+  "jsonb_object_length",
+  "capture_catalog_sync_change",
+  "install_catalog_sync_triggers",
+  "block_catalog_sync_truncate",
+  "set_catalog_sync_capture",
+  "capture_database_sync_change",
+  "install_database_sync_triggers",
+  "set_database_sync_capture",
 ]);
 
 export const PUBLIC_TRIGGER_NAMES = Object.freeze([
   "trg_refresh_recommendation_features",
   "trg_set_recommendation_updated_at",
+  "trg_normalize_imdb_rating",
+  "trg_prevent_duplicate_external_ids",
+  "trg_set_is_fully_scanned",
+  "trg_catalog_sync_capture",
+  "trg_catalog_sync_block_truncate",
+  "trg_capture_database_sync_change",
+]);
+
+/** NOT VALID / data-integrity CHECK constraints added after table creation. */
+export const PUBLIC_CHECK_CONSTRAINT_NAMES = Object.freeze([
+  "chk_imdb_rating_requires_id",
+  "chk_imdb_votes_requires_id",
+  "chk_kp_rating_requires_id",
+  "chk_kp_votes_requires_id",
+  "chk_imdb_rating_has_votes",
+  "chk_kp_rating_has_votes",
+  "chk_tmdb_rating_positive",
+  "chk_imdb_id_format",
+  "chk_kp_id_positive",
 ]);
 
 export const PUBLIC_TOC_OBJECTS = Object.freeze({
   functions: PUBLIC_FUNCTION_NAMES,
   triggers: PUBLIC_TRIGGER_NAMES,
+  constraints: PUBLIC_CHECK_CONSTRAINT_NAMES,
 });
 
 /** Tables that must never be selected through PUBLIC_DUMP_TABLES. */
@@ -144,6 +190,7 @@ const ALLOWED_TOC_KINDS = [
   "INDEX ATTACH",
   "INDEX",
   "FK CONSTRAINT",
+  "CHECK CONSTRAINT",
   "CONSTRAINT",
   "DEFAULT",
   "STATISTICS",
@@ -206,7 +253,7 @@ export function parsePublicTables(value) {
 
 /**
  * Keep only table DDL/data, sequences, defaults, constraints and indexes.
- * Safe recommendation triggers/functions are opt-in through ``allowedObjects``;
+ * Safe runtime triggers/functions are opt-in through ``allowedObjects``;
  * other triggers/functions/policies/comments/ACLs are internal and dropped.
  */
 export function filterToc(text, allowedObjects = {}) {
@@ -263,16 +310,21 @@ export function missingPublicObjects(toc, allowedObjects = {}) {
       missing.push(`trigger ${name}`);
     }
   }
+  for (const name of allowedObjects.constraints ?? []) {
+    if (!new RegExp(`\\bCHECK CONSTRAINT\\s+public\\s+(?:\\S+\\s+)?${name}(?:\\s|$)`).test(text)) {
+      missing.push(`constraint ${name}`);
+    }
+  }
   return missing;
 }
 
-/** A public dump that claims migration 125 must actually contain its objects. */
+/** A public dump must contain every runtime/integrity object it claims to support. */
 export function verifyPublicTocObjects(toc, allowedObjects = {}) {
   const missing = missingPublicObjects(toc, allowedObjects);
   if (missing.length) {
     throw new Error(
       `public dump is missing required objects: ${missing.join(", ")}; `
-      + "apply the recommendation migration on the source before publishing",
+      + "apply the current migrations on the source before publishing",
     );
   }
 }
@@ -291,12 +343,22 @@ export async function verifyPublicSql(
   const allowedSchema = new Set(schemaTables);
   const allowedFunctions = new Set(allowedObjects.functions ?? []);
   const allowedTriggers = new Set(allowedObjects.triggers ?? []);
+  const foundFunctions = new Set();
+  const foundTriggers = new Set();
+  const foundConstraints = new Set();
   const input = createInterface({ input: createReadStream(sqlPath), crlfDelay: Infinity });
   try {
     for await (const line of input) {
       if (/^CREATE (?:OR REPLACE )?(?:TRIGGER|FUNCTION|PROCEDURE|POLICY)\b/.test(line)
         && !allowedInternalObject(line, allowedFunctions, allowedTriggers)) {
         throw new Error(`public dump contains an internal object: ${line.slice(0, 120)}`);
+      }
+      const fn = line.match(/^CREATE (?:OR REPLACE )?FUNCTION\s+(?:public\.)?([A-Za-z0-9_]+)\s*\(/i);
+      if (fn && allowedFunctions.has(fn[1])) foundFunctions.add(fn[1]);
+      const trigger = line.match(/^CREATE (?:OR REPLACE )?TRIGGER\s+([A-Za-z0-9_]+)/i);
+      if (trigger && allowedTriggers.has(trigger[1])) foundTriggers.add(trigger[1]);
+      for (const match of line.matchAll(/\b(?:ADD\s+)?CONSTRAINT\s+([A-Za-z0-9_]+)\s+CHECK\b/g)) {
+        foundConstraints.add(match[1]);
       }
       const copy = line.match(/^COPY public\.([a-z_][a-z0-9_]*)\s/);
       if (copy && !allowedData.has(copy[1])) {
@@ -310,6 +372,128 @@ export async function verifyPublicSql(
   } finally {
     input.close();
   }
+  const missing = [];
+  for (const name of allowedFunctions) {
+    if (!foundFunctions.has(name)) missing.push(`function ${name}`);
+  }
+  for (const name of allowedTriggers) {
+    if (!foundTriggers.has(name)) missing.push(`trigger ${name}`);
+  }
+  for (const name of allowedObjects.constraints ?? []) {
+    if (!foundConstraints.has(name)) missing.push(`constraint ${name}`);
+  }
+  if (missing.length) {
+    throw new Error(`public dump SQL is missing required objects: ${missing.join(", ")}`);
+  }
+}
+
+/**
+ * Combine local catalog_sync_state with the applied source history.
+ *
+ * The public dump is published from a node that may itself be a sync target
+ * (for example the VPS mirror).  Its local catalog_sync_state has a random
+ * source_id and is not the source of published change files; the authoritative
+ * source_id and highest sequence are recorded in catalog_sync_applied.  On the
+ * original source, where catalog_sync_applied is empty, catalog_sync_state is
+ * used.  A mismatching local state sequence is ignored instead of inflating
+ * base_seq for an unrelated source.
+ */
+export function resolveCatalogSyncMetadata({ state, applied, snapshotAt }) {
+  const appliedRows = [...(applied ?? [])];
+  const appliedSourceIds = new Set(
+    appliedRows
+      .map((row) => (row?.source_id == null ? "" : String(row.source_id)))
+      .filter(Boolean),
+  );
+  if (appliedSourceIds.size > 1) {
+    throw new Error(
+      "catalog_sync_applied contains multiple source_id values; cannot publish catalog_sync metadata",
+    );
+  }
+  const appliedSourceId = [...appliedSourceIds][0] ?? null;
+  const stateSourceId = state?.source_id == null ? null : String(state.source_id);
+  const sourceId = appliedSourceId ?? stateSourceId;
+  if (!sourceId) {
+    throw new Error(
+      "catalog_sync_state has no singleton row and catalog_sync_applied has no source_id; "
+      + "refusing to publish a dump without base_seq/source_id",
+    );
+  }
+  const appliedMax = appliedRows.reduce((max, row) => {
+    const value = Number(row?.export_seq ?? 0);
+    if (!Number.isInteger(value) || value < 0) {
+      throw new Error(`invalid catalog_sync_applied export_seq: ${row?.export_seq}`);
+    }
+    return Math.max(max, value);
+  }, 0);
+  const stateSeq = Number(state?.last_export_seq ?? 0);
+  if (!Number.isInteger(stateSeq) || stateSeq < 0) {
+    throw new Error(`invalid catalog_sync_state last_export_seq: ${state?.last_export_seq}`);
+  }
+  const stateMatchesSource = !stateSourceId || stateSourceId === sourceId;
+  const baseSeq = Math.max(appliedMax, stateMatchesSource ? stateSeq : 0);
+  if (typeof snapshotAt !== "string" || !Number.isFinite(Date.parse(snapshotAt))) {
+    throw new Error("catalog_sync snapshotAt must be an ISO timestamp");
+  }
+  return {
+    source_id: sourceId,
+    base_seq: baseSeq,
+    base_date: new Date(snapshotAt).toISOString(),
+  };
+}
+
+const CATALOG_SYNC_SOURCE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function catalogSyncStateBootstrapSql(catalogSync) {
+  validateCatalogSyncMetadata(catalogSync, null);
+  const sourceId = catalogSync.source_id.trim();
+  if (!CATALOG_SYNC_SOURCE_ID_RE.test(sourceId)) {
+    throw new Error("manifest catalog_sync.source_id must be a UUID");
+  }
+  return `\n-- Authoritative catalog sync metadata for the restored database.\n`
+    + `INSERT INTO public.catalog_sync_state (singleton, source_id, last_export_seq, updated_at)\n`
+    + `VALUES (TRUE, '${sourceId}'::uuid, ${catalogSync.base_seq}, NOW())\n`
+    + `ON CONFLICT (singleton) DO UPDATE SET\n`
+    + `  source_id = EXCLUDED.source_id,\n`
+    + `  last_export_seq = EXCLUDED.last_export_seq,\n`
+    + `  updated_at = NOW();\n`;
+}
+
+export function validateCatalogSyncMetadata(catalogSync, generatedAt) {
+  if (catalogSync == null) return catalogSync;
+  if (typeof catalogSync !== "object" || Array.isArray(catalogSync)) {
+    throw new Error("manifest catalog_sync must be an object");
+  }
+  const sourceId = typeof catalogSync.source_id === "string"
+    ? catalogSync.source_id.trim()
+    : "";
+  if (!sourceId) {
+    throw new Error("manifest catalog_sync.source_id must be a non-empty string");
+  }
+  if (!CATALOG_SYNC_SOURCE_ID_RE.test(sourceId)) {
+    throw new Error("manifest catalog_sync.source_id must be a UUID");
+  }
+  if (!Number.isInteger(catalogSync.base_seq) || catalogSync.base_seq < 0) {
+    throw new Error("manifest catalog_sync.base_seq must be a non-negative integer");
+  }
+  if (typeof catalogSync.base_date !== "string" || !catalogSync.base_date.trim()) {
+    throw new Error("manifest catalog_sync.base_date must be an ISO timestamp");
+  }
+  const baseDateMs = Date.parse(catalogSync.base_date);
+  if (!Number.isFinite(baseDateMs)) {
+    throw new Error("manifest catalog_sync.base_date must be an ISO timestamp");
+  }
+  if (generatedAt) {
+    const generatedMs = Date.parse(generatedAt);
+    if (!Number.isFinite(generatedMs)) {
+      throw new Error("manifest generated_at must be an ISO timestamp");
+    }
+    // Small tolerance covers clock skew between the database and Node host.
+    if (baseDateMs > generatedMs + 300_000) {
+      throw new Error("manifest catalog_sync.base_date cannot be later than generated_at");
+    }
+  }
+  return catalogSync;
 }
 
 export function buildManifest({
@@ -317,6 +501,7 @@ export function buildManifest({
   catalogSync, generatedAt, downloadUrl, manifestUrl, updatesUrl, intervalDays,
   schemaVersion, schemaColumns, estimatedRows, databaseVersion,
 }) {
+  validateCatalogSyncMetadata(catalogSync, generatedAt);
   let versionedDownloadUrl = downloadUrl;
   try {
     const url = new URL(downloadUrl);
@@ -535,6 +720,19 @@ async function uploadAndPublish(settings, localGz, localManifest, fileName) {
   await run("ssh", [...sshOptions(settings), remote, publish]);
 }
 
+export async function ensureCatalogSyncState(client) {
+  try {
+    await client.query(
+      "INSERT INTO catalog_sync_state (singleton) VALUES (TRUE) ON CONFLICT (singleton) DO NOTHING",
+    );
+  } catch (cause) {
+    if (cause?.code === "42P01") {
+      throw new Error("catalog_sync_state is missing; apply migration 123 before publishing");
+    }
+    throw cause;
+  }
+}
+
 async function databaseInfo(client, dataTables) {
   const sensitive = await client.query(
     `SELECT table_name, column_name
@@ -573,19 +771,21 @@ async function databaseInfo(client, dataTables) {
          ON t.table_schema=c.table_schema AND t.table_name=c.table_name
       WHERE c.table_schema='public' AND t.table_type='BASE TABLE'`,
   );
+  await ensureCatalogSyncState(client);
+  const snapshotRow = await client.query("SELECT clock_timestamp() AS snapshot_at");
+  const snapshotAt = new Date(snapshotRow.rows[0]?.snapshot_at ?? Date.now()).toISOString();
   const state = await client.query(
     "SELECT source_id::text AS source_id, last_export_seq FROM catalog_sync_state WHERE singleton",
   );
-  if (!state.rows[0]) {
-    throw new Error("catalog_sync_state has no singleton row; refusing to publish a dump without base_seq/source_id");
-  }
   const applied = await client.query(
-    "SELECT COALESCE(max(export_seq), 0)::bigint AS last_export_seq FROM catalog_sync_applied",
+    "SELECT source_id::text AS source_id, export_seq::bigint AS export_seq "
+      + "FROM catalog_sync_applied WHERE export_seq IS NOT NULL",
   );
-  const lastExportSeq = Math.max(
-    Number(state.rows[0].last_export_seq ?? 0),
-    Number(applied.rows[0]?.last_export_seq ?? 0),
-  );
+  const catalogSync = resolveCatalogSyncMetadata({
+    state: state.rows[0] ?? null,
+    applied: applied.rows,
+    snapshotAt,
+  });
   const rows = await client.query(
     `SELECT c.relname AS name, GREATEST(c.reltuples, 0)::bigint AS rows
        FROM pg_class c
@@ -607,9 +807,8 @@ async function databaseInfo(client, dataTables) {
     schemaTables,
     schemaVersion: version.rows[0]?.name ?? null,
     schemaColumns: columns.rows[0]?.count ?? null,
-    catalogSync: state.rows[0]
-      ? { source_id: state.rows[0].source_id, base_seq: lastExportSeq }
-      : null,
+    catalogSync,
+    snapshotAt,
     estimatedRows,
     databaseVersion: (await client.query("SHOW server_version")).rows[0]?.server_version ?? null,
   };
@@ -666,6 +865,8 @@ async function generateAndUpload(client, settings) {
     fullDump,
   ], { env });
 
+  const bootstrapSql = catalogSyncStateBootstrapSql(info.catalogSync);
+  if (bootstrapSql) await appendFile(sqlFile, bootstrapSql, "utf8");
   await verifyPublicSql(sqlFile, settings.dataTables, info.schemaTables, PUBLIC_TOC_OBJECTS);
   await compressSql(sqlFile, gzFile);
   const [gzStat, sqlStat] = await Promise.all([stat(gzFile), stat(sqlFile)]);
@@ -680,9 +881,7 @@ async function generateAndUpload(client, settings) {
     tables: settings.tables,
     dataTables: settings.dataTables,
     schemaTables: info.schemaTables,
-    catalogSync: info.catalogSync
-      ? { ...info.catalogSync, base_date: generatedAt }
-      : null,
+    catalogSync: info.catalogSync,
     generatedAt,
     downloadUrl: settings.downloadUrl,
     manifestUrl: settings.manifestUrl,

@@ -105,6 +105,30 @@ class TmdbNamespaceTests(unittest.TestCase):
         }, "movie", ("Основное",)), ["Другое имя"])
         self.assertEqual(daily.collect_tmdb_aliases({}, "tv"), [])
 
+    def test_validation_matrix_matches_worker_gate(self) -> None:
+        base = {
+            "DB_PASSWORD": "db-secret",
+            "TMDB_API_KEY": "tmdb-key",
+        }
+        self.assertEqual(daily.missing_configuration(base), [])
+        optional_only = {
+            "DB_PASSWORD": "db-secret",
+            "TMDB_API_KEY": "tmdb-key",
+            "KP_API_KEY": "",
+            "KP_API_KEYS": "",
+            "OMDB_API_KEY": "",
+            "APBUGALL_TOKEN": "",
+            "INTRODB_API_KEYS": "",
+            "MAL_CLIENT_ID": "",
+        }
+        self.assertEqual(daily.missing_configuration(optional_only), [])
+        missing_db = dict(base, DB_PASSWORD="")
+        self.assertTrue(any("DB_PASSWORD" in item for item in daily.missing_configuration(missing_db)))
+        missing_tmdb = dict(base, TMDB_API_KEY="")
+        self.assertTrue(any("tmdb key" in item for item in daily.missing_configuration(missing_tmdb)))
+        list_key = dict(base, TMDB_API_KEY="", KP_API_KEYS="")
+        self.assertTrue(any("tmdb key" in item for item in daily.missing_configuration(list_key)))
+
     def test_namespace_conflicts_are_hidden_not_deleted(self) -> None:
         text = (ROOT / "scripts" / "daily_updater.py").read_text(encoding="utf-8")
         self.assertNotIn("DELETE FROM titles", text)

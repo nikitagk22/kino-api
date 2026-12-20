@@ -36,6 +36,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from image_validation import valid_image_url  # noqa: E402
 from cache_invalidation import invalidate_title_caches
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
+from provider_keys import kp_api_key  # noqa: E402
+from worker_runtime import env_limit  # noqa: E402
 from provider_quota import (  # noqa: E402
     KP_LOCK_NAME,
     KpBudgetExhausted,
@@ -51,9 +54,9 @@ DB_PASSWORD = os.environ["DB_PASSWORD"]
 DB_NAME = os.environ["DB_NAME"]
 
 KP_API_BASE = os.environ["KP_API_BASE"].rstrip("/")
-KP_API_KEY = (os.environ["KP_API_KEY"] or "").strip()
+KP_API_KEY = kp_api_key()
 KP_RPS = max(0.5, float(os.environ["KP_AUDIT_RPS"]))
-DEFAULT_LIMIT = max(1, int(os.environ["KP_STILLS_LIMIT"]))
+DEFAULT_LIMIT = env_limit("KP_STILLS_LIMIT", 2500)
 RECHECK_DAYS = max(1, int(os.environ["KP_STILLS_RECHECK_DAYS"]))
 RUN_AT = os.environ["KP_STILLS_RUN_AT"]
 TIMEZONE = os.environ["KP_STILLS_TIMEZONE"]
@@ -281,14 +284,12 @@ async def run_cycle(args: argparse.Namespace) -> int:
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
-        next_at = next_run_at(datetime.now(timezone.utc), RUN_AT, TIMEZONE)
-        print(f"next KP stills sync: {next_at.isoformat()} ({RUN_AT} {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run_cycle(args)
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
-            print(f"KP stills sync failed: {error!r}", flush=True)
+    return await run_scheduled_daemon(
+        lambda: run_cycle(args),
+        run_at=RUN_AT,
+        timezone_name=TIMEZONE,
+        label="KP stills sync",
+    )
 
 
 async def main() -> int:

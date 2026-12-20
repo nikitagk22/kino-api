@@ -5,6 +5,8 @@ Continuously enriches the database with skip timestamps (intro, recap, credits, 
 Prioritizes movies and TV series by rating from highest to lowest.
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import json
@@ -149,7 +151,7 @@ class IntroDbWorker:
         }
 
     async def init_session(self):
-        connector = aiohttp.TCPConnector(ssl=False, limit=10)
+        connector = aiohttp.TCPConnector(limit=10)
         timeout = aiohttp.ClientTimeout(total=20)
         self.session = aiohttp.ClientSession(connector=connector, timeout=timeout)
 

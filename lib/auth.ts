@@ -28,7 +28,6 @@ export function isAdminUser(user: { id?: number; username?: string | null; teleg
   if (user.telegram_id && adminTelegramIds.includes(String(user.telegram_id))) return true;
   const adminUsernames = (process.env.ADMIN_USERNAMES ?? "").split(",").map(s => s.trim().toLowerCase().replace(/^@/, "")).filter(Boolean);
   if (user.telegram_username && adminUsernames.includes(user.telegram_username.toLowerCase().replace(/^@/, ""))) return true;
-  if (user.username && adminUsernames.includes(user.username.toLowerCase().replace(/^@/, ""))) return true;
   return false;
 }
 

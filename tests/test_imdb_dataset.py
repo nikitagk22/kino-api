@@ -275,5 +275,53 @@ class ScheduleTests(unittest.TestCase):
         self.assertFalse(catch_up_due(early, "04:30", "Europe/Minsk", 180))
 
 
+class TitleRatingsToggleTests(unittest.TestCase):
+    @staticmethod
+    def _load_worker():
+        import importlib.util
+        import sys
+        import types
+
+        saved = {name: sys.modules.get(name) for name in ("aiohttp", "asyncpg")}
+        for name in ("aiohttp", "asyncpg"):
+            if name not in sys.modules:
+                sys.modules[name] = types.ModuleType(name)
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "imdb_dataset_worker_toggle_test",
+                Path(__file__).resolve().parents[1] / "scripts" / "imdb_dataset_worker.py",
+            )
+            assert spec and spec.loader
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+            return module
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = value
+
+    def test_env_false_disables_title_ratings_when_cli_flag_is_absent(self):
+        worker = self._load_worker()
+
+        class Args:
+            title_ratings = False
+
+        self.assertFalse(worker.title_ratings_enabled(Args(), False))
+        self.assertTrue(worker.title_ratings_enabled(Args(), True))
+
+    def test_explicit_cli_flag_still_enables_title_ratings(self):
+        worker = self._load_worker()
+
+        class Args:
+            title_ratings = True
+
+        self.assertTrue(worker.title_ratings_enabled(Args(), False))
+        self.assertEqual(worker.build_parser().parse_args([]).title_ratings, False)
+        self.assertTrue(worker.build_parser().parse_args(["--title-ratings"]).title_ratings)
+
+
 if __name__ == "__main__":
     unittest.main()

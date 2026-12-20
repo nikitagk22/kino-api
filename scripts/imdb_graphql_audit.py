@@ -32,7 +32,9 @@ from mapping_validation import (  # noqa: E402
     title_similarity_translit,
     transliterate_ru,
 )
+from cache_invalidation import invalidate_title_caches  # noqa: E402
 from imdb_dataset import next_run_at, next_weekday_run_at  # noqa: E402
+from worker_runtime import await_with_stop, catch_up_due, install_stop_handlers, sleep_or_stop  # noqa: E402
 
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.environ["DB_PORT"])
@@ -834,6 +836,7 @@ async def audit_rows(pool: asyncpg.Pool, client: GraphqlClient, mode: str, limit
                     "WHERE id=$2 AND media_type=$3 AND imdb_id=$4",
                     canonical, row["id"], row["media_type"], current,
                 )
+                await invalidate_title_caches(pool, row["media_type"], int(row["id"]), credits=True)
                 # Only add the redirect when no other row owns the old id.
                 owner = await pool.fetchval(
                     "SELECT 1 FROM titles WHERE imdb_id=$1 AND NOT (id=$2 AND media_type=$3) LIMIT 1",
@@ -868,6 +871,7 @@ async def audit_rows(pool: asyncpg.Pool, client: GraphqlClient, mode: str, limit
                     "WHERE id=$1 AND media_type=$2 AND imdb_id=$3",
                     row["id"], row["media_type"], current,
                 )
+                await invalidate_title_caches(pool, row["media_type"], int(row["id"]), credits=True)
                 counts["cleared"] += 1
             if not dry_run:
                 await mark_checked(pool, row)
@@ -933,56 +937,84 @@ async def run(args: argparse.Namespace) -> int:
 
 
 async def daemon() -> int:
-    while True:
+    stop = install_stop_handlers()
+
+    async def run_daily() -> None:
+        try:
+            await await_with_stop(run(argparse.Namespace(
+                mode="all", limit=0, all_limit=DAILY_LIMIT,
+                min_year=MIN_YEAR, dry_run=False, clear_invalid=True, ids=None,
+                report=f"{AUDIT_REPORT_DIR}/imdb_graphql_audit_daily.csv",
+            )), stop)
+        finally:
+            # The audit can take hours.  Fixed search clock times were
+            # missed while this single daemon was busy; run the search
+            # queues immediately afterwards instead.
+            if not stop.is_set() and SEARCH_DAILY_LIMIT > 0:
+                print("running daily Russian IMDb search", flush=True)
+                await await_with_stop(run(argparse.Namespace(
+                    mode="search", limit=SEARCH_DAILY_LIMIT, all_limit=0,
+                    min_year=MIN_YEAR, dry_run=False, clear_invalid=False, ids=None,
+                    report=f"{AUDIT_REPORT_DIR}/imdb_search_daily.csv",
+                    search_min_year=SEARCH_MIN_YEAR, country=SEARCH_COUNTRY,
+                    recheck_days=SEARCH_RECHECK_DAYS,
+                    exclude_country="", min_popularity=0.0,
+                )), stop)
+            if not stop.is_set() and SEARCH_NONRU_LIMIT > 0:
+                print("running daily non-Russian IMDb search", flush=True)
+                await await_with_stop(run(argparse.Namespace(
+                    mode="search", limit=SEARCH_NONRU_LIMIT, all_limit=0,
+                    min_year=MIN_YEAR, dry_run=False, clear_invalid=False, ids=None,
+                    report=f"{AUDIT_REPORT_DIR}/imdb_search_nonru_daily.csv",
+                    search_min_year=SEARCH_NONRU_MIN_YEAR, country="",
+                    exclude_country=SEARCH_NONRU_EXCLUDE_COUNTRY,
+                    min_popularity=SEARCH_NONRU_MIN_POPULARITY,
+                    recheck_days=SEARCH_RECHECK_DAYS,
+                )), stop)
+
+    async def run_weekly() -> None:
+        await await_with_stop(run(argparse.Namespace(
+            mode="both", limit=LIMIT, all_limit=ALL_LIMIT,
+            min_year=MIN_YEAR, dry_run=False, clear_invalid=True, ids=None,
+            report=f"{AUDIT_REPORT_DIR}/imdb_graphql_audit_weekly.csv",
+        )), stop)
+
+    now = datetime.now(timezone.utc)
+    if DAILY_LIMIT > 0 and catch_up_due(now, DAILY_RUN_AT, TIMEZONE, None):
+        print(f"IMDb GraphQL audit daily catch-up ({DAILY_RUN_AT} {TIMEZONE})", flush=True)
+        try:
+            await run_daily()
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+    elif catch_up_due(now, RUN_AT, TIMEZONE, None, weekday=WEEKDAY):
+        print(f"IMDb GraphQL audit weekly catch-up ({RUN_AT} {TIMEZONE})", flush=True)
+        try:
+            await run_weekly()
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+
+    while not stop.is_set():
         now = datetime.now(timezone.utc)
         events = [(next_weekday_run_at(now, RUN_AT, TIMEZONE, WEEKDAY), "weekly")]
         if DAILY_LIMIT > 0:
             events.append((next_run_at(now, DAILY_RUN_AT, TIMEZONE), "daily"))
         next_at, kind = min(events)
         print(f"next IMDb GraphQL audit: {next_at.isoformat()} ({kind}, {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
+        if await sleep_or_stop(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()), stop):
+            break
+        if stop.is_set():
+            break
         try:
             if kind == "daily":
-                try:
-                    await run(argparse.Namespace(
-                        mode="all", limit=0, all_limit=DAILY_LIMIT,
-                        min_year=MIN_YEAR, dry_run=False, clear_invalid=True, ids=None,
-                        report=f"{AUDIT_REPORT_DIR}/imdb_graphql_audit_daily.csv",
-                    ))
-                finally:
-                    # The audit can take hours.  Fixed search clock times were
-                    # missed while this single daemon was busy; run the search
-                    # queues immediately afterwards instead.
-                    if SEARCH_DAILY_LIMIT > 0:
-                        print("running daily Russian IMDb search", flush=True)
-                        await run(argparse.Namespace(
-                            mode="search", limit=SEARCH_DAILY_LIMIT, all_limit=0,
-                            min_year=MIN_YEAR, dry_run=False, clear_invalid=False, ids=None,
-                            report=f"{AUDIT_REPORT_DIR}/imdb_search_daily.csv",
-                            search_min_year=SEARCH_MIN_YEAR, country=SEARCH_COUNTRY,
-                            recheck_days=SEARCH_RECHECK_DAYS,
-                            exclude_country="", min_popularity=0.0,
-                        ))
-                    if SEARCH_NONRU_LIMIT > 0:
-                        print("running daily non-Russian IMDb search", flush=True)
-                        await run(argparse.Namespace(
-                            mode="search", limit=SEARCH_NONRU_LIMIT, all_limit=0,
-                            min_year=MIN_YEAR, dry_run=False, clear_invalid=False, ids=None,
-                            report=f"{AUDIT_REPORT_DIR}/imdb_search_nonru_daily.csv",
-                            search_min_year=SEARCH_NONRU_MIN_YEAR, country="",
-                            exclude_country=SEARCH_NONRU_EXCLUDE_COUNTRY,
-                            min_popularity=SEARCH_NONRU_MIN_POPULARITY,
-                            recheck_days=SEARCH_RECHECK_DAYS,
-                        ))
+                await run_daily()
             else:
-                await run(argparse.Namespace(
-                    mode="both", limit=LIMIT, all_limit=ALL_LIMIT,
-                    min_year=MIN_YEAR, dry_run=False, clear_invalid=True, ids=None,
-                    report=f"{AUDIT_REPORT_DIR}/imdb_graphql_audit_weekly.csv",
-                ))
+                await run_weekly()
         except Exception:  # noqa: BLE001
             import traceback
             traceback.print_exc()
+    return 0
 
 
 def main() -> None:

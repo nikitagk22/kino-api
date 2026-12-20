@@ -4,6 +4,7 @@ import {
   buildTmdbCollectionPayload,
   mergeTmdbCard,
   parseTmdbCollectionId,
+  validDate,
   resolveTmdbList,
   tmdbCollectionAlias,
   tmdbCollectionCard,
@@ -27,6 +28,9 @@ describe("TMDB collections", () => {
     });
     expect(resolveTmdbList("trending-all-day")?.defaultType).toBe("all");
     expect(resolveTmdbList("unknown-list")).toBeNull();
+    expect(resolveTmdbList("constructor")).toBeNull();
+    expect(resolveTmdbList("__proto__")).toBeNull();
+    expect(resolveTmdbList("toString")).toBeNull();
   });
 
   it("parses numeric collection ids and builds aliases", () => {
@@ -63,6 +67,24 @@ describe("TMDB collections", () => {
     });
     expect(tmdbCollectionCard({ id: 1, title: "Part", release_date: "2000-01-01" })).toBeTruthy();
     expect(tmdbImageUrl("/x.jpg", "https://img.test/orig/")).toBe("https://img.test/orig/x.jpg");
+  });
+
+  it("rejects rolled-over calendar dates", () => {
+    expect(validDate("2024-02-29")).toBe("2024-02-29");
+    expect(validDate("2026-02-31")).toBeNull();
+    expect(validDate("2025-02-29")).toBeNull();
+    expect(validDate("2026-13-01")).toBeNull();
+    expect(validDate("2026-04-31")).toBeNull();
+    expect(validDate("2026-01-00")).toBeNull();
+    expect(validDate("not-a-date")).toBeNull();
+    const card = tmdbListCard({
+      id: 1,
+      media_type: "movie",
+      title: "Bad date",
+      release_date: "2026-02-31",
+    }, "movie");
+    expect(card?.releaseDate).toBeNull();
+    expect(card?.year).toBeNull();
   });
 
   it("builds an ordered, deduplicated collection payload", () => {

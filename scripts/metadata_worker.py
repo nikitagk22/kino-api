@@ -30,6 +30,15 @@ import asyncpg
 
 from cache_invalidation import invalidate_title_caches
 from metadata_enrichment import build_metadata_changes
+from worker_runtime import (
+    await_with_stop,
+    catch_up_due,
+    fetch_last_successful_run_at,
+    install_stop_handlers,
+    local_run_date,
+    mark_stale_running_failed,
+    sleep_or_stop,
+)
 
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.environ["DB_PORT"])
@@ -330,13 +339,14 @@ async def fetch_json(
 
 
 async def record_job_run(pool: asyncpg.Pool, status: str, error_message: Optional[str] = None) -> None:
+    run_date = local_run_date(WORKER_TIMEZONE)
     async with pool.acquire() as connection:
         await connection.execute(
             """
             INSERT INTO scheduled_job_runs
               (job_name, run_date, status, started_at, finished_at, error_message)
-            VALUES ($1, CURRENT_DATE, $2, NOW(),
-                    CASE WHEN $2 = 'running' THEN NULL ELSE NOW() END, $3)
+            VALUES ($1, $2, $3, NOW(),
+                    CASE WHEN $3 = 'running' THEN NULL ELSE NOW() END, $4)
             ON CONFLICT (job_name, run_date) DO UPDATE SET
               status = EXCLUDED.status,
               started_at = CASE
@@ -347,6 +357,7 @@ async def record_job_run(pool: asyncpg.Pool, status: str, error_message: Optiona
               error_message = EXCLUDED.error_message
             """,
             JOB_NAME,
+            run_date,
             status,
             error_message,
         )
@@ -608,6 +619,7 @@ async def run_batch(limit: int, dry_run: bool) -> int:
     )
     try:
         if not dry_run:
+            await mark_stale_running_failed(pool, JOB_NAME)
             await record_job_run(pool, "running")
         async with pool.acquire() as connection:
             rows = await connection.fetch(
@@ -668,6 +680,13 @@ async def run_batch(limit: int, dry_run: bool) -> int:
             else:
                 await record_job_run(pool, "succeeded")
         return 0 if not (stop_event.is_set() or stats["db_errors"] or stats["task_errors"]) else 1
+    except asyncio.CancelledError:
+        if not dry_run:
+            try:
+                await record_job_run(pool, "failed", "interrupted by shutdown")
+            except Exception as error:  # noqa: BLE001
+                logger.warning("Could not record interrupted metadata run: %s", error)
+        raise
     finally:
         await session.close()
         await pool.close()
@@ -714,15 +733,39 @@ async def run(args: argparse.Namespace) -> int:
         return await run_batch(limit, False)
 
     times = parse_run_times(RUN_AT)
-    while True:
+    stop = install_stop_handlers()
+    last_success = None
+    try:
+        connection = await asyncpg.connect(
+            host=DB_HOST, port=DB_PORT, user=DB_USER, password=DB_PASSWORD, database=DB_NAME
+        )
+        try:
+            last_success = await fetch_last_successful_run_at(connection, JOB_NAME)
+        finally:
+            await connection.close()
+    except Exception as error:  # noqa: BLE001
+        logger.warning("Catch-up check failed: %s", error)
+    if catch_up_due(datetime.now(timezone.utc), times, WORKER_TIMEZONE, last_success):
+        logger.info("Metadata enrichment catch-up run is due")
+        try:
+            await await_with_stop(run_batch(limit, False), stop)
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001
+            logger.exception("Metadata enrichment catch-up failed; keeping the daemon alive")
+    while not stop.is_set():
         next_at = next_run_at(datetime.now(timezone.utc), times)
         logger.info("Next metadata enrichment: %s", next_at.isoformat())
         delay = max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds())
-        await asyncio.sleep(delay)
+        if await sleep_or_stop(delay, stop):
+            break
         try:
-            await run_batch(limit, False)
+            await await_with_stop(run_batch(limit, False), stop)
+        except asyncio.CancelledError:
+            break
         except Exception:  # noqa: BLE001
             logger.exception("Metadata enrichment run failed; keeping the daemon alive")
+    return 0
 
 
 def main() -> None:

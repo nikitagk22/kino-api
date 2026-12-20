@@ -35,6 +35,13 @@ try:  # PyYAML ставится в образы воркеров; на хост�
 except ImportError:  # pragma: no cover - проверяется в тестах без зависимости
     yaml = None
 
+from worker_requirements import (  # noqa: E402
+    PROVIDER_KEY_ENV,
+    is_real_value as _real_value,
+    missing_provider_requirement,
+    missing_required_env,
+)
+
 
 CONFIG_VERSION = 1
 DEFAULT_CONFIG_PATHS = (
@@ -48,13 +55,6 @@ DEFAULT_ENV_PATHS = (
     "/etc/kino/defaults.env",
 )
 SECRET_HINTS = ("password", "token", "secret", "api_key", "apikey", "key", "cookie")
-PROVIDER_KEY_ENV: dict[str, tuple[str, ...]] = {
-    "tmdb": ("TMDB_API_KEY",),
-    "kinopoisk": ("KP_API_KEY", "KP_API_KEYS"),
-    "omdb": ("OMDB_API_KEY",),
-    "alloha": ("APBUGALL_TOKEN",),
-    "introdb": ("INTRODB_API_KEYS",),
-}
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
@@ -75,13 +75,17 @@ def find_config_path(explicit: str | os.PathLike[str] | None = None) -> Path | N
     один и тот же compose с профилями, где конфиг не нужен.
     """
 
-    candidates: list[Path] = []
-    if explicit:
-        candidates.append(Path(explicit).expanduser())
-    env_path = os.environ.get("KINO_CONFIG_FILE")
-    if env_path:
-        candidates.append(Path(env_path).expanduser())
-    candidates.extend(Path(value).expanduser() for value in DEFAULT_CONFIG_PATHS)
+    explicit_path = Path(explicit).expanduser() if explicit else None
+    if explicit_path is None:
+        env_path = os.environ.get("KINO_CONFIG_FILE")
+        if env_path:
+            explicit_path = Path(env_path).expanduser()
+    if explicit_path is not None:
+        resolved = explicit_path if explicit_path.is_absolute() else Path.cwd() / explicit_path
+        resolved = resolved.resolve()
+        return resolved if resolved.is_file() else None
+
+    candidates: list[Path] = [Path(value).expanduser() for value in DEFAULT_CONFIG_PATHS]
     candidates.append(_repo_root() / "config" / "kino.yml")
 
     seen: set[Path] = set()
@@ -533,6 +537,23 @@ def _clear_yaml_env(target: MutableMapping[str, str]) -> None:
     apply_defaults(target)
 
 
+def _environ_without_yaml(target: Mapping[str, str]) -> dict[str, str]:
+    """Return the environment as it was before the active YAML overrides.
+
+    Interpolation of ``${VAR}`` and reloads must see the baseline ENV, not a
+    value produced by the previous YAML load.  Without this a literal value
+    changed to ``${VAR}`` would keep resolving to the old literal forever.
+    """
+
+    snapshot = dict(target)
+    for key, previous in _yaml_previous.items():
+        if previous is None:
+            snapshot.pop(key, None)
+        else:
+            snapshot[key] = previous
+    return snapshot
+
+
 def current_config() -> KinoConfig | None:
     return _current
 
@@ -557,7 +578,8 @@ def load_into_env(
     target: MutableMapping[str, str] = os.environ if environ is None else environ  # type: ignore[assignment]
     defaults = load_defaults()
     expanded_env = dict(defaults)
-    expanded_env.update(target)
+    source_env = _environ_without_yaml(target) if target is os.environ else target
+    expanded_env.update(source_env)
     config = load_config(path, environ=expanded_env)
     if config is not None:
         _apply_yaml_env(config, target)
@@ -582,12 +604,14 @@ def reload_if_changed() -> bool:
     try:
         mtime = _current.path.stat().st_mtime
     except OSError:
-        _clear_yaml_env(os.environ)
-        _current = None
-        return True
+        # The config file was removed at runtime.  Keep the active values and
+        # the opt-in worker state instead of falling back to legacy mode,
+        # where workers without a default_enabled_env would suddenly start.
+        # If the file appears again the next stat comparison reloads it.
+        return False
     if mtime == _current.mtime:
         return False
-    config = _load_yaml(_current.path, os.environ)
+    config = _load_yaml(_current.path, _environ_without_yaml(os.environ))
     _apply_yaml_env(config, os.environ)
     _current = config
     return True
@@ -621,20 +645,77 @@ def _as_bool(value: Any, default: bool) -> bool:
     return default
 
 
-def _real_value(value: Any) -> bool:
-    text = str(value).strip() if value is not None else ""
-    if not text:
-        return False
-    lowered = text.lower()
-    if "replace-with" in lowered or "change-me" in lowered or lowered.startswith("your_"):
-        return False
-    return True
-
-
 def _real_env_value(name: str, extra: Mapping[str, Any] | None = None) -> bool:
     if extra is not None and name in extra:
         return _real_value(extra.get(name))
     return _real_value(os.environ.get(name, ""))
+
+
+_COMMON_FINGERPRINT_ENV = frozenset({
+    "DB_HOST",
+    "DB_PORT",
+    "DB_USER",
+    "DB_PASSWORD",
+    "DB_NAME",
+    "DATABASE_URL",
+})
+
+
+def _env_keys_for_prefix(prefix: str) -> set[str]:
+    return {
+        env_name
+        for path, env_name in ENV_MAP.items()
+        if path == prefix or path.startswith(prefix + ".")
+    }
+
+
+def _job_fingerprint_env(
+    config: KinoConfig | None,
+    job: Mapping[str, Any],
+    overrides: Mapping[str, str],
+) -> dict[str, str]:
+    """Only settings relevant to one worker participate in its fingerprint.
+
+    Changing an unrelated YAML key (for example a Telegram token or another
+    worker's option) must not restart every running worker.
+    """
+
+    keys = set(_COMMON_FINGERPRINT_ENV)
+    for provider in job.get("requires") or ():
+        provider = str(provider)
+        keys.update(PROVIDER_KEY_ENV.get(provider, ()))
+        keys.update(_env_keys_for_prefix(f"providers.{provider}"))
+    source = job.get("source")
+    if source:
+        keys.update(_env_keys_for_prefix(f"sources.{source}"))
+    keys.update(str(name) for name in (job.get("options") or {}).values())
+    for field in (
+        "run_at_env",
+        "timezone_env",
+        "weekday_env",
+        "retry_env",
+        "interval_env",
+        "default_enabled_env",
+        "requires_env_true",
+    ):
+        value = job.get(field)
+        if value:
+            keys.add(str(value))
+    keys.update(str(name) for name in job.get("required_env") or ())
+    keys.update(str(name) for name in overrides.keys())
+
+    service_env = config.service_env() if config is not None else {}
+    relevant: dict[str, str] = {}
+    for key in sorted(keys):
+        if key in overrides:
+            value = overrides[key]
+        elif key in service_env:
+            value = service_env[key]
+        else:
+            value = os.environ.get(key)
+        if value is not None:
+            relevant[key] = str(value)
+    return relevant
 
 
 def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str, Any]:
@@ -665,6 +746,15 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
     raw_job_env = cfg.get("env")
     job_env: Mapping[str, Any] = raw_job_env if isinstance(raw_job_env, Mapping) else {}
 
+    service_env = config.service_env() if config is not None else {}
+
+    def effective_env(name: str):
+        if name in job_env:
+            return job_env.get(name)
+        if name in service_env:
+            return service_env.get(name)
+        return os.environ.get(name)
+
     requires = tuple(job.get("requires") or ())
     requires_ok = True
     missing: list[str] = []
@@ -674,10 +764,14 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
             requires_ok = False
             missing.append(provider)
             continue
-        key_names = PROVIDER_KEY_ENV.get(provider, ())
-        if key_names and not any(_real_env_value(key, job_env) for key in key_names):
+        provider_missing = missing_provider_requirement(provider, effective_env)
+        if provider_missing:
             requires_ok = False
-            missing.append(f"{provider} key ({' / '.join(key_names)})")
+            missing.append(provider_missing)
+    required_missing = missing_required_env(job, effective_env)
+    if required_missing:
+        requires_ok = False
+        missing.extend(required_missing)
 
     source_ok = True
     source_reason = ""
@@ -699,12 +793,19 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
             source_ok = False
             source_reason = f"source disabled: {source_name}"
         source_roles = job.get("source_roles") or ()
-        if source_roles and role is not None and str(role) not in {str(item) for item in source_roles}:
+        expected_roles = {str(item) for item in source_roles}
+        if source_roles and (role is None or str(role) not in expected_roles):
             source_ok = False
-            source_reason = f"source role is {role}, expected {'/'.join(str(item) for item in source_roles)}"
+            if role is None:
+                source_reason = (
+                    f"source role is not configured, expected "
+                    f"{'/'.join(str(item) for item in source_roles)}"
+                )
+            else:
+                source_reason = f"source role is {role}, expected {'/'.join(str(item) for item in source_roles)}"
 
     flag_name = job.get("requires_env_true")
-    if flag_name and not _as_bool(os.environ.get(str(flag_name)), False):
+    if flag_name and not _as_bool(effective_env(str(flag_name)), False):
         requires_ok = False
         missing.append(str(flag_name))
 
@@ -746,7 +847,7 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
             seconds = max(1, round(seconds / 60))
         _put(overrides, str(job["interval_env"]), seconds)
 
-    service_env = config.service_env() if config else {}
+    relevant_env = _job_fingerprint_env(config, job, overrides)
     fingerprint_source = json.dumps(
         {
             "job": name,
@@ -754,7 +855,7 @@ def worker_state(config: KinoConfig | None, job: Mapping[str, Any]) -> dict[str,
             "requires_ok": requires_ok,
             "source_ok": source_ok,
             "overrides": overrides,
-            "service_env": service_env,
+            "env": relevant_env,
         },
         sort_keys=True,
         ensure_ascii=False,

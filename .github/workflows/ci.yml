@@ -36,6 +36,21 @@ jobs:
       - name: Prepare example environment
         run: cp .env.example .env
 
+      - name: Validate workflow and example YAML
+        run: |
+          python - <<'PY'
+          import glob
+          import yaml
+
+          for path in [*sorted(glob.glob(".github/workflows/*.yml")), "docker-compose.example.yml"]:
+              with open(path, encoding="utf-8") as handle:
+                  yaml.safe_load(handle)
+              print(f"valid YAML: {path}")
+          PY
+
+      - name: Validate example Compose configuration
+        run: docker compose -f docker-compose.example.yml --profile updater config >/dev/null
+
       - name: Python tests
         run: python -m unittest discover -s tests -t .
 

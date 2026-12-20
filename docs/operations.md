@@ -4,8 +4,9 @@
 
 | Проверка | Команда или адрес |
 | --- | --- |
-| Приложение | `GET /openapi.json` |
+| Приложение и БД | `GET /health` |
 | Страница статуса | `GET /status` |
+| OpenAPI | `GET /openapi.json` |
 | nginx | `GET /nginx-health` |
 | Контейнеры | `docker compose ps` |
 | Ресурсы | `docker stats --no-stream` |
@@ -14,12 +15,13 @@
 Пример:
 
 ```bash
-curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo API_OK
+curl -fsS http://127.0.0.1:3000/health >/dev/null && echo API_OK
+curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo OPENAPI_OK
 curl -fsS http://127.0.0.1:3000/status >/dev/null && echo STATUS_OK
 curl -fsS http://127.0.0.1:3000/nginx-health
 ```
 
-`/status` проверяет доступность базы и состояние квот провайдеров. Страница не заменяет внешний мониторинг.
+`/health` — readiness-проверка: выполняет `SELECT 1` и возвращает `200`, только когда база доступна, иначе `503`. Её использует healthcheck контейнера `app`. `/status` показывает доступность базы и состояние квот провайдеров и при недоступной БД возвращает HTTP `503` (через proxy-проверку `/health`). Страница не заменяет внешний мониторинг.
 
 ## Логи
 
@@ -285,6 +287,7 @@ docker compose up -d --force-recreate --no-deps SERVICE
 | Что меняется | Действие |
 | --- | --- |
 | `app`: `API_KEYS`, `PUBLIC_BASE_URL`, `TELEGRAM_BOT_USERNAME`, `ADMIN_*`, `COOKIE_SECURE`, `ALLOW_INSECURE_HTTP`, `DISABLE_API_AUTH`, `DB_POOL_MAX`, лимиты, ключи и base URL провайдеров, `LAZY_CACHE_*`, `ENABLE_*`, `SYNC_*`, `CATALOG_SYNC_SERVER_ENABLED`, `CATALOG_SYNC_EXPORT_KEY*`, `RUN_MIGRATIONS_ON_START` | Пересоздать app: `docker compose up -d --force-recreate --no-deps --scale app=2 app` (число реплик — своё) |
+| `migrate`: новые файлы миграций/образ | Одноразовый сервис: `docker compose run --rm migrate`; обычно достаточно перезапуска `app` с новым образом |
 | `telegram-bot`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_BASE`, `DATABASE_URL` | Пересоздать бота: `docker compose --profile telegram up -d --force-recreate --no-deps telegram-bot` |
 | `catalog-sync-import`: `CATALOG_SYNC_SOURCE_URL/KEY`, `CATALOG_SYNC_BASE_*`, `MIRROR_ENABLED`, интервал, batch, политики | Пересоздать импортёр: `docker compose --profile sync-import up -d --force-recreate --no-deps catalog-sync-import` |
 | `catalog-sync-export`: `CATALOG_SYNC_ROLE`, `EXPORT_*`, список таблиц, batch | Пересоздать экспортёр. Экспорт и импорт — разные сервисы и профили; смена роли не выполняется одним env |
@@ -395,7 +398,7 @@ LIMIT 20;
 
 Минимальный набор:
 
-- доступность `/openapi.json` и `/status`;
+- доступность `/health` и `/status`;
 - `5xx` и `429` в логах;
 - свободное место на диске;
 - размер `catalog_sync_outbox`;

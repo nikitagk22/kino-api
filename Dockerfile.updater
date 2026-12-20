@@ -10,6 +10,9 @@ COPY scripts/kino_config.py ./scripts/kino_config.py
 COPY scripts/sitecustomize.py ./scripts/sitecustomize.py
 COPY scripts/worker_gate.py ./scripts/worker_gate.py
 COPY scripts/worker_jobs.py ./scripts/worker_jobs.py
+COPY scripts/worker_runtime.py ./scripts/worker_runtime.py
+COPY scripts/worker_requirements.py ./scripts/worker_requirements.py
+COPY scripts/provider_keys.py ./scripts/provider_keys.py
 COPY config/defaults.env ./defaults.env
 COPY scripts/daily_updater.py ./scripts/daily_updater.py
 COPY scripts/mapping_validation.py ./scripts/mapping_validation.py
@@ -39,5 +42,4 @@ COPY scripts/tmdb_reconcile.py ./scripts/tmdb_reconcile.py
 COPY scripts/tmdb_collections_sync.py ./scripts/tmdb_collections_sync.py
 COPY scripts/provider_budget.py ./scripts/provider_budget.py
 USER app
-ENTRYPOINT ["python", "scripts/daily_updater.py"]
-CMD ["--daemon"]
+ENTRYPOINT ["python", "scripts/worker_gate.py", "daily-updater"]

@@ -1,29 +1,30 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createHash, randomUUID } from "node:crypto";
-import { query, queryPrepared } from "@/lib/db";
-import { authorize, error, finiteNumber, integer, isMasterApiKey, json, splitList } from "@/lib/http";
-import { enrichTitleImages, enrichTitleOmdb, getOrFetchSkipMarkers, getSeasonSkipMarkers, parseSkipProviders, resolveSkipEpisode } from "@/lib/lazy-cache";
-import type { SkipProviderData } from "@/lib/skip-markers";
-import { type MediaType, type TitleRow, type SceneSeasonTitles, type AnimeFillerType, titleResource } from "@/lib/types";
-import { checkIpRateLimit } from "@/lib/rate-limit";
-import { memoizeAsync } from "@/lib/memoize";
-import { countryCodeForName, genreNamesForDb, labelLocale, localeKey, localizeCountry, localizeCountryCode, localizeGenre, requestLocale, type RequestLocale } from "@/lib/localization";
-import { decodeRecommendationCache, encodeRecommendationCache, isLegacyRecommendationCache, mergeCachedRecommendationResources, type CachedRecommendation } from "@/lib/recommendation-cache";
-import { buildRecommendationQuery } from "@/lib/recommendation-query";
-import { readSharedCache, readSharedCacheAny, withSharedSingleflight, writeSharedCache } from "@/lib/shared-cache";
-import { cachedEndpoint, getCachedEndpoint } from "@/lib/endpoint-cache";
-import { buildTitleSearchQuery } from "@/lib/title-search";
-import { buildDirectBatchQuery, directBatchId, isDirectBatchSource, type DirectBatchRow } from "@/lib/title-batch";
-import { countryFilterClause, minVotesClause, parseMinVotes } from "@/lib/title-filters";
-import { creditsKey, groupCredits, type TitleCreditRow } from "@/lib/credits";
-import { applyExternalCollectionIds, applyLocalCollectionIds, collectionCard, collectionPayloadMeta, resolveCollection, type CollectionCard, type CollectionPayload, type ExternalCollectionIds } from "@/lib/collections";
-import { TMDB_LISTS, buildTmdbCollectionPayload, mergeTmdbCard, resolveTmdbList, tmdbCollectionAlias, tmdbListCard, type TmdbCard, type TmdbCollectionPayload, type TmdbLocalOverlay } from "@/lib/tmdb-collections";
-import { attachLocalRelationIds, boxOfficeForTitle, capActorCredits, cleanFactText, dedupeVideos, filterRelations, kpStaffPosterUrl, mergeStaffAndCredits, parseKpPerson, personResource, premieresForTitle, relationCounts, richIncludeValues, richMetadataForTitle, type KpPersonRow, type KpRelation, type RichMetadataRow } from "@/lib/rich-metadata";
-import { parseView, projectPayload, viewKindForPath, viewSupportsInclude } from "@/lib/resource-views";
-import { applySync, syncAuthorized, syncManifest, syncSchema } from "@/lib/database-sync";
-import { catalogSyncAuthorized, catalogSyncFile, catalogSyncManifest, catalogSyncServerEnabled, catalogSyncVersion } from "@/lib/catalog-sync";
-import { extractKeyPrefix, normalizeEndpoint, recordApiMetric } from "@/lib/metrics";
-import { ProviderRequestError, providerRequest } from "@/lib/provider-http";
+import { query, queryPrepared } from "../../../../lib/db";
+import { authorize, error, finiteNumber, integer, isMasterApiKey, json, splitList } from "../../../../lib/http";
+import { enrichTitleImagesDetailed, enrichTitleOmdbDetailed, getOrFetchSkipMarkers, getSeasonSkipMarkers, parseSkipProviders, resolveSkipEpisode } from "../../../../lib/lazy-cache";
+import type { SkipProviderData } from "../../../../lib/skip-markers";
+import { type MediaType, type TitleRow, type SceneSeasonTitles, type AnimeFillerType, titleResource } from "../../../../lib/types";
+import { checkIpRateLimit } from "../../../../lib/rate-limit";
+import { memoizeAsync } from "../../../../lib/memoize";
+import { countryCodeForName, genreNamesForDb, isKnownGenre, labelLocale, localeKey, localizeCountry, localizeCountryCode, localizeGenre, requestLocale, type RequestLocale } from "../../../../lib/localization";
+import { decodeRecommendationCache, encodeRecommendationCache, isLegacyRecommendationCache, mergeCachedRecommendationResources, type CachedRecommendation } from "../../../../lib/recommendation-cache";
+import { buildRecommendationQuery } from "../../../../lib/recommendation-query";
+import { readSharedCache, readSharedCacheAny, withSharedSingleflight, writeSharedCache } from "../../../../lib/shared-cache";
+import { cachedEndpoint, getCachedEndpoint } from "../../../../lib/endpoint-cache";
+import { buildTitleSearchQuery } from "../../../../lib/title-search";
+import { buildBatchCreditsQuery, buildBatchKinopoiskStaffQuery, buildDirectBatchQuery, directBatchId, isDirectBatchSource, parseBatchTitleItems, type DirectBatchRow } from "../../../../lib/title-batch";
+import { countryFilterClause, createBoundedBooleanCache, minVotesClause, parseMinVotes, verifiedKinopoiskMappingClause, visibleTmdbStatusClause } from "../../../../lib/title-filters";
+import { creditsKey, groupCredits, type TitleCreditRow } from "../../../../lib/credits";
+import { applyExternalCollectionIds, applyLocalCollectionIds, collectionCard, collectionPayloadMeta, resolveCollection, type CollectionCard, type CollectionPayload, type ExternalCollectionIds } from "../../../../lib/collections";
+import { TMDB_LISTS, buildTmdbCollectionPayload, mergeTmdbCard, resolveTmdbList, tmdbCollectionAlias, tmdbListCard, validDate as isValidCalendarDate, type TmdbCard, type TmdbCollectionPayload, type TmdbLocalOverlay } from "../../../../lib/tmdb-collections";
+import { attachLocalRelationIds, boxOfficeForTitle, capActorCredits, cleanFactText, dedupeVideos, filterRelations, kpStaffPosterUrl, mergeStaffAndCredits, parseKpPerson, personResource, premieresForTitle, relationCounts, richIncludeValues, richMetadataForTitle, type KpPersonRow, type KpRelation, type RichMetadataRow } from "../../../../lib/rich-metadata";
+import { parseView, projectPayload, viewKindForPath, viewSupportsInclude } from "../../../../lib/resource-views";
+import { applySync, syncAuthorized, syncManifest, syncSchema } from "../../../../lib/database-sync";
+import { catalogSyncAuthorized, catalogSyncFile, catalogSyncManifest, catalogSyncServerEnabled, catalogSyncVersion } from "../../../../lib/catalog-sync";
+import { extractKeyPrefix, normalizeEndpoint, recordApiMetric } from "../../../../lib/metrics";
+import { ProviderRequestError, providerRequest } from "../../../../lib/provider-http";
+import { acquireDistributedQuota } from "../../../../lib/provider-quota";
 
 export const dynamic = "force-dynamic";
 
@@ -83,16 +84,17 @@ async function resolveTitle(source: IdentifierSource, rawId: string, requestedTy
   if (source === "tmdb" && !type) return null;
   if (source === "tvmaze" && requestedType && type !== "tv") return null;
 
-  if (source in identifierFields) {
+  if (Object.prototype.hasOwnProperty.call(identifierFields, source)) {
     const directSource = source as DirectIdentifierSource;
     const values: unknown[] = [numericId];
     const typeClause = type ? ` AND i.media_type=$2` : "";
     const tvOnlyClause = directSource === "tvmaze" ? " AND i.media_type='tv'" : "";
+    const mappingClause = directSource === "kinopoisk" ? ` AND ${verifiedKinopoiskMappingClause("i")}` : "";
     if (type) values.push(type);
     const result = await query<{ id: number; media_type: MediaType; imdb_id: string | null }>(
       `SELECT i.id,i.media_type,i.imdb_id FROM titles i
-       WHERE ${identifierFields[directSource]}=$1${typeClause}${tvOnlyClause}
-         AND i.tmdb_status <> 'failed'
+       WHERE ${identifierFields[directSource]}=$1${typeClause}${tvOnlyClause}${mappingClause}
+         AND ${visibleTmdbStatusClause("i")}
        ORDER BY i.popularity DESC NULLS LAST LIMIT 1`, values,
     );
     if (result.rows[0]) return result.rows[0];
@@ -120,7 +122,7 @@ async function resolveTitle(source: IdentifierSource, rawId: string, requestedTy
         const aliased = await query<{ id: number; media_type: MediaType; imdb_id: string | null }>(
           `SELECT i.id,i.media_type,i.imdb_id FROM titles i
            WHERE i.imdb_id=$1${aliasTypeClause}
-             AND i.tmdb_status <> 'failed'
+             AND ${visibleTmdbStatusClause("i")}
            ORDER BY i.popularity DESC NULLS LAST LIMIT 1`, aliasValues,
         );
         if (aliased.rows[0]) return aliased.rows[0];
@@ -144,7 +146,7 @@ async function resolveTitle(source: IdentifierSource, rawId: string, requestedTy
        FROM anime_mappings m
        JOIN titles i ON i.id = m.tmdb_id AND i.media_type = m.media_type
        WHERE ${mappingCol} = $1${mappingTypeClause}
-         AND i.tmdb_status <> 'failed'
+         AND ${visibleTmdbStatusClause("i")}
        ORDER BY i.popularity DESC NULLS LAST LIMIT 1`, mappingValues,
     );
     if (mappingResult.rows[0]) return mappingResult.rows[0];
@@ -174,27 +176,50 @@ function meta(page: number, limit: number, count: number, hasNext = count === li
 
 function validDate(value: string | null) {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
-  const parsed = new Date(`${value}T00:00:00.000Z`);
-  return Number.isNaN(parsed.getTime()) ? null : value;
+  return isValidCalendarDate(value);
 }
 
-function encodeCursor(value: unknown) {
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:[Zz]|[+-](\d{2}):?(\d{2}))$/;
+
+/** Validate an ISO-8601 timestamp with real calendar components (no JS Date rollover). */
+export function isValidIsoTimestamp(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const match = ISO_TIMESTAMP_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return false;
+  if (match[8] !== undefined) {
+    const offsetHour = Number(match[8]);
+    const offsetMinute = Number(match[9]);
+    if (offsetHour > 14 || offsetMinute > 59 || (offsetHour === 14 && offsetMinute > 0)) return false;
+  }
+  return true;
+}
+
+export function encodeCursor(value: unknown) {
   return Buffer.from(JSON.stringify(value)).toString("base64url");
 }
 
-function decodeCursor(value: string | null): { updatedAt: string; id: number; type: MediaType } | null {
+export function decodeCursor(value: string | null): { updatedAt: string; id: number; type: MediaType } | null {
   if (!value) return null;
   try {
     const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as Record<string, unknown>;
     const parsedId = id(String(parsed.id ?? ""));
     const type = mediaType(String(parsed.type ?? ""));
     const updatedAt = String(parsed.updatedAt ?? "");
-    if (!parsedId || !type || Number.isNaN(Date.parse(updatedAt))) return null;
+    if (!parsedId || !type || !isValidIsoTimestamp(updatedAt)) return null;
     return { updatedAt, id: parsedId, type };
   } catch { return null; }
 }
 
-const rareGenreCache = new Map<string, boolean>();
+const rareGenreCache = createBoundedBooleanCache(256);
 
 async function listTitles(request: NextRequest) {
   const { limit, page, offset } = pagination(request);
@@ -219,6 +244,9 @@ async function listTitles(request: NextRequest) {
   if (search.get("genre")) {
     const value = search.get("genre")?.trim();
     if (value) {
+      if (!isKnownGenre(value)) {
+        return json({ data: [], meta: meta(page, limit, 0, false) });
+      }
       const names = genreNamesForDb(value).map((name) => name.toLowerCase());
       if (names.length) {
         const key = names.join("|");
@@ -373,6 +401,9 @@ async function animeTitles(request: NextRequest) {
 }
 
 const titleInFlight = new Map<string, Promise<Response>>();
+const recommendationRefreshes = new Set<string>();
+const TITLE_CACHE_TTL_SECONDS = 21600;
+const DEGRADED_TITLE_CACHE_TTL_SECONDS = 60;
 
 async function getTitle(request: NextRequest, type: MediaType, tmdbId: number) {
   const includeKey = [...new Set(splitList(request.nextUrl.searchParams.get("include")))].sort().join(",") || "base";
@@ -385,12 +416,22 @@ async function getTitle(request: NextRequest, type: MediaType, tmdbId: number) {
   const pending = titleInFlight.get(cacheKey);
   if (pending) return (await pending).clone();
   const promise = (async () => {
-    const result = await queryPrepared<TitleRow>("title-by-tmdb", `SELECT ${titleColumns} FROM titles i WHERE i.id=$1 AND i.media_type=$2`, [tmdbId, type]);
+    const result = await queryPrepared<TitleRow>(
+      "title-by-tmdb",
+      `SELECT ${titleColumns} FROM titles i WHERE i.id=$1 AND i.media_type=$2 AND ${visibleTmdbStatusClause("i")}`,
+      [tmdbId, type],
+    );
     if (!result.rows[0]) return error(404, "NOT_FOUND", "Title not found");
     const response = await titleResponse(request, result.rows[0], locale);
     if (response.ok) {
       const payload = await response.clone().json();
-      await writeSharedCache(cacheKey, "title", payload, 21600);
+      const degraded = Boolean((payload as { meta?: { degraded?: boolean } })?.meta?.degraded);
+      await writeSharedCache(
+        cacheKey,
+        "title",
+        payload,
+        degraded ? DEGRADED_TITLE_CACHE_TTL_SECONDS : TITLE_CACHE_TTL_SECONDS,
+      );
     }
     return response;
   })();
@@ -419,8 +460,8 @@ async function loadRelationLocalIds(relations: readonly KpRelation[]) {
   )];
   if (!ids.length) return new Map<number, { id: number; imdb_id: string | null }>();
   const result = await query<{ kp_id: number; id: number; imdb_id: string | null }>(
-    `SELECT kp_id,id,imdb_id FROM titles
-     WHERE kp_id = ANY($1::bigint[]) AND id > 0`,
+    `SELECT i.kp_id,i.id,i.imdb_id FROM titles i
+     WHERE i.kp_id = ANY($1::bigint[]) AND i.id > 0 AND ${verifiedKinopoiskMappingClause("i")}`,
     [ids],
   );
   return new Map(result.rows.map((row) => [row.kp_id, row]));
@@ -436,12 +477,17 @@ async function titleResponse(request: NextRequest, title: TitleRow, locale = req
   // Images and OMDb update independent columns; the rich families and staff
   // are also independent read-only queries. Run them in parallel so a cold
   // card waits for the slowest provider, not the sum of all of them.
-  const [imageRow, omdbRow, richResult, staffCredits] = await Promise.all([
-    include.has("images") ? enrichTitleImages(title) : Promise.resolve(title),
-    enrichTitleOmdb(title),
+  const [imageResult, omdbResult, richResult, staffCredits] = await Promise.all([
+    include.has("images")
+      ? enrichTitleImagesDetailed(title)
+      : Promise.resolve({ row: title, status: "skipped" as const }),
+    enrichTitleOmdbDetailed(title),
     needsRich ? loadRichMetadata(title.id, title.media_type, kpRichId) : Promise.resolve(null),
     include.has("staff") ? creditsRows(title.id, title.media_type) : Promise.resolve([]),
   ]);
+  const imageRow = imageResult.row;
+  const omdbRow = omdbResult.row;
+  const degraded = imageResult.status === "degraded" || omdbResult.status === "degraded";
   let rich = richResult;
   if (rich && include.has("relations") && rich.relations?.length) {
     rich = { ...rich, relations: attachLocalRelationIds(rich.relations, await loadRelationLocalIds(rich.relations)) };
@@ -454,7 +500,7 @@ async function titleResponse(request: NextRequest, title: TitleRow, locale = req
   };
   return json({
     data: { ...titleResource(row, include, locale), ...richMetadataForTitle(row, rich, include, staffCredits) },
-    meta: { included: [...include] },
+    meta: { included: [...include], ...(degraded ? { degraded: true } : {}) },
   });
 }
 
@@ -487,16 +533,11 @@ type KpStaffPayload = {
   professionKey?: string | null;
 };
 
-/** KP-only cards have no movie_cast rows; expose their stored actors read-only. */
-async function kinopoiskStaffCredits(tmdbId: number, type: MediaType): Promise<TitleCreditRow[]> {
-  const result = await query<{ staff: KpStaffPayload[] | null }>(
-    `SELECT r.staff
-     FROM title_kp_rich r
-     JOIN titles i ON i.id=r.item_id AND i.media_type=r.media_type
-     WHERE r.item_id=$1 AND r.media_type=$2 AND i.kp_id IS NOT NULL`,
-    [tmdbId, type],
-  );
-  const staff = result.rows[0]?.staff;
+function buildKpStaffCredits(
+  tmdbId: number,
+  type: MediaType,
+  staff: KpStaffPayload[] | null | undefined,
+): TitleCreditRow[] {
   if (!Array.isArray(staff)) return [];
   const rows: TitleCreditRow[] = [];
   for (const person of staff) {
@@ -525,6 +566,19 @@ async function kinopoiskStaffCredits(tmdbId: number, type: MediaType): Promise<T
   return rows;
 }
 
+/** KP-only cards have no movie_cast rows; expose their stored actors read-only. */
+async function kinopoiskStaffCredits(tmdbId: number, type: MediaType): Promise<TitleCreditRow[]> {
+  const result = await query<{ staff: KpStaffPayload[] | null }>(
+    `SELECT r.staff
+     FROM title_kp_rich r
+     JOIN titles i ON i.id=r.item_id AND i.media_type=r.media_type
+     WHERE r.item_id=$1 AND r.media_type=$2 AND i.kp_id IS NOT NULL
+       AND ${verifiedKinopoiskMappingClause("i")}`,
+    [tmdbId, type],
+  );
+  return buildKpStaffCredits(tmdbId, type, result.rows[0]?.staff);
+}
+
 async function credits(tmdbId: number, type: MediaType) {
   const payload = await cachedEndpoint(`credits:${type}:${tmdbId}`, "title", 43200, async () => {
     let rows = await creditsRows(tmdbId, type);
@@ -533,6 +587,59 @@ async function credits(tmdbId: number, type: MediaType) {
     return { data, meta: { count: data.length } };
   });
   return json(payload);
+}
+
+const KP_PERSON_NEGATIVE_TTL_SECONDS = 86_400;
+
+type LocalKinopoiskPersonRow = {
+  id: number;
+  name_ru: string | null;
+  name_en: string | null;
+  profile_path: string | null;
+  birth_date: string | null;
+  death_date: string | null;
+  place_of_birth: string | null;
+  known_for_department: string | null;
+};
+
+async function localKinopoiskPersonFallback(kpPersonId: number): Promise<KpPersonRow | null> {
+  const result = await query<LocalKinopoiskPersonRow>(
+    `SELECT id, name_ru, name_en, profile_path, birth_date,
+            death_date, place_of_birth, known_for_department
+     FROM cast_crew
+     WHERE kinopoisk_id=$1
+     ORDER BY popularity DESC NULLS LAST, id ASC
+     LIMIT 1`,
+    [kpPersonId],
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  return {
+    kp_person_id: kpPersonId,
+    name_ru: row.name_ru ?? null,
+    name_en: row.name_en ?? null,
+    sex: null,
+    web_url: null,
+    poster_url: row.profile_path ?? null,
+    growth: null,
+    birthday: row.birth_date ?? null,
+    death: row.death_date ?? null,
+    age: null,
+    birthplace: row.place_of_birth ?? null,
+    deathplace: null,
+    spouses: [],
+    has_awards: null,
+    profession: row.known_for_department ?? null,
+    facts: [],
+    films: [],
+    checked_at: null,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+function kinopoiskPersonQuotaTimeoutMs(): number {
+  const parsed = Number(process.env.KP_PERSON_QUOTA_TIMEOUT_MS ?? 2_000);
+  return Number.isFinite(parsed) ? Math.min(10_000, Math.max(50, Math.round(parsed))) : 2_000;
 }
 
 async function kinopoiskPerson(request: NextRequest, kpPersonId: number) {
@@ -552,29 +659,85 @@ async function kinopoiskPerson(request: NextRequest, kpPersonId: number) {
   if (row && !refresh && fresh) {
     return json({ data: personResource(row), meta: { source: "kinopoisk", cached: true } });
   }
-  const staleResponse = () => row
-    ? json({ data: personResource(row), meta: { source: "kinopoisk", cached: true, stale: true } })
-    : error(503, "UPSTREAM_UNAVAILABLE", "Kinopoisk person is temporarily unavailable");
+
+  let localFallback: KpPersonRow | null | undefined;
+  const loadLocal = async () => {
+    if (localFallback === undefined) {
+      localFallback = await localKinopoiskPersonFallback(kpPersonId).catch(() => null);
+    }
+    return localFallback;
+  };
+
+  const localResponse = async () => {
+    const local = await loadLocal();
+    if (!local) return null;
+    return json({ data: personResource(local), meta: { source: "kinopoisk", cached: true, local: true } });
+  };
+  const staleResponse = async () => {
+    if (row) {
+      return json({ data: personResource(row), meta: { source: "kinopoisk", cached: true, stale: true } });
+    }
+    return (await localResponse())
+      ?? error(503, "UPSTREAM_UNAVAILABLE", "Kinopoisk person is temporarily unavailable");
+  };
+  const fallbackResponse = async () => (await staleResponse());
+
+  // Local cast_crew rows are enough to answer without touching Kinopoisk
+  // (and avoid an enumeration-driven provider call for already-known people).
+  if (!row && !refresh) {
+    const local = await localResponse();
+    if (local) return local;
+  }
+
+  const base = process.env.KP_API_BASE!.replace(/\/$/, "");
+  const negativeKey = `person:${kpPersonId}`;
+  const negative = await readSharedCache<{ notFound?: boolean }>(negativeKey, "kp-person").catch(() => null);
+  if (negative?.notFound && !refresh) {
+    const fallback = await fallbackResponse();
+    if (fallback.status !== 503) return fallback;
+    return error(404, "NOT_FOUND", "Person not found");
+  }
 
   const key = process.env.KP_API_KEY!.trim();
   if (!key) return error(503, "UPSTREAM_UNAVAILABLE", "Kinopoisk API key is not configured");
-  const base = process.env.KP_API_BASE!.replace(/\/$/, "");
-  let response: Response;
+  const quota = await acquireDistributedQuota("kinopoisk", 15, {
+    timeoutMs: kinopoiskPersonQuotaTimeoutMs(),
+  }).catch(() => false);
+  if (!quota) {
+    const fallback = await fallbackResponse();
+    if (fallback.status !== 503) return fallback;
+    const response = error(503, "UPSTREAM_UNAVAILABLE", "Kinopoisk person is temporarily unavailable");
+    response.headers.set("Retry-After", "1");
+    return response;
+  }
+
+  let response: Awaited<ReturnType<typeof providerRequest>>;
   try {
-    response = await fetch(`${base}/api/v1/staff/${kpPersonId}`, {
+    response = await providerRequest(`${base}/api/v1/staff/${kpPersonId}`, {
+      provider: "kinopoisk",
       headers: { "X-API-KEY": key, Accept: "application/json" },
-      signal: AbortSignal.timeout(5000),
+      timeoutMs: 5_000,
+      deadlineMs: 5_000,
+      maxAttempts: 1,
+      maxBytes: 2 * 1024 * 1024,
     });
   } catch {
-    return staleResponse();
+    return fallbackResponse();
   }
   if (response.status === 404) {
-    return row ? staleResponse() : error(404, "NOT_FOUND", "Person not found");
+    if (row || await loadLocal()) return fallbackResponse();
+    await writeSharedCache(negativeKey, "kp-person", { notFound: true }, KP_PERSON_NEGATIVE_TTL_SECONDS).catch(() => undefined);
+    return error(404, "NOT_FOUND", "Person not found");
   }
-  if (response.status !== 200) return staleResponse();
-  const payload = await response.json().catch(() => null);
+  if (response.status !== 200) return fallbackResponse();
+  let payload: unknown;
+  try {
+    payload = JSON.parse(response.body);
+  } catch {
+    return fallbackResponse();
+  }
   const person = parseKpPerson(payload);
-  if (!person) return staleResponse();
+  if (!person) return fallbackResponse();
   await query(
     `INSERT INTO kp_persons (
        kp_person_id, name_ru, name_en, sex, web_url, poster_url, growth,
@@ -2133,13 +2296,14 @@ async function seasonSkipMarkers(
 async function people(request: NextRequest) {
   const { limit, page, offset } = pagination(request);
   const term = request.nextUrl.searchParams.get("q")?.trim();
-  const values = term ? [`${term}%`, limit + 1, offset] : [limit + 1, offset];
+  const values = term ? [term, limit + 1, offset] : [limit + 1, offset];
   const resultRows = await memoizeAsync(`people:${term?.toLocaleLowerCase() ?? "all"}:${page}:${limit}`, 30_000, async () => {
     const result = await query(
       `SELECT id, name_ru, name_en, profile_path, birth_date,
               death_date, place_of_birth, imdb_id, known_for_department, popularity
        FROM cast_crew
-       ${term ? "WHERE lower(name_ru) LIKE lower($1) OR lower(name_en) LIKE lower($1)" : ""}
+       ${term ? `WHERE (lower(name_ru) >= lower($1) AND lower(name_ru) < (lower($1) || E'\\uFFFF'))
+                   OR (lower(name_en) >= lower($1) AND lower(name_en) < (lower($1) || E'\\uFFFF'))` : ""}
        ORDER BY name_ru NULLS LAST, name_en NULLS LAST LIMIT $${term ? 2 : 1} OFFSET $${term ? 3 : 2}`, values,
     );
     return result.rows;
@@ -2351,7 +2515,7 @@ async function changes(request: NextRequest) {
   const cursor = decodeCursor(cursorValue);
   if (cursorValue && !cursor) return error(400, "INVALID_REQUEST", "Invalid cursor");
   const since = request.nextUrl.searchParams.get("since");
-  if (!cursor && since && Number.isNaN(Date.parse(since))) return error(400, "INVALID_REQUEST", "since must be an ISO date-time");
+  if (!cursor && since && !isValidIsoTimestamp(since)) return error(400, "INVALID_REQUEST", "since must be an ISO date-time");
   const start = cursor?.updatedAt ?? since ?? new Date(Date.now() - 86400_000).toISOString();
   const typeValue = request.nextUrl.searchParams.get("type");
   const type = typeValue ? mediaType(typeValue) : null;
@@ -2360,7 +2524,10 @@ async function changes(request: NextRequest) {
   const cursorType = cursor?.type ?? "movie";
   const typeClause = type ? " AND media_type=$5" : "";
   const result = await query<{ id: number; media_type: MediaType; updated_at: string; kp_id: number | null }>(
-    `SELECT id,media_type,updated_at,kp_id FROM titles
+    `SELECT id,media_type,
+            to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at,
+            kp_id
+     FROM titles
      WHERE tmdb_status='done' AND (updated_at,id,media_type) > ($1::timestamptz,$2,$3)${typeClause}
      ORDER BY updated_at ASC,id ASC,media_type ASC LIMIT $4`, type ? [start, cursorId, cursorType, limit + 1, type] : [start, cursorId, cursorType, limit + 1],
   );
@@ -2373,7 +2540,16 @@ async function changes(request: NextRequest) {
   };
   const etag = `"${createHash("sha1").update(JSON.stringify(payload)).digest("hex")}"`;
   if (request.headers.get("if-none-match") === etag) {
-    return new NextResponse(null, { status: 304, headers: { ETag: etag, "Cache-Control": "private, no-store" } });
+    return new NextResponse(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": "private, no-store",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "X-Request-Id, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Scope, Retry-After",
+        "Vary": "Accept-Language",
+      },
+    });
   }
   return json(payload, { headers: { ETag: etag } });
 }
@@ -2471,7 +2647,7 @@ async function externalLinkPayload(
     (links.rows[0]?.ids ?? [])
       .filter((value): value is number => Number.isInteger(value) && value > 0),
   )).slice(0, 60);
-  if (ids.length < 3) return null;
+  if (ids.length === 0) return null;
 
   const load = async () => {
     const tuples = ids.map((_, index) => `($${index * 2 + 1},$${index * 2 + 2})`).join(",");
@@ -2482,7 +2658,7 @@ async function externalLinkPayload(
          AND i.tmdb_status IN ('done', 'ignored')`,
       values,
     );
-    if (rows.rows.length < 3) return null;
+    if (rows.rows.length === 0) return null;
     const byKey = new Map(rows.rows.map((row) => [`${row.id}:${row.media_type}`, row]));
     const candidateIds = rows.rows.map((row) => row.id);
     const scored = await query<TitleRow & { recommendation_score: number }>(
@@ -2500,7 +2676,7 @@ async function externalLinkPayload(
       ...titleResource(row, new Set(), locale),
       recommendationScore: scores.get(`${row.id}:${row.media_type}`) ?? 0,
     }));
-    if (data.length < 3) return null;
+    if (data.length === 0) return null;
     let source: "tmdb" | "tmdb+local" = "tmdb";
     if (data.length < target) {
       const seen = new Set(rows.rows.map((row) => `${row.id}:${row.media_type}`));
@@ -2542,6 +2718,26 @@ async function externalLinkPayload(
 }
 
 
+function recommendationMaxStaleSeconds(): number {
+  const parsed = Number(process.env.RECOMMENDATION_MAX_STALE_SECONDS ?? 3600);
+  return Number.isFinite(parsed) ? Math.min(7 * 86_400, Math.max(60, Math.round(parsed))) : 3600;
+}
+
+function scheduleRecommendationRefresh(key: string, task: () => Promise<unknown>) {
+  if (recommendationRefreshes.has(key)) return;
+  recommendationRefreshes.add(key);
+  const timer = setTimeout(() => {
+    void task()
+      .catch((cause) => {
+        console.warn("[recommendations] background refresh failed", cause);
+      })
+      .finally(() => {
+        recommendationRefreshes.delete(key);
+      });
+  }, 0);
+  timer.unref?.();
+}
+
 async function rankedTitles(
   type: MediaType,
   tmdbId: number,
@@ -2553,6 +2749,11 @@ async function rankedTitles(
   const algorithmVersion = "ranking-v4";
   const force = request.nextUrl.searchParams.get("force") === "true" && isMasterApiKey(request);
   const locale = requestLocale(request);
+  const target = await query<{ exists: number }>(
+    `SELECT 1 AS exists FROM titles WHERE id=$1 AND media_type=$2 AND tmdb_status IN ('done', 'ignored')`,
+    [tmdbId, type],
+  );
+  if (!target.rows[0]) return error(404, "NOT_FOUND", "Title not found");
   const external = await externalLinkPayload(type, tmdbId, locale, force, kind, limit);
   if (external) {
     return json({
@@ -2560,11 +2761,19 @@ async function rankedTitles(
       meta: { ...external.meta, count: Math.min(limit, external.data.length) },
     });
   }
-  const runScoring = async () => withSharedSingleflight(`recommendation:${algorithmVersion}:${type}:${tmdbId}:${localeKey(locale)}`, async () => {
-    const cached = await query<{ target_updated_at: string; cache_target_updated_at: string | null; is_fresh: boolean; is_not_expired: boolean; payload: unknown }>(
+  const runScoring = async (allowStale: boolean) => withSharedSingleflight(`recommendation:${algorithmVersion}:${type}:${tmdbId}:${localeKey(locale)}`, async () => {
+    const cached = await query<{
+      target_updated_at: string;
+      cache_target_updated_at: string | null;
+      is_fresh: boolean;
+      is_not_expired: boolean;
+      stale_age_seconds: number | string | null;
+      payload: unknown;
+    }>(
       `SELECT i.recommendation_updated_at AS target_updated_at, c.target_updated_at AS cache_target_updated_at,
               (c.expires_at > NOW()) AS is_not_expired,
               (c.expires_at > NOW() AND abs(extract(epoch from (c.target_updated_at - i.recommendation_updated_at))) < 2) AS is_fresh,
+              extract(epoch from (NOW() - i.recommendation_updated_at)) AS stale_age_seconds,
               c.payload
        FROM titles i
        LEFT JOIN recommendation_cache c
@@ -2572,18 +2781,30 @@ async function rankedTitles(
         AND c.algorithm_version=$3
        WHERE i.id=$1 AND i.media_type=$2 AND i.tmdb_status='done'`, [tmdbId, type, algorithmVersion],
     );
-    const cachedPayload = cached.rows[0]?.payload;
-    if (!force && cached.rows[0]?.is_fresh && cachedPayload) {
+    const state = cached.rows[0];
+    const cachedPayload = state?.payload;
+    if (!force && state?.is_fresh && cachedPayload) {
       const cachedResponse = await cachedRecommendationPayload(cachedPayload, locale);
       if (cachedResponse) return cachedResponse;
     }
-    // A stale result is better than making the first request wait for a full
-    // rebuild. The background precompute worker will refresh it asynchronously.
-    if (!force && cached.rows[0]?.is_not_expired && cachedPayload) {
-      const cachedResponse = await cachedRecommendationPayload(cachedPayload, locale);
-      if (cachedResponse) return cachedResponse;
+    if (allowStale && !force && state?.is_not_expired && cachedPayload) {
+      const staleAge = state.stale_age_seconds === null || state.stale_age_seconds === undefined
+        ? Number.POSITIVE_INFINITY
+        : Number(state.stale_age_seconds);
+      if (staleAge <= recommendationMaxStaleSeconds()) {
+        const cachedResponse = await cachedRecommendationPayload(cachedPayload, locale);
+        if (cachedResponse) {
+          // Serve the stale result immediately and rebuild it in the
+          // background instead of waiting for a full scoring run.
+          scheduleRecommendationRefresh(
+            `${type}:${tmdbId}:${localeKey(locale)}`,
+            () => runScoring(false),
+          );
+          return cachedResponse;
+        }
+      }
     }
-    const targetUpdatedAt = cached.rows[0]?.target_updated_at;
+    const targetUpdatedAt = state?.target_updated_at;
     if (!targetUpdatedAt) return { data: [], meta: { count: 0, scoring: RECOMMENDATION_SCORING, source: "local" } };
     await warmRecommendationPeople(tmdbId, type);
     const result = await query<TitleRow & { recommendation_score: number }>(
@@ -2623,7 +2844,9 @@ async function rankedTitles(
     );
     return responsePayload;
   });
-  const payload = force ? await runScoring() : await memoizeAsync(`titles:ranked:v4:${type}:${tmdbId}:${localeKey(locale)}`, 60_000, runScoring);
+  const payload = force
+    ? await runScoring(false)
+    : await memoizeAsync(`titles:ranked:v4:${type}:${tmdbId}:${localeKey(locale)}`, 60_000, () => runScoring(true));
   return json({
     data: payload.data.slice(0, limit),
     meta: { ...payload.meta, count: Math.min(limit, payload.data.length) },
@@ -2777,26 +3000,13 @@ async function batchTitles(request: NextRequest) {
   if (contentLength > 64 * 1024) return error(413, "INVALID_REQUEST", "Request body is too large");
   let payload: unknown;
   try { payload = await request.json(); } catch { return error(400, "INVALID_REQUEST", "Body must be valid JSON"); }
-  const input = (payload as { items?: unknown[] })?.items;
-  if (!Array.isArray(input) || input.length < 1 || input.length > 50) return error(400, "INVALID_REQUEST", "items must contain from 1 to 50 identifiers");
-  const requested = input.map((entry) => {
-    const value = entry as { source?: unknown; id?: unknown; type?: unknown };
-    const rawType = value.type == null ? "" : String(value.type).trim();
-    const type = rawType ? mediaType(rawType) : null;
-    return {
-      source: identifierSource(String(value.source ?? "")),
-      rawId: String(value.id ?? ""),
-      type,
-      invalidType: rawType.length > 0 && type === null,
-    };
-  });
-  if (requested.some((item) => !item.source || (item.source === "tmdb" && !item.type) || item.invalidType)) {
-    return error(400, "INVALID_REQUEST", "Every item must contain source and id; type is required for TMDB and optional for other sources");
-  }
+  const parsed = parseBatchTitleItems(payload);
+  if (!parsed.ok) return error(400, "INVALID_REQUEST", parsed.message);
+  const requested = parsed.items;
   // Resolve the common direct identifiers in one query. IMDb aliases and
   // anime-only mappings still use the per-item resolver below.
   const directItems = requested.flatMap((item, index) => {
-    if (!item.source || !isDirectBatchSource(item.source)) return [];
+    if (!isDirectBatchSource(item.source)) return [];
     const rawId = directBatchId(item.source, item.rawId);
     if (!rawId) return [];
     return [{ index, source: item.source, rawId, type: item.type }];
@@ -2812,7 +3022,6 @@ async function batchTitles(request: NextRequest) {
   }
   const directByIndex = new Map(directRows.map((row) => [row.idx, row]));
   const items = await Promise.all(requested.map(async (item, index) => {
-    if (!item.source) return null;
     const resolved = directByIndex.get(index) ?? await resolveTitle(item.source, item.rawId, item.type);
     return resolved ? { ...item, id: resolved.id, type: resolved.media_type } : null;
   }));
@@ -2828,28 +3037,45 @@ async function batchTitles(request: NextRequest) {
     // tmdb_status='ignored'. They are still valid records for clients that
     // address the catalog by Kinopoisk id.
     `SELECT ${titleColumns} FROM titles i
-     WHERE (i.id,i.media_type) IN (${tuples.join(",")}) AND i.tmdb_status <> 'failed'`, values,
+     WHERE (i.id,i.media_type) IN (${tuples.join(",")}) AND ${visibleTmdbStatusClause("i")}`, values,
   );
   const resources = new Map<string, Record<string, unknown>>(
     result.rows.map((row) => [creditsKey(row.id, row.media_type), titleResource(row, new Set(), locale)]),
   );
   if (include.has("credits") && result.rows.length) {
-    // One query for all requested cards instead of one /credits request per
-    // title. titleResource intentionally does not include credits by default.
-    const credits = await query<TitleCreditRow>(
-      `SELECT mc.movie_id, mc.media_type, p.id, p.name_ru,
-         CASE WHEN p.name_en ~ '[А-Яа-яЁё]' THEN NULL ELSE p.name_en END AS name_en,
-         p.profile_path, p.birth_date,
-         mc.profession, mc.character_ru, mc.character_en, mc.order_index,
-         'tmdb' AS source
-       FROM movie_cast mc JOIN cast_crew p ON p.id=mc.person_id
-       WHERE (mc.movie_id,mc.media_type) IN (${tuples.join(",")})
-       ORDER BY mc.movie_id, mc.media_type, mc.profession, mc.order_index NULLS LAST`,
-      values,
-    );
-    for (const [key, rows] of groupCredits(credits.rows)) {
-      const resource = resources.get(key);
-      if (resource) resource.credits = rows;
+    // One bounded query for all requested cards instead of one /credits request
+    // per title; titleResource intentionally does not include credits by default.
+    const creditKeys = result.rows.map((row) => ({ id: row.id, media_type: row.media_type }));
+    const creditsQuery = buildBatchCreditsQuery(creditKeys);
+    const withCredits = new Set<string>();
+    if (creditsQuery) {
+      const credits = await query<TitleCreditRow>(creditsQuery.text, creditsQuery.values);
+      for (const [key, rows] of groupCredits(credits.rows)) {
+        const resource = resources.get(key);
+        if (resource) {
+          resource.credits = rows;
+          withCredits.add(key);
+        }
+      }
+    }
+    const missing = creditKeys.filter((row) => !withCredits.has(creditsKey(row.id, row.media_type)));
+    if (missing.length) {
+      const staffQuery = buildBatchKinopoiskStaffQuery(missing);
+      if (staffQuery) {
+        const staffRows = await query<{ movie_id: number; media_type: MediaType; staff: KpStaffPayload[] | null }>(
+          staffQuery.text,
+          staffQuery.values,
+        );
+        for (const row of staffRows.rows) {
+          const key = creditsKey(row.movie_id, row.media_type);
+          const resource = resources.get(key);
+          if (!resource) continue;
+          const kpRows = buildKpStaffCredits(row.movie_id, row.media_type, row.staff);
+          if (kpRows.length) {
+            resource.credits = kpRows.map(({ movie_id: _movieId, media_type: _mediaType, ...credit }) => credit);
+          }
+        }
+      }
     }
   }
   return json({
@@ -2891,8 +3117,8 @@ async function enrichCollectionData(data: CollectionCard[]): Promise<CollectionC
   if (!data.length) return data;
   const ids = data.map((item) => item.id.kinopoisk);
   const local = await query<{ kp_id: number; id: number; imdb_id: string | null }>(
-    `SELECT kp_id,id,imdb_id FROM titles
-     WHERE kp_id = ANY($1::bigint[]) AND id > 0`,
+    `SELECT i.kp_id,i.id,i.imdb_id FROM titles i
+     WHERE i.kp_id = ANY($1::bigint[]) AND i.id > 0 AND ${verifiedKinopoiskMappingClause("i")}`,
     [ids],
   );
   let externalRows: Array<{ kp_id: number } & ExternalCollectionIds> = [];
@@ -3131,12 +3357,18 @@ async function tmdbList(request: NextRequest, alias: string) {
   const language = locale.language === "en" ? "en-US" : "ru-RU";
   const cacheKey = `list:${resolved.alias}:${language}:${page}`;
   try {
-    const result = await getCachedEndpoint<TmdbCollectionPayload>(
+    const result = await getCachedEndpoint<TmdbCollectionPayload | null>(
       cacheKey,
       TMDB_COLLECTION_CACHE_NAMESPACE,
       tmdbCacheTtlSeconds(),
       async () => {
-        const data = await fetchTmdbJson(resolved.path, { language, page: String(page) });
+        let data: Record<string, unknown>;
+        try {
+          data = await fetchTmdbJson(resolved.path, { language, page: String(page) });
+        } catch (cause) {
+          if (cause instanceof TmdbRequestError && cause.status === 404) return null;
+          throw cause;
+        }
         const rawResults = Array.isArray(data.results) ? data.results : [];
         const cards = rawResults
           .map((item) => item && typeof item === "object"
@@ -3166,6 +3398,7 @@ async function tmdbList(request: NextRequest, alias: string) {
       },
     );
     if (!result.value) {
+      if (result.status === "negative") return error(404, "NOT_FOUND", "TMDB list not found");
       return error(503, "UPSTREAM_UNAVAILABLE", "TMDB collection is temporarily unavailable");
     }
     const payload = result.stale
@@ -3330,23 +3563,24 @@ async function titleCollection(request: NextRequest, rawSource: string, rawId: s
   return tmdbCollectionById(request, collectionId, locale);
 }
 
-async function stats() {
-  try {
-    const counters = await query<{ movies: string; shows: string; seasons: string; episodes: string; people: string; markers: string }>(
-      `SELECT movies,shows,seasons,episodes,people,markers FROM catalog_stats WHERE id`,
-    );
-    if (counters.rows[0]) {
-      const data = Object.fromEntries(
-        Object.entries(counters.rows[0]).map(([key, value]) => [key, Number(value)]),
-      );
-      return json({ data }, { headers: { "Cache-Control": "private, max-age=60" } });
-    }
-  } catch {
-    // Migration not applied yet: fall through to the exact count query.
-  }
+function catalogStatsMaxAgeSeconds(): number {
+  const parsed = Number(process.env.CATALOG_STATS_MAX_AGE_SECONDS ?? 3600);
+  return Number.isFinite(parsed) ? Math.min(86_400, Math.max(60, Math.round(parsed))) : 3600;
+}
+
+function catalogStatsTimestamp(value: unknown): { iso: string | null; stale: boolean } {
+  const date = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return { iso: null, stale: true };
+  return {
+    iso: date.toISOString(),
+    stale: Date.now() - date.getTime() > catalogStatsMaxAgeSeconds() * 1000,
+  };
+}
+
+async function liveCatalogStats(): Promise<{ data: Record<string, number>; source: "cache" | "live" }> {
   const cached = await readSharedCache<Record<string, number>>("stats", "catalog");
-  if (cached) return json({ data: cached }, { headers: { "Cache-Control": "private, max-age=300" } });
-  const data = await memoizeAsync("stats", 5 * 60_000, async () => {
+  if (cached) return { data: cached, source: "cache" };
+  const data = await memoizeAsync("stats:live", 5 * 60_000, async () => {
     const result = await query<{ movies: string; shows: string; seasons: string; episodes: string; people: string; markers: string }>(
       `SELECT
         count(*) FILTER (WHERE media_type='movie')::text movies,
@@ -3360,7 +3594,54 @@ async function stats() {
     return Object.fromEntries(Object.entries(result.rows[0]).map(([key, value]) => [key, Number(value)]));
   });
   await writeSharedCache("stats", "catalog", data, 300);
-  return json({ data }, { headers: { "Cache-Control": "private, max-age=300" } });
+  return { data, source: "live" };
+}
+
+async function stats() {
+  let staleRow: { data: Record<string, number>; updatedAt: string | null } | null = null;
+  try {
+    const counters = await query<{ movies: string; shows: string; seasons: string; episodes: string; people: string; markers: string; updated_at: Date | string }>(
+      `SELECT movies,shows,seasons,episodes,people,markers,updated_at FROM catalog_stats WHERE id`,
+    );
+    const row = counters.rows[0];
+    if (row) {
+      const data = Object.fromEntries(
+        Object.entries(row)
+          .filter(([key]) => key !== "updated_at")
+          .map(([key, value]) => [key, Number(value)]),
+      );
+      const freshness = catalogStatsTimestamp(row.updated_at);
+      if (!freshness.stale) {
+        return json({ data, meta: { stale: false, source: "catalog_stats", updatedAt: freshness.iso } }, {
+          headers: { "Cache-Control": "private, max-age=60" },
+        });
+      }
+      staleRow = { data, updatedAt: freshness.iso };
+    }
+  } catch {
+    // Migration not applied yet: fall through to the exact count query.
+  }
+
+  try {
+    const live = await liveCatalogStats();
+    return json({
+      data: live.data,
+      meta: {
+        stale: false,
+        source: live.source,
+        updatedAt: new Date().toISOString(),
+        ...(staleRow ? { fallback: true, catalogStatsUpdatedAt: staleRow.updatedAt } : {}),
+      },
+    }, { headers: { "Cache-Control": "private, max-age=300" } });
+  } catch (cause) {
+    if (staleRow) {
+      return json({
+        data: staleRow.data,
+        meta: { stale: true, source: "catalog_stats", updatedAt: staleRow.updatedAt },
+      }, { headers: { "Cache-Control": "private, max-age=60" } });
+    }
+    throw cause;
+  }
 }
 
 async function dispatchGet(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {

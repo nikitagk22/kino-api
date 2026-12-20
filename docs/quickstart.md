@@ -168,11 +168,11 @@ docker compose up -d --build app nginx
 Проверка:
 
 ```bash
-curl -fsS http://127.0.0.1:3000/openapi.json >/dev/null && echo OK
+curl -fsS http://127.0.0.1:3000/health >/dev/null && echo OK
 curl -fsS http://127.0.0.1:3000/status >/dev/null && echo OK
 ```
 
-`nginx` слушает адрес из `APP_BIND_ADDRESS` и порт из `NGINX_HTTP_PORT`. По умолчанию это `127.0.0.1:3000`. Для внешнего доступа поставьте перед ним reverse proxy с TLS или измените привязку осознанно.
+`nginx` слушает адрес из `APP_BIND_ADDRESS` и порт из `NGINX_HTTP_PORT`. По умолчанию это `127.0.0.1:3000`. Для внешнего доступа поставьте перед ним reverse proxy с TLS (настройка доверенного прокси — в [deployment.md](deployment.md#tls-и-внешний-адрес)) или измените привязку осознанно. Не публикуйте `app:3000` напрямую.
 
 ### Обновления с публичного сервера
 
@@ -211,7 +211,7 @@ docker compose --profile sync-import logs -f catalog-sync-import
 
 ### 5. Включите нужные профили
 
-По умолчанию запускаются только `db`, `app`, `nginx` и `telegram-bot`. Остальные сервисы включаются профилями:
+Без профиля запускаются `db`, `app`, `nginx`, а также одноразовый `migrate` (применяет миграции при необходимости). `telegram-bot` вынесен в профиль `telegram`; остальные сервисы включаются профилями:
 
 ```bash
 # воркеры пополнения каталога
@@ -226,6 +226,9 @@ docker compose --profile sync-import up -d
 
 # публикация полного дампа
 docker compose --profile public-dump up -d
+
+# Telegram-бот для входа
+# docker compose --profile telegram up -d telegram-bot
 ```
 
 Не включайте `updater` на целевом узле, если каталог пополняется на источнике. Подробнее: [Воркеры](workers.md).

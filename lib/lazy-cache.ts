@@ -2,9 +2,11 @@ import type { PoolClient } from "pg";
 import { query, withClient } from "./db";
 import { readAniSkipDump } from "./aniskip-dump";
 import { resolveImdbId } from "./imdb";
+import { providerHttpFailure, sanitizeErrorText, sanitizeSensitiveText } from "./provider-http";
 import { fetchSkipdbApiEntry, readSkipdbSegments, recordSkipdbDemand, recordSkipdbExactHit, type SkipdbIdentity } from "./skipdb";
 import {
-  acquireProviderToken,
+  acquireDistributedQuota,
+  acquireProviderTokenWithRetryAfter,
   clearProviderKeyCooldown,
   getAvailableProviderKey,
   INTRODB_BACKGROUND_LIMIT,
@@ -19,6 +21,8 @@ import {
   retryAfterFromHeaders,
   secondsUntilUtcMidnight,
 } from "./provider-quota";
+import { memoizeAsync } from "./memoize";
+import { tryAcquireAdvisoryLockDetailed } from "./shared-cache";
 import type { MediaType, TitleRow } from "./types";
 import {
   DEFAULT_SKIP_PROVIDERS,
@@ -65,20 +69,40 @@ import {
   type SkipVariant,
 } from "./skip-markers";
 
-export { isRecentRelease, parseSkipProviders };
+export { acquireDistributedQuota, isRecentRelease, parseSkipProviders };
 export type { SkipMarkers, SkipProvider, SkipProviderStatus, SkipProvidersMode };
 
-const enabled = process.env.LAZY_CACHE_ENABLED === "true";
-const skipdbEnabled = process.env.ENABLE_SKIPDB === "true";
-const aniskipDumpEnabled = process.env.ENABLE_ANISKIP_DUMP === "true";
-const imdbResolverEnabled = process.env.ENABLE_IMDB_RESOLVER === "true";
-const timeoutMs = boundedNumber(process.env.LAZY_CACHE_TIMEOUT_MS, 500, 60_000);
-const enrichTimeoutMs = boundedNumber(process.env.LAZY_ENRICH_TIMEOUT_MS, 500, 15_000);
-const omdbRateLimitCooldownMs = boundedNumber(process.env.OMDB_RATE_LIMIT_COOLDOWN_HOURS, 1, 168) * 3_600_000;
+// Read runtime limits on every use so config hot-reload applies without a
+// module reload/container restart.
+function lazyCacheEnabled(): boolean {
+  return process.env.LAZY_CACHE_ENABLED === "true";
+}
+function skipdbEnabled(): boolean {
+  return process.env.ENABLE_SKIPDB === "true";
+}
+function aniskipDumpEnabled(): boolean {
+  return process.env.ENABLE_ANISKIP_DUMP === "true";
+}
+function imdbResolverEnabled(): boolean {
+  return process.env.ENABLE_IMDB_RESOLVER === "true";
+}
+function timeoutMs(): number {
+  return boundedNumber(process.env.LAZY_CACHE_TIMEOUT_MS, 500, 60_000);
+}
+function enrichTimeoutMs(): number {
+  return boundedNumber(process.env.LAZY_ENRICH_TIMEOUT_MS, 500, 15_000);
+}
+function omdbRateLimitCooldownMs(): number {
+  return boundedNumber(process.env.OMDB_RATE_LIMIT_COOLDOWN_HOURS, 1, 168) * 3_600_000;
+}
 // The free OMDb key allows 1,000 requests per day.  The daily updater owns
 // 800 of them; the API's lazy enrichment must stay within the remaining 200.
-const omdbLazyDailyLimit = boundedNumber(process.env.OMDB_LAZY_DAILY_LIMIT, 1, 1000);
-const omdbKeyCooldownSec = boundedNumber(process.env.OMDB_COOLDOWN_MINUTES, 1, 1440) * 60;
+function omdbLazyDailyLimit(): number {
+  return boundedNumber(process.env.OMDB_LAZY_DAILY_LIMIT, 1, 1000);
+}
+function omdbKeyCooldownSec(): number {
+  return boundedNumber(process.env.OMDB_COOLDOWN_MINUTES, 1, 1440) * 60;
+}
 let omdbLazyBudgetExhaustedUntil = 0;
 let omdbLazyBudgetWarnedAt = 0;
 
@@ -112,31 +136,6 @@ class TokenBucketLimiter {
 const kinopoiskLimiter = new TokenBucketLimiter(15);
 const introDbAppLimiter = new TokenBucketLimiter(5);
 
-async function acquireDistributedQuota(provider: string, limit: number) {
-  while (true) {
-    const result = await query<{ requests: number; window_started_at: string }>(
-      `INSERT INTO provider_rate_limits (provider,window_started_at,requests,updated_at)
-       VALUES ($1,NOW(),1,NOW())
-       ON CONFLICT (provider) DO UPDATE SET
-         requests=CASE
-           WHEN provider_rate_limits.window_started_at < NOW()-INTERVAL '1 second' THEN 1
-           WHEN provider_rate_limits.requests < $2 THEN provider_rate_limits.requests+1
-           ELSE provider_rate_limits.requests
-         END,
-         window_started_at=CASE
-           WHEN provider_rate_limits.window_started_at < NOW()-INTERVAL '1 second' THEN NOW()
-           ELSE provider_rate_limits.window_started_at
-         END,
-         updated_at=NOW()
-       RETURNING requests,window_started_at`, [provider, limit],
-    );
-    const row = result.rows[0];
-    if (!row || row.requests <= limit) return;
-    const elapsed = Date.now() - new Date(row.window_started_at).getTime();
-    await new Promise((resolve) => setTimeout(resolve, Math.max(25, Math.min(1_000, 1_000 - elapsed))));
-  }
-}
-
 function boundedNumber(value: string | undefined, min: number, max: number) {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) throw new Error(`Expected a numeric environment value, got ${value ?? "undefined"}`);
@@ -150,32 +149,45 @@ function apiBase(value: string | undefined) {
 }
 
 function timeoutSignal() {
-  return AbortSignal.timeout(timeoutMs);
+  return AbortSignal.timeout(timeoutMs());
 }
 
 function enrichTimeoutSignal() {
-  return AbortSignal.timeout(enrichTimeoutMs);
+  return AbortSignal.timeout(enrichTimeoutMs());
 }
 
-function lockId(key: string) {
-  let hash = 2166136261;
-  for (let index = 0; index < key.length; index += 1) {
-    hash ^= key.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash | 0;
+type QueryClient = Pick<PoolClient, "query">;
+
+function dbQueryable(): QueryClient {
+  return {
+    query: ((text: string, values?: unknown[]) => query(text, values ?? [])) as PoolClient["query"],
+  };
 }
 
-async function runLocked<T>(key: string, handler: (client: PoolClient) => Promise<T | null>) {
-  return withClient(async (client) => {
-    const lock = await client.query<{ locked: boolean }>("SELECT pg_try_advisory_lock($1) AS locked", [lockId(key)]);
-    if (!lock.rows[0]?.locked) return null;
+const localLazyLocks = new Set<string>();
+
+async function runLocked<T>(key: string, handler: (client: QueryClient) => Promise<T | null>) {
+  const lockName = `kino-lazy:${key}`;
+  const outcome = await tryAcquireAdvisoryLockDetailed(lockName);
+  if (outcome.status === "busy") return null;
+  if (outcome.status === "acquired") {
     try {
-      return await handler(client);
+      // Query helpers use short pool statements instead of pinning a pool client
+      // across provider sleeps/fetches; only the advisory lock has its own slot.
+      return await handler(dbQueryable());
     } finally {
-      await client.query("SELECT pg_advisory_unlock($1)", [lockId(key)]);
+      await outcome.session.unlock();
     }
-  });
+  }
+  // Auxiliary lock connection unavailable: still deduplicate inside this
+  // process instead of failing every lazy enrichment.
+  if (localLazyLocks.has(lockName)) return null;
+  localLazyLocks.add(lockName);
+  try {
+    return await handler(dbQueryable());
+  } finally {
+    localLazyLocks.delete(lockName);
+  }
 }
 
 interface KinopoiskDetails {
@@ -223,7 +235,7 @@ function ageRating(value: string | null | undefined) {
   return value?.startsWith("age") ? `${value.slice(3)}+` : null;
 }
 
-async function updateKinopoiskDetails(client: PoolClient, row: Pick<TitleRow, "id" | "media_type">, details: KinopoiskDetails | null) {
+async function updateKinopoiskDetails(client: QueryClient, row: Pick<TitleRow, "id" | "media_type">, details: KinopoiskDetails | null) {
   const images = details
     ? Object.fromEntries(Object.entries(kinopoiskImages(details)).filter(([, value]) => value))
     : {};
@@ -257,7 +269,7 @@ async function updateKinopoiskDetails(client: PoolClient, row: Pick<TitleRow, "i
   return images;
 }
 
-async function updateKinopoiskStatus(client: PoolClient, row: Pick<TitleRow, "id" | "media_type">, status: "not_found" | "pending") {
+async function updateKinopoiskStatus(client: QueryClient, row: Pick<TitleRow, "id" | "media_type">, status: "not_found" | "pending") {
   await client.query(
     `UPDATE titles SET kp_status=$1,
        is_fully_scanned=(tmdb_status IN ('done','ignored','failed')
@@ -283,22 +295,35 @@ async function fetchKinopoiskImages(row: Pick<TitleRow, "id" | "media_type" | "k
       const stored = current.rows[0];
       if (stored?.kp_images && Object.keys(stored.kp_images).length > 0) return stored.kp_images;
       if (["not_found", "ignored", "processing"].includes(stored?.kp_status ?? "")) return null;
+      const availableKey = await getAvailableProviderKey("kinopoisk", [key]).catch(() => key);
+      if (!availableKey) return null;
+      const signal = enrichTimeoutSignal();
       await kinopoiskLimiter.acquire();
-      await acquireDistributedQuota("kinopoisk", 15);
+      if (!(await acquireDistributedQuota("kinopoisk", 15, { timeoutMs: enrichTimeoutMs(), signal }))) {
+        throw new Error("Kinopoisk quota deadline exceeded");
+      }
       const response = await fetch(`${apiBase(process.env.KP_API_BASE)}/api/v2.2/films/${row.kp_id}`, {
         headers: { "X-API-KEY": key, "Content-Type": "application/json" },
-        signal: enrichTimeoutSignal(),
+        signal,
       });
       if (response.status === 404) {
         await updateKinopoiskStatus(client, row, "not_found");
         return null;
       }
-      if ([401, 402, 403, 429].includes(response.status)) throw new Error(`Kinopoisk key unavailable: HTTP ${response.status}`);
+      const failure = providerHttpFailure(response.status, response.headers, 3_600);
+      if (failure) {
+        await markProviderKeyCooldown("kinopoisk", key, failure.cooldownSec, failure.kind).catch(() => undefined);
+        await updateKinopoiskStatus(client, row, "pending");
+        console.warn(`[lazy-enrichment] Kinopoisk ${failure.kind}: HTTP ${response.status}`);
+        return null;
+      }
       if (response.status !== 200) throw new Error(`Kinopoisk HTTP ${response.status}`);
       const details = await response.json() as KinopoiskDetails;
-      return await updateKinopoiskDetails(client, row, details);
+      const images = await updateKinopoiskDetails(client, row, details);
+      await clearProviderKeyCooldown("kinopoisk", key).catch(() => undefined);
+      return images;
     } catch (cause) {
-      console.warn("[lazy-enrichment] Kinopoisk request failed", cause);
+      console.warn("[lazy-enrichment] Kinopoisk request failed", sanitizeErrorText(cause));
       await updateKinopoiskStatus(client, row, "pending");
       return null;
     }
@@ -316,16 +341,34 @@ export function kinopoiskDetailsAreRecent(
   return Number.isFinite(timestamp) && now - timestamp < KP_IMAGES_RECHECK_MS;
 }
 
-export async function enrichTitleImages(row: TitleRow) {
-  if (row.mapping_status !== null && row.mapping_status !== "verified") return row;
-  if (!enabled || (row.kp_images && Object.keys(row.kp_images).length > 0)
-    || ["not_found", "ignored", "processing"].includes(row.kp_status ?? "")) return row;
+export type EnrichmentStatus = "ok" | "skipped" | "degraded";
+
+export interface TitleEnrichmentResult {
+  row: TitleRow;
+  status: EnrichmentStatus;
+}
+
+export function shouldFetchKinopoiskImages(row: TitleRow): boolean {
+  if (row.mapping_status !== null && row.mapping_status !== "verified") return false;
+  if (!process.env.KP_API_KEY?.trim() || !row.kp_id) return false;
+  if (!lazyCacheEnabled() || (row.kp_images && Object.keys(row.kp_images).length > 0)
+    || ["not_found", "ignored", "processing"].includes(row.kp_status ?? "")) return false;
   // A card whose Kinopoisk details were fetched recently is already known to
   // have no usable images. Retrying it on every request costs a ~2 s upstream
   // call and cannot change the result until the details are re-checked.
-  if (row.kp_status === "done" && kinopoiskDetailsAreRecent(row.kp_details_checked_at)) return row;
+  if (row.kp_status === "done" && kinopoiskDetailsAreRecent(row.kp_details_checked_at)) return false;
+  return true;
+}
+
+export async function enrichTitleImagesDetailed(row: TitleRow): Promise<TitleEnrichmentResult> {
+  if (!shouldFetchKinopoiskImages(row)) return { row, status: "skipped" };
   const images = await fetchKinopoiskImages(row);
-  return images ? { ...row, kp_images: images } : row;
+  if (!images) return { row, status: "degraded" };
+  return { row: { ...row, kp_images: images }, status: "ok" };
+}
+
+export async function enrichTitleImages(row: TitleRow) {
+  return (await enrichTitleImagesDetailed(row)).row;
 }
 
 export function parseIntroDbSegment(data: unknown, name: string): [number | null, number | null] {
@@ -448,10 +491,19 @@ async function performIntroDbRequest(
     return { kind: "rate_limited", retryAfter: secondsUntilUtcMidnight() };
   }
 
-  await acquireProviderToken("introdb", INTRODB_BUCKET_CAPACITY, INTRODB_REFILL_PER_SEC);
+  const signal = timeoutSignal();
+  const permit = await acquireProviderTokenWithRetryAfter(
+    "introdb",
+    INTRODB_BUCKET_CAPACITY,
+    INTRODB_REFILL_PER_SEC,
+    { timeoutMs: timeoutMs(), signal },
+  );
+  if (!permit.acquired) {
+    return { kind: "rate_limited", retryAfter: Math.max(1, permit.retryAfterSec) };
+  }
   const response = await fetch(`${url}?${params}`, {
     headers: { "api-key": token, Authorization: `Bearer ${token}`, Accept: "application/json" },
-    signal: timeoutSignal(),
+    signal,
   });
   await recordProviderResponse("introdb", response.headers);
   await recordProviderMediaResponse("introdb", media, response.headers);
@@ -532,7 +584,7 @@ export function shouldSkipIntroDb(meta: IntroDbMeta | null): boolean {
   return false;
 }
 
-async function updateIntroDbStatus(client: PoolClient, input: IntroDbInput, status: "done" | "not_found" | "pending") {
+async function updateIntroDbStatus(client: QueryClient, input: IntroDbInput, status: "done" | "not_found" | "pending") {
   if (input.type === "movie") {
     await client.query(
       `UPDATE titles SET introdb_status=$1, introdb_updated_at=NOW(),
@@ -713,7 +765,26 @@ function providerFromSource(value: string | null | undefined): SkipProvider | nu
   return canonicalSkipProvider(value?.toLowerCase());
 }
 
-async function readSkipTimestamp(client: PoolClient, input: IntroDbInput): Promise<SkipTimestampRow | null> {
+function skipTimestampFromRow(row: SkipTimestampRow | undefined): SkipTimestampRow | null {
+  if (!row) return null;
+  const markers = normalizeSkipMarkers(row);
+  if (!markers) return null;
+  return {
+    ...markers,
+    source: row.source,
+    updatedAt: dateOrNull(row.updatedAt),
+    durationMs: positiveNumberOrNull(row.durationMs)
+      ?? (typeof row.runtime === "number" && row.runtime > 0 ? row.runtime * 60_000 : null),
+    runtime: typeof row.runtime === "number" ? row.runtime : null,
+    variants: parseVariants(row.variants),
+    noIntro: row.noIntro,
+    noRecap: row.noRecap,
+    noCredits: row.noCredits,
+    noPreview: row.noPreview,
+  };
+}
+
+async function readSkipTimestamp(client: QueryClient, input: IntroDbInput): Promise<SkipTimestampRow | null> {
   const result = await client.query<SkipTimestampRow>(
     `SELECT st.intro_start AS "introStart", st.intro_end AS "introEnd",
       st.recap_start AS "recapStart", st.recap_end AS "recapEnd",
@@ -733,27 +804,11 @@ async function readSkipTimestamp(client: PoolClient, input: IntroDbInput): Promi
        AND st.season_number IS NOT DISTINCT FROM $3 AND st.episode_number IS NOT DISTINCT FROM $4`,
     [input.tmdbId, input.type, input.season ?? null, input.episode ?? null],
   );
-  const row = result.rows[0];
-  if (!row) return null;
-  const markers = normalizeSkipMarkers(row);
-  if (!markers) return null;
-  return {
-    ...markers,
-    source: row.source,
-    updatedAt: dateOrNull(row.updatedAt),
-    durationMs: positiveNumberOrNull(row.durationMs)
-      ?? (typeof row.runtime === "number" && row.runtime > 0 ? row.runtime * 60_000 : null),
-    runtime: typeof row.runtime === "number" ? row.runtime : null,
-    variants: parseVariants(row.variants),
-    noIntro: row.noIntro,
-    noRecap: row.noRecap,
-    noCredits: row.noCredits,
-    noPreview: row.noPreview,
-  };
+  return skipTimestampFromRow(result.rows[0]);
 }
 
 async function readSkipCuts(
-  client: PoolClient,
+  client: QueryClient,
   input: IntroDbInput,
 ): Promise<Partial<Record<SkipProvider, SkipCut[]>>> {
   const result = await client.query<SkipCutRow>(
@@ -770,8 +825,12 @@ async function readSkipCuts(
      ORDER BY updated_at DESC`,
     [input.tmdbId, input.type, input.season ?? null, input.episode ?? null],
   );
+  return skipCutsFromRows(result.rows);
+}
+
+function skipCutsFromRows(rows: readonly SkipCutRow[]): Partial<Record<SkipProvider, SkipCut[]>> {
   const cuts: Partial<Record<SkipProvider, SkipCut[]>> = {};
-  for (const row of result.rows) {
+  for (const row of rows) {
     const provider = canonicalSkipProvider(row.provider);
     if (!provider) continue;
     const flags = flagsFromRow(row);
@@ -804,49 +863,17 @@ function flagsFromStateJson(value: unknown): SkipFlags {
   return flags;
 }
 
-async function readSkipProviderEntries(
-  client: PoolClient,
-  input: IntroDbInput,
-): Promise<Partial<Record<SkipProvider, SkipProviderEntry>>> {
-  const result = await client.query<SkipProviderRow>(
-    `SELECT p.provider, p.status, p.updated_at AS "updatedAt", p.duration_ms AS "durationMs", p.exact,
-      COALESCE(
-        (SELECT e.runtime FROM seasons s JOIN episodes e ON e.season_id=s.id
-         WHERE s.tmdb_id=p.tmdb_id AND s.media_type='tv'
-           AND s.season_number=p.season_number AND e.episode_number=p.episode_number),
-        (SELECT i.runtime FROM titles i WHERE i.id=p.tmdb_id AND i.media_type='movie')
-      ) AS runtime,
-      p.variants,
-      p.no_intro AS "noIntro", p.no_recap AS "noRecap", p.no_credits AS "noCredits", p.no_preview AS "noPreview",
-      p.intro_start AS "introStart", p.intro_end AS "introEnd",
-      p.recap_start AS "recapStart", p.recap_end AS "recapEnd",
-      p.credits_start AS "creditsStart", p.credits_end AS "creditsEnd",
-      p.preview_start AS "previewStart", p.preview_end AS "previewEnd"
-     FROM skip_timestamp_providers p WHERE p.tmdb_id=$1 AND p.media_type=$2
-       AND p.season_number IS NOT DISTINCT FROM $3 AND p.episode_number IS NOT DISTINCT FROM $4`,
-    [input.tmdbId, input.type, input.season ?? null, input.episode ?? null],
-  );
+interface SkipDbStateRow {
+  status: string;
+  flags: unknown;
+  fetched_at: Date | null;
+  next_refresh_at: Date | null;
+}
 
-  const entries: Partial<Record<SkipProvider, SkipProviderEntry>> = {};
-  for (const row of result.rows) {
-    const provider = canonicalSkipProvider(row.provider);
-    if (!provider) continue;
-    const status = normalizeProviderStatus(row.status);
-    if (!status) continue;
-    const markers = normalizeSkipMarkers(row);
-    entries[provider] = {
-      status,
-      markers: markers && hasAnyMarker(markers) ? markers : null,
-      updatedAt: dateOrNull(row.updatedAt),
-      durationMs: positiveNumberOrNull(row.durationMs)
-        ?? (typeof row.runtime === "number" && row.runtime > 0 ? row.runtime * 60_000 : null),
-      variants: parseVariants(row.variants),
-      flags: flagsFromRow(row),
-      exact: row.exact === true ? true : undefined,
-    };
-  }
-
-  const cuts = await readSkipCuts(client, input);
+function applySkipEntriesCuts(
+  entries: Partial<Record<SkipProvider, SkipProviderEntry>>,
+  cuts: Partial<Record<SkipProvider, SkipCut[]>>,
+): void {
   for (const [provider, list] of Object.entries(cuts)) {
     const canonical = canonicalSkipProvider(provider);
     if (!canonical || !list || list.length === 0) continue;
@@ -867,16 +894,121 @@ async function readSkipProviderEntries(
           sourceUpdatedAt,
         };
   }
-  if (skipdbEnabled && input.imdbId) {
+}
+
+function applySkipDbState(
+  entries: Partial<Record<SkipProvider, SkipProviderEntry>>,
+  state: SkipDbStateRow | null | undefined,
+  durationMs: number | null,
+): void {
+  if (!state?.fetched_at) return;
+  const existing = entries.skipdb;
+  const stateTime = state.fetched_at.getTime();
+  const existingTime = existing?.updatedAt?.getTime() ?? 0;
+  // The provider row is persisted milliseconds after skipdb_sync_state's
+  // fetched_at, so an exact timestamp comparison would discard the state
+  // written by the same live request. A small tolerance keeps that state
+  // (and its partial flag) authoritative without overriding a later success.
+  const stateIsCurrent = stateTime >= existingTime - 5_000;
+  const stateFlags = flagsFromStateJson(state.flags);
+  const nextRefreshAt = state.next_refresh_at ?? null;
+  const retryAfter = state.next_refresh_at
+    ? Math.max(1, Math.ceil((state.next_refresh_at.getTime() - Date.now()) / 1000))
+    : null;
+  if (!existing) {
+    if (state.status === "not_found" || state.status === "error" || state.status === "rate_limited") {
+      entries.skipdb = {
+        status: state.status === "not_found" ? "not_found" : state.status === "error" ? "error" : "rate_limited",
+        markers: null,
+        updatedAt: state.fetched_at,
+        variants: [],
+        flags: stateFlags,
+        durationMs,
+        retryAfter,
+        nextRefreshAt,
+        fromApi: true,
+      };
+    }
+  } else if (stateIsCurrent) {
+    existing.fromApi = true;
+    existing.nextRefreshAt = nextRefreshAt;
+    if (state.status === "not_found") {
+      existing.status = "not_found";
+      existing.markers = null;
+      existing.cuts = [];
+      existing.variants = [];
+      existing.flags = stateFlags;
+      existing.updatedAt = state.fetched_at;
+      existing.retryAfter = retryAfter;
+    } else if (state.status === "error" || state.status === "rate_limited") {
+      existing.updatedAt = state.fetched_at;
+      existing.retryAfter = retryAfter;
+      existing.partial = true;
+      if (!existing.markers) {
+        existing.status = state.status === "error" ? "error" : "rate_limited";
+      }
+    }
+  }
+}
+
+function buildSkipProviderEntries(
+  providerRows: readonly SkipProviderRow[],
+  cuts: Partial<Record<SkipProvider, SkipCut[]>>,
+  skipdbState: SkipDbStateRow | null | undefined,
+  durationMs: number | null,
+): Partial<Record<SkipProvider, SkipProviderEntry>> {
+  const entries: Partial<Record<SkipProvider, SkipProviderEntry>> = {};
+  for (const row of providerRows) {
+    const provider = canonicalSkipProvider(row.provider);
+    if (!provider) continue;
+    const status = normalizeProviderStatus(row.status);
+    if (!status) continue;
+    const markers = normalizeSkipMarkers(row);
+    entries[provider] = {
+      status,
+      markers: markers && hasAnyMarker(markers) ? markers : null,
+      updatedAt: dateOrNull(row.updatedAt),
+      durationMs: positiveNumberOrNull(row.durationMs)
+        ?? (typeof row.runtime === "number" && row.runtime > 0 ? row.runtime * 60_000 : null),
+      variants: parseVariants(row.variants),
+      flags: flagsFromRow(row),
+      exact: row.exact === true ? true : undefined,
+    };
+  }
+  applySkipEntriesCuts(entries, cuts);
+  applySkipDbState(entries, skipdbState, durationMs);
+  return entries;
+}
+
+async function readSkipProviderEntries(
+  client: QueryClient,
+  input: IntroDbInput,
+): Promise<Partial<Record<SkipProvider, SkipProviderEntry>>> {
+  const result = await client.query<SkipProviderRow>(
+    `SELECT p.provider, p.status, p.updated_at AS "updatedAt", p.duration_ms AS "durationMs", p.exact,
+      COALESCE(
+        (SELECT e.runtime FROM seasons s JOIN episodes e ON e.season_id=s.id
+         WHERE s.tmdb_id=p.tmdb_id AND s.media_type='tv'
+           AND s.season_number=p.season_number AND e.episode_number=p.episode_number),
+        (SELECT i.runtime FROM titles i WHERE i.id=p.tmdb_id AND i.media_type='movie')
+      ) AS runtime,
+      p.variants,
+      p.no_intro AS "noIntro", p.no_recap AS "noRecap", p.no_credits AS "noCredits", p.no_preview AS "noPreview",
+      p.intro_start AS "introStart", p.intro_end AS "introEnd",
+      p.recap_start AS "recapStart", p.recap_end AS "recapEnd",
+      p.credits_start AS "creditsStart", p.credits_end AS "creditsEnd",
+      p.preview_start AS "previewStart", p.preview_end AS "previewEnd"
+     FROM skip_timestamp_providers p WHERE p.tmdb_id=$1 AND p.media_type=$2
+       AND p.season_number IS NOT DISTINCT FROM $3 AND p.episode_number IS NOT DISTINCT FROM $4`,
+    [input.tmdbId, input.type, input.season ?? null, input.episode ?? null],
+  );
+  const cuts = await readSkipCuts(client, input);
+  let skipdbState: SkipDbStateRow | null = null;
+  if (skipdbEnabled() && input.imdbId) {
     const mediaType = input.type === "tv" ? "series" : "movie";
     const season = input.type === "tv" ? input.season ?? 0 : 0;
     const episode = input.type === "tv" ? input.episode ?? 0 : 0;
-    const stateResult = await client.query<{
-      status: string;
-      flags: unknown;
-      fetched_at: Date | null;
-      next_refresh_at: Date | null;
-    }>(
+    const stateResult = await client.query<SkipDbStateRow>(
       `SELECT status, flags, fetched_at, next_refresh_at
        FROM skipdb_sync_state
        WHERE imdb_id=$1 AND media_type=$2 AND season_number=$3 AND episode_number=$4
@@ -884,61 +1016,12 @@ async function readSkipProviderEntries(
        LIMIT 1`,
       [input.imdbId, mediaType, season, episode, input.durationMs ?? null],
     );
-    const state = stateResult.rows[0];
-    if (state?.fetched_at) {
-      const existing = entries.skipdb;
-      const stateTime = state.fetched_at.getTime();
-      const existingTime = existing?.updatedAt?.getTime() ?? 0;
-      // The provider row is persisted milliseconds after skipdb_sync_state's
-      // fetched_at, so an exact timestamp comparison would discard the state
-      // written by the same live request. A small tolerance keeps that state
-      // (and its partial flag) authoritative without overriding a later success.
-      const stateIsCurrent = stateTime >= existingTime - 5_000;
-      const stateFlags = flagsFromStateJson(state.flags);
-      const nextRefreshAt = state.next_refresh_at ?? null;
-      const retryAfter = state.next_refresh_at
-        ? Math.max(1, Math.ceil((state.next_refresh_at.getTime() - Date.now()) / 1000))
-        : null;
-      if (!existing) {
-        if (state.status === "not_found" || state.status === "error" || state.status === "rate_limited") {
-          entries.skipdb = {
-            status: state.status === "not_found" ? "not_found" : state.status === "error" ? "error" : "rate_limited",
-            markers: null,
-            updatedAt: state.fetched_at,
-            variants: [],
-            flags: stateFlags,
-            durationMs: input.durationMs ?? null,
-            retryAfter,
-            nextRefreshAt,
-            fromApi: true,
-          };
-        }
-      } else if (stateIsCurrent) {
-        existing.fromApi = true;
-        existing.nextRefreshAt = nextRefreshAt;
-        if (state.status === "not_found") {
-          existing.status = "not_found";
-          existing.markers = null;
-          existing.cuts = [];
-          existing.variants = [];
-          existing.flags = stateFlags;
-          existing.updatedAt = state.fetched_at;
-          existing.retryAfter = retryAfter;
-        } else if (state.status === "error" || state.status === "rate_limited") {
-          existing.updatedAt = state.fetched_at;
-          existing.retryAfter = retryAfter;
-          existing.partial = true;
-          if (!existing.markers) {
-            existing.status = state.status === "error" ? "error" : "rate_limited";
-          }
-        }
-      }
-    }
+    skipdbState = stateResult.rows[0] ?? null;
   }
-  return entries;
+  return buildSkipProviderEntries(result.rows, cuts, skipdbState, input.durationMs ?? null);
 }
 
-async function readSkipState(client: PoolClient, input: IntroDbInput): Promise<SkipState> {
+async function readSkipState(client: QueryClient, input: IntroDbInput): Promise<SkipState> {
   const row = await readSkipTimestamp(client, input);
   const entries = await readSkipProviderEntries(client, input);
   const meta = await readIntroDbStatus(client, input);
@@ -1038,9 +1121,9 @@ function resultFromStoredRow(
 }
 
 function providerFetchIsImpossible(provider: SkipProvider, input: IntroDbInput): boolean {
-  if (provider === "theintrodb") return !enabled || getIntroDbKeys().length === 0;
-  if (provider === "introdb_app") return !enabled || !input.imdbId;
-  if (provider === "skipdb") return !enabled || !skipdbEnabled || !input.imdbId;
+  if (provider === "theintrodb") return !lazyCacheEnabled() || getIntroDbKeys().length === 0;
+  if (provider === "introdb_app") return !lazyCacheEnabled() || !input.imdbId;
+  if (provider === "skipdb") return !lazyCacheEnabled() || !skipdbEnabled() || !input.imdbId;
   return explicitProvidersUnavailable(input);
 }
 
@@ -1078,11 +1161,11 @@ function explicitProvidersNeedImdbId(
   input: IntroDbInput,
   meta: IntroDbMeta | null,
 ): boolean {
-  if (input.imdbId || !imdbResolverEnabled) return false;
+  if (input.imdbId || !imdbResolverEnabled()) return false;
   const probe = { ...input, imdbId: "tt0000000" };
   return requested.some((provider) => {
-    if (provider === "introdb_app") return enabled && providerNeedsRefresh("introdb_app", entries, probe, meta);
-    if (provider === "skipdb") return enabled && skipdbEnabled && providerNeedsRefresh("skipdb", entries, probe, meta);
+    if (provider === "introdb_app") return lazyCacheEnabled() && providerNeedsRefresh("introdb_app", entries, probe, meta);
+    if (provider === "skipdb") return lazyCacheEnabled() && skipdbEnabled() && providerNeedsRefresh("skipdb", entries, probe, meta);
     return false;
   });
 }
@@ -1214,7 +1297,7 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function readIntroDbStatus(client: PoolClient, input: IntroDbInput): Promise<IntroDbMeta | null> {
+async function readIntroDbStatus(client: QueryClient, input: IntroDbInput): Promise<IntroDbMeta | null> {
   if (input.type === "movie") {
     const result = await client.query<{ introdb_status: string | null; introdb_updated_at: Date | null; release_date: string | null; year: number | null }>(
       "SELECT introdb_status, introdb_updated_at, release_date, year FROM titles WHERE id=$1 AND media_type='movie'",
@@ -1263,7 +1346,7 @@ export interface ResolvedSkipEpisode {
 }
 
 async function resolveSkipEpisodeWithClient(
-  client: PoolClient,
+  client: QueryClient,
   tmdbId: number,
   season: number,
   episode: number,
@@ -1341,7 +1424,7 @@ export async function resolveSkipEpisode(
   season: number,
   episode: number,
 ): Promise<ResolvedSkipEpisode> {
-  return withClient((client) => resolveSkipEpisodeWithClient(client, tmdbId, season, episode));
+  return resolveSkipEpisodeWithClient(dbQueryable(), tmdbId, season, episode);
 }
 
 export async function fetchAniSkip(malId: number, episode: number, durationMs?: number | null): Promise<AniSkipFetch> {
@@ -1397,7 +1480,7 @@ export async function requestAniSkip(malId: number, episode: number, durationMs?
   return (await fetchAniSkip(malId, episode, durationMs)).markers;
 }
 
-async function findAniSkipMappings(client: PoolClient, tmdbId: number): Promise<AniSkipMapping[]> {
+async function findAniSkipMappings(client: QueryClient, tmdbId: number): Promise<AniSkipMapping[]> {
   const result = await client.query<AniSkipMapping>(
     `WITH season_counts AS (
        SELECT season_number, COALESCE(episode_count, 0)::int AS episode_count
@@ -1417,7 +1500,7 @@ async function findAniSkipMappings(client: PoolClient, tmdbId: number): Promise<
   return result.rows;
 }
 
-async function resolveAniSkipTarget(client: PoolClient, input: IntroDbInput): Promise<AniSkipTarget | null> {
+async function resolveAniSkipTarget(client: QueryClient, input: IntroDbInput): Promise<AniSkipTarget | null> {
   if (input.type !== "tv" || input.season === undefined || input.episode === undefined) return null;
 
   const explicitMalId = typeof input.malId === "number" && input.malId > 0 ? input.malId : null;
@@ -1489,7 +1572,7 @@ async function fetchIntroDbProvider(
       retryAfter: null,
     };
   } catch (cause) {
-    console.warn("[lazy-enrichment] IntroDB request failed", cause);
+    console.warn("[lazy-enrichment] IntroDB request failed", sanitizeErrorText(cause));
     return {
       status: "error",
       markers: null,
@@ -1525,11 +1608,14 @@ async function fetchIntroDbAppProvider(input: IntroDbInput): Promise<SkipProvide
       search.set("season", String(input.season));
       search.set("episode", String(input.episode));
     }
+    const signal = timeoutSignal();
     await introDbAppLimiter.acquire();
-    await acquireDistributedQuota("introdb_app", 5);
+    if (!(await acquireDistributedQuota("introdb_app", 5, { timeoutMs: timeoutMs(), signal }))) {
+      return { status: "rate_limited", markers: null, updatedAt: new Date(), variants: [], flags: emptySkipFlags(), durationMs: input.durationMs ?? null, retryAfter: 1 };
+    }
     const response = await fetch(`${base}/segments?${search}`, {
       headers: { Accept: "application/json" },
-      signal: timeoutSignal(),
+      signal,
     });
     if (response.status === 404) {
       return { status: "not_found", markers: null, updatedAt: new Date(), variants: [], flags: emptySkipFlags(), durationMs: input.durationMs ?? null, retryAfter: null };
@@ -1553,7 +1639,7 @@ async function fetchIntroDbAppProvider(input: IntroDbInput): Promise<SkipProvide
       retryAfter: null,
     };
   } catch (cause) {
-    console.warn("[lazy-enrichment] IntroDB.app request failed", cause);
+    console.warn("[lazy-enrichment] IntroDB.app request failed", sanitizeErrorText(cause));
     return { status: "error", markers: null, updatedAt: new Date(), variants: [], flags: emptySkipFlags(), durationMs: input.durationMs ?? null, retryAfter: 60 };
   }
 }
@@ -1572,7 +1658,7 @@ async function fetchAniSkipProvider(target: AniSkipTarget, durationMs?: number |
 }
 
 async function upsertSkipProviderEntry(
-  client: PoolClient,
+  client: QueryClient,
   input: IntroDbInput,
   provider: SkipProvider,
   entry: SkipProviderEntry,
@@ -1652,7 +1738,7 @@ async function upsertSkipProviderEntry(
 }
 
 async function upsertMergedSkipMarkers(
-  client: PoolClient,
+  client: QueryClient,
   input: IntroDbInput,
   markers: NormalizedSkipMarkers,
   usedProviders: readonly SkipProvider[],
@@ -1691,7 +1777,6 @@ async function upsertMergedSkipMarkers(
 }
 
 async function persistSkipMarkers(
-  client: PoolClient,
   input: IntroDbInput,
   entries: Partial<Record<SkipProvider, SkipProviderEntry>>,
   fetchedProviders: ReadonlySet<SkipProvider>,
@@ -1704,30 +1789,32 @@ async function persistSkipMarkers(
   const hasFlags = flags.noIntro || flags.noRecap || flags.noCredits || flags.noPreview;
   if (fetchedProviders.size === 0 && !hasMerged && !hasFlags) return;
 
-  await client.query("BEGIN");
-  try {
-    for (const provider of DEFAULT_SKIP_PROVIDERS) {
-      if (!fetchedProviders.has(provider)) continue;
-      const entry = entries[provider];
-      if (!entry) continue;
-      await upsertSkipProviderEntry(client, input, provider, entry);
+  await withClient(async (client) => {
+    await client.query("BEGIN");
+    try {
+      for (const provider of DEFAULT_SKIP_PROVIDERS) {
+        if (!fetchedProviders.has(provider)) continue;
+        const entry = entries[provider];
+        if (!entry) continue;
+        await upsertSkipProviderEntry(client, input, provider, entry);
+      }
+      if (hasMerged || hasFlags) {
+        await upsertMergedSkipMarkers(client, input, merged.markers, merged.usedProviders, entries, merged.sources);
+      }
+      if (fetchedProviders.has("theintrodb")) {
+        const status = entries.theintrodb?.status;
+        await updateIntroDbStatus(
+          client,
+          input,
+          status === "done" ? "done" : status === "not_found" ? "not_found" : "pending",
+        );
+      }
+      await client.query("COMMIT");
+    } catch (cause) {
+      await client.query("ROLLBACK");
+      throw cause;
     }
-    if (hasMerged || hasFlags) {
-      await upsertMergedSkipMarkers(client, input, merged.markers, merged.usedProviders, entries, merged.sources);
-    }
-    if (fetchedProviders.has("theintrodb")) {
-      const status = entries.theintrodb?.status;
-      await updateIntroDbStatus(
-        client,
-        input,
-        status === "done" ? "done" : status === "not_found" ? "not_found" : "pending",
-      );
-    }
-    await client.query("COMMIT");
-  } catch (cause) {
-    await client.query("ROLLBACK");
-    throw cause;
-  }
+  });
 }
 
 function explicitProvidersUnavailable(input: IntroDbInput): boolean {
@@ -1802,7 +1889,7 @@ async function readAniSkipProvider(
   target: AniSkipTarget,
   allowLive: boolean,
 ): Promise<SkipProviderEntry> {
-  if (aniskipDumpEnabled) {
+  if (aniskipDumpEnabled()) {
     const dump = await readAniSkipDump(target.malId, target.episode, input.durationMs);
     if (dump) return dump;
     if (!allowLive) {
@@ -1821,7 +1908,7 @@ async function readAniSkipProvider(
 }
 
 async function fetchAutoSkipMarkers(
-  client: PoolClient,
+  client: QueryClient,
   input: IntroDbInput,
   state: SkipState,
 ): Promise<SkipMarkersResult> {
@@ -1920,7 +2007,7 @@ async function fetchAutoSkipMarkers(
     providers[provider] = effective[provider]!.status;
   });
 
-  await persistSkipMarkers(client, input, effective, fetchedProviders);
+  await persistSkipMarkers(input, effective, fetchedProviders);
   const result = buildMergedResult(DEFAULT_SKIP_PROVIDERS, effective, input.durationMs);
   if (!result.markers && hasStoredMarkers(state)) {
     return { ...resultFromStoredRow(state.row!, entries, true), providers, partial: true, stale: true };
@@ -1929,7 +2016,7 @@ async function fetchAutoSkipMarkers(
 }
 
 async function fetchExplicitSkipMarkers(
-  client: PoolClient,
+  client: QueryClient,
   input: IntroDbInput,
   requested: readonly SkipProvider[],
   state: SkipState,
@@ -1971,7 +2058,7 @@ async function fetchExplicitSkipMarkers(
     }
 
     if (provider === "theintrodb") {
-      if (!enabled || getIntroDbKeys().length === 0) {
+      if (!lazyCacheEnabled() || getIntroDbKeys().length === 0) {
         effective.theintrodb = { status: "skipped", markers: null, updatedAt: null, variants: [], flags: emptySkipFlags() };
       } else if (shouldSkipIntroDb(state.meta)) {
         effective.theintrodb = {
@@ -1988,7 +2075,7 @@ async function fetchExplicitSkipMarkers(
     }
 
     if (provider === "introdb_app") {
-      if (!enabled) {
+      if (!lazyCacheEnabled()) {
         effective.introdb_app = { status: "skipped", markers: null, updatedAt: null, variants: [], flags: emptySkipFlags() };
       } else if (!input.imdbId) {
         effective.introdb_app = { status: "unavailable", markers: null, updatedAt: null, variants: [], flags: emptySkipFlags(), reason: "imdb_id_required" };
@@ -1999,7 +2086,7 @@ async function fetchExplicitSkipMarkers(
     }
 
     if (provider === "skipdb") {
-      if (!skipdbEnabled) {
+      if (!skipdbEnabled()) {
         effective.skipdb = { status: "skipped", markers: null, updatedAt: null, variants: [], flags: emptySkipFlags() };
       } else if (!input.imdbId) {
         effective.skipdb = { status: "unavailable", markers: null, updatedAt: null, variants: [], flags: emptySkipFlags(), reason: "imdb_id_required" };
@@ -2035,7 +2122,7 @@ async function fetchExplicitSkipMarkers(
     persistFetched.delete("aniskip");
     if (cachedAniSkip) persistEntries.aniskip = cachedAniSkip;
   }
-  await persistSkipMarkers(client, input, persistEntries, persistFetched);
+  await persistSkipMarkers(input, persistEntries, persistFetched);
   const result = buildExplicitResult(requested, effective, input.durationMs);
   if (!result.markers && hasStoredMarkers(state)) {
     return { ...resultFromStoredRow(state.row!, entries, true), providers: result.providers, partial: true, stale: true };
@@ -2069,8 +2156,8 @@ function fallbackResult(mode: SkipProvidersMode, state: SkipState, durationMs?: 
 function modeNeedsImdbId(mode: SkipProvidersMode): boolean {
   const requested = mode.mode === "auto" ? DEFAULT_SKIP_PROVIDERS : mode.providers;
   return requested.some((provider) => {
-    if (provider === "introdb_app") return enabled;
-    if (provider === "skipdb") return enabled && skipdbEnabled;
+    if (provider === "introdb_app") return lazyCacheEnabled();
+    if (provider === "skipdb") return lazyCacheEnabled() && skipdbEnabled();
     return false;
   });
 }
@@ -2081,26 +2168,26 @@ export async function getOrFetchSkipMarkers(
 ): Promise<SkipMarkersResult> {
   let effectiveInput = input;
   if (effectiveInput.imdbId === undefined) {
-    const imdb = await withClient((client) => client.query<{ imdb_id: string | null }>(
+    const imdb = await query<{ imdb_id: string | null }>(
       "SELECT imdb_id FROM titles WHERE id=$1 AND media_type=$2",
       [effectiveInput.tmdbId, effectiveInput.type],
-    ));
+    );
     effectiveInput = { ...effectiveInput, imdbId: imdb.rows[0]?.imdb_id ?? null };
   }
   if (effectiveInput.type === "tv" && effectiveInput.season !== undefined && effectiveInput.episode !== undefined) {
-    const resolved = await withClient((client) => resolveSkipEpisodeWithClient(
-      client,
+    const resolved = await resolveSkipEpisodeWithClient(
+      dbQueryable(),
       effectiveInput.tmdbId,
       effectiveInput.season as number,
       effectiveInput.episode as number,
-    ));
+    );
     if (resolved.virtual) {
       effectiveInput = { ...effectiveInput, season: resolved.season, episode: resolved.episode };
     }
   }
 
   const readCachedResult = async (): Promise<SkipMarkersResult | null> => {
-    const state = await withClient((client) => readSkipState(client, effectiveInput));
+    const state = await readSkipState(dbQueryable(), effectiveInput);
     if (mode.mode === "auto") {
       if (!hasStoredMarkers(state)) return null;
       const entries = legacyEntries(state);
@@ -2118,7 +2205,7 @@ export async function getOrFetchSkipMarkers(
   const cached = await readCachedResult();
   if (cached) return cached;
 
-  if (!effectiveInput.imdbId && imdbResolverEnabled && modeNeedsImdbId(mode)) {
+  if (!effectiveInput.imdbId && imdbResolverEnabled() && modeNeedsImdbId(mode)) {
     const resolvedImdb = await resolveImdbId(effectiveInput.tmdbId, effectiveInput.type).catch(() => null);
     if (resolvedImdb) effectiveInput = { ...effectiveInput, imdbId: resolvedImdb };
   }
@@ -2142,7 +2229,7 @@ export async function getOrFetchSkipMarkers(
     if (locked) return locked.result;
 
     await sleep(150 + attempt * 50);
-    const state = await withClient((client) => readSkipState(client, effectiveInput));
+    const state = await readSkipState(dbQueryable(), effectiveInput);
     if (mode.mode === "auto") {
       if (hasStoredMarkers(state)) {
         const entries = legacyEntries(state);
@@ -2155,7 +2242,7 @@ export async function getOrFetchSkipMarkers(
     }
   }
 
-  const state = await withClient((client) => readSkipState(client, effectiveInput));
+  const state = await readSkipState(dbQueryable(), effectiveInput);
   return fallbackResult(mode, state, effectiveInput.durationMs);
 }
 
@@ -2224,14 +2311,20 @@ export function providerDataFromEntries(
   });
 }
 
-async function readCachedSkipMarkers(
+interface SkipPair {
+  season: number;
+  episode: number;
+}
+
+function skipPairKey(season: number, episode: number): string {
+  return `${season}:${episode}`;
+}
+
+function buildCachedSkipResult(
+  state: SkipState,
   input: IntroDbInput,
   mode: SkipProvidersMode,
-): Promise<{
-  result: SkipMarkersResult;
-  entries: Partial<Record<SkipProvider, SkipProviderEntry>>;
-}> {
-  const state = await withClient((client) => readSkipState(client, input));
+) {
   const entries = legacyEntries(state);
   const requested = mode.mode === "auto" ? DEFAULT_SKIP_PROVIDERS : mode.providers;
   const result = mode.mode === "auto"
@@ -2245,6 +2338,17 @@ async function readCachedSkipMarkers(
     return Boolean(entry) && shouldFetchSkipProvider(entry, state.meta);
   });
   return { result: { ...withStoredFallback, stale }, entries };
+}
+
+async function readCachedSkipMarkers(
+  input: IntroDbInput,
+  mode: SkipProvidersMode,
+): Promise<{
+  result: SkipMarkersResult;
+  entries: Partial<Record<SkipProvider, SkipProviderEntry>>;
+}> {
+  const state = await readSkipState(dbQueryable(), input);
+  return buildCachedSkipResult(state, input, mode);
 }
 
 async function virtualSeasonEpisodeNumbers(tmdbId: number, season: number): Promise<number[]> {
@@ -2290,6 +2394,289 @@ async function virtualSeasonEpisodeNumbers(tmdbId: number, season: number): Prom
   return count > 0 ? Array.from({ length: count }, (_, index) => index + 1) : [];
 }
 
+async function resolveSkipEpisodesBatch(
+  tmdbId: number,
+  season: number,
+  episodes: readonly number[],
+  virtual: boolean,
+): Promise<Map<number, ResolvedSkipEpisode>> {
+  const identity = () => new Map(episodes.map((episode) => [episode, { season, episode, virtual: false }]));
+  if (!virtual || episodes.length === 0) return identity();
+  const cacheKey = `season-skip:resolve:${tmdbId}:${season}:${[...episodes].sort((a, b) => a - b).join(",")}`;
+  return memoizeAsync(cacheKey, 30_000, async () => {
+    const [seasonsResult, tvdbResult, mappingsResult] = await Promise.all([
+      query<{ season_number: number; episode_count: number | null }>(
+        `SELECT season_number, episode_count FROM seasons
+         WHERE tmdb_id=$1 AND media_type='tv' ORDER BY season_number`,
+        [tmdbId],
+      ),
+      query<{ tvdb_id: number }>(
+        `SELECT tvdb_id FROM anime_mappings
+         WHERE tmdb_id=$1 AND media_type='tv' AND tvdb_id IS NOT NULL
+         ORDER BY season_number NULLS LAST LIMIT 1`,
+        [tmdbId],
+      ),
+      query<{ season_number: number; episode_offset: number }>(
+        `SELECT DISTINCT season_number, episode_offset FROM anime_mappings
+         WHERE tmdb_id=$1 AND media_type='tv' AND season_number IS NOT NULL
+         ORDER BY season_number, episode_offset`,
+        [tmdbId],
+      ),
+    ]);
+    const seasons = seasonsResult.rows;
+    const tvdbId = tvdbResult.rows[0]?.tvdb_id;
+    const absoluteByEpisode = new Map<number, number>();
+    if (tvdbId) {
+      const xemResult = await query<{ episode_number: number; absolute_number: number | null }>(
+        `SELECT episode_number, absolute_number FROM xem_episode_mappings
+         WHERE tvdb_id=$1 AND season_number=$2 AND episode_number = ANY($3::int[])`,
+        [tvdbId, season, [...episodes]],
+      );
+      for (const row of xemResult.rows) {
+        if (typeof row.absolute_number === "number" && row.absolute_number > 0) {
+          absoluteByEpisode.set(row.episode_number, row.absolute_number);
+        }
+      }
+    }
+
+    const offsetsBySeason = new Map<number, number[]>();
+    for (const row of mappingsResult.rows) {
+      const offsets = offsetsBySeason.get(row.season_number) ?? [];
+      if (!offsets.includes(row.episode_offset)) offsets.push(row.episode_offset);
+      offsetsBySeason.set(row.season_number, offsets);
+    }
+    const firstSeason = offsetsBySeason.size > 0 ? Math.min(...offsetsBySeason.keys()) : null;
+    const offsets = firstSeason !== null ? offsetsBySeason.get(firstSeason) ?? [] : [];
+    const firstCount = firstSeason !== null
+      ? seasons.find((row) => row.season_number === firstSeason)?.episode_count
+      : undefined;
+
+    const resolved = new Map<number, ResolvedSkipEpisode>();
+    for (const episode of episodes) {
+      const absolute = absoluteByEpisode.get(episode);
+      if (absolute && seasons.length > 0) {
+        let cumulative = 0;
+        let found: ResolvedSkipEpisode | null = null;
+        for (const row of seasons) {
+          const count = row.episode_count ?? 0;
+          if (absolute > cumulative && absolute <= cumulative + count) {
+            found = { season: row.season_number, episode: absolute - cumulative, virtual: true };
+            break;
+          }
+          cumulative += count;
+        }
+        if (found) {
+          resolved.set(episode, found);
+          continue;
+        }
+      }
+      const offset = offsets[season - 1];
+      if (offset !== undefined && firstSeason !== null) {
+        const tmdbEpisode = episode + offset;
+        if (firstCount === null || firstCount === undefined || tmdbEpisode <= firstCount) {
+          resolved.set(episode, { season: firstSeason, episode: tmdbEpisode, virtual: true });
+          continue;
+        }
+      }
+      resolved.set(episode, { season, episode, virtual: false });
+    }
+    return resolved;
+  });
+}
+
+async function readIntroDbStatusBatch(
+  tmdbId: number,
+  pairs: readonly SkipPair[],
+): Promise<Map<string, IntroDbMeta | null>> {
+  const unique = new Map<string, SkipPair>();
+  for (const pair of pairs) unique.set(skipPairKey(pair.season, pair.episode), pair);
+  const result = new Map<string, IntroDbMeta | null>();
+  for (const key of unique.keys()) result.set(key, null);
+  if (!unique.size) return result;
+  const list = [...unique.values()];
+  const rows = await query<{
+    season_number: number;
+    episode_number: number;
+    introdb_status: string | null;
+    introdb_updated_at: Date | null;
+    air_date: string | null;
+    year: number | null;
+  }>(
+    `SELECT s.season_number, e.episode_number, e.introdb_status, e.introdb_updated_at, e.air_date, im.year
+     FROM episodes e
+     JOIN seasons s ON s.id=e.season_id
+     JOIN titles im ON im.id=s.tmdb_id AND im.media_type='tv'
+     WHERE s.tmdb_id=$1 AND s.media_type='tv'
+       AND (s.season_number, e.episode_number) IN (SELECT * FROM unnest($2::int[], $3::int[]))`,
+    [tmdbId, list.map((pair) => pair.season), list.map((pair) => pair.episode)],
+  );
+  for (const row of rows.rows) {
+    result.set(skipPairKey(row.season_number, row.episode_number), {
+      status: row.introdb_status,
+      updatedAt: row.introdb_updated_at,
+      releaseDate: row.air_date,
+      year: row.year,
+    });
+  }
+  return result;
+}
+
+async function readSeasonSkipStates(
+  tmdbId: number,
+  pairs: readonly SkipPair[],
+  durationMs: number | null,
+  imdbId: string | null,
+): Promise<Map<string, SkipState>> {
+  const unique = new Map<string, SkipPair>();
+  for (const pair of pairs) unique.set(skipPairKey(pair.season, pair.episode), pair);
+  const states = new Map<string, SkipState>();
+  for (const key of unique.keys()) states.set(key, { row: null, entries: {}, meta: null });
+  if (!unique.size) return states;
+  const list = [...unique.values()];
+  const seasons = list.map((pair) => pair.season);
+  const episodes = list.map((pair) => pair.episode);
+  const pairFilter = (alias: string) =>
+    `(${alias}.season_number, ${alias}.episode_number) IN (SELECT * FROM unnest($2::int[], $3::int[]))`;
+
+  const skipdbPromise = skipdbEnabled() && imdbId
+    ? query<SkipDbStateRow & { season_number: number; episode_number: number }>(
+        `SELECT season_number, episode_number, status, flags, fetched_at, next_refresh_at
+         FROM skipdb_sync_state
+         WHERE imdb_id=$1 AND media_type='series'
+           AND (season_number, episode_number) IN (SELECT * FROM unnest($2::int[], $3::int[]))
+           AND duration_ms IS NOT DISTINCT FROM $4
+         ORDER BY fetched_at DESC NULLS LAST`,
+        [imdbId, seasons, episodes, durationMs],
+      )
+    : Promise.resolve({ rows: [] as Array<SkipDbStateRow & { season_number: number; episode_number: number }> });
+
+  const [timestampRows, providerRows, cutRows, metaByPair, skipdbRows] = await Promise.all([
+    query<SkipTimestampRow & { season_number: number; episode_number: number }>(
+      `SELECT st.season_number, st.episode_number,
+        st.intro_start AS "introStart", st.intro_end AS "introEnd",
+        st.recap_start AS "recapStart", st.recap_end AS "recapEnd",
+        st.credits_start AS "creditsStart", st.credits_end AS "creditsEnd",
+        st.preview_start AS "previewStart", st.preview_end AS "previewEnd",
+        st.source, st.updated_at AS "updatedAt", st.duration_ms AS "durationMs",
+        COALESCE(
+          (SELECT e.runtime FROM seasons s JOIN episodes e ON e.season_id=s.id
+           WHERE s.tmdb_id=st.tmdb_id AND s.media_type='tv'
+             AND s.season_number=st.season_number AND e.episode_number=st.episode_number),
+          (SELECT i.runtime FROM titles i WHERE i.id=st.tmdb_id AND i.media_type='movie')
+        ) AS runtime,
+        st.variants,
+        st.no_intro AS "noIntro", st.no_recap AS "noRecap",
+        st.no_credits AS "noCredits", st.no_preview AS "noPreview"
+       FROM skip_timestamps st
+       WHERE st.tmdb_id=$1 AND st.media_type='tv' AND ${pairFilter("st")}
+       ORDER BY st.updated_at DESC`,
+      [tmdbId, seasons, episodes],
+    ),
+    query<SkipProviderRow & { season_number: number; episode_number: number }>(
+      `SELECT p.season_number, p.episode_number,
+        p.provider, p.status, p.updated_at AS "updatedAt", p.duration_ms AS "durationMs", p.exact,
+        COALESCE(
+          (SELECT e.runtime FROM seasons s JOIN episodes e ON e.season_id=s.id
+           WHERE s.tmdb_id=p.tmdb_id AND s.media_type='tv'
+             AND s.season_number=p.season_number AND e.episode_number=p.episode_number),
+          (SELECT i.runtime FROM titles i WHERE i.id=p.tmdb_id AND i.media_type='movie')
+        ) AS runtime,
+        p.variants,
+        p.no_intro AS "noIntro", p.no_recap AS "noRecap", p.no_credits AS "noCredits", p.no_preview AS "noPreview",
+        p.intro_start AS "introStart", p.intro_end AS "introEnd",
+        p.recap_start AS "recapStart", p.recap_end AS "recapEnd",
+        p.credits_start AS "creditsStart", p.credits_end AS "creditsEnd",
+        p.preview_start AS "previewStart", p.preview_end AS "previewEnd"
+       FROM skip_timestamp_providers p
+       WHERE p.tmdb_id=$1 AND p.media_type='tv' AND ${pairFilter("p")}`,
+      [tmdbId, seasons, episodes],
+    ),
+    query<SkipCutRow & { season_number: number; episode_number: number }>(
+      `SELECT c.season_number, c.episode_number,
+        c.provider, c.duration_ms AS "durationMs", c.variants, c.confidence, c.exact,
+        c.source_updated_at AS "sourceUpdatedAt", c.updated_at AS "updatedAt",
+        c.no_intro AS "noIntro", c.no_recap AS "noRecap", c.no_credits AS "noCredits", c.no_preview AS "noPreview",
+        c.intro_start AS "introStart", c.intro_end AS "introEnd",
+        c.recap_start AS "recapStart", c.recap_end AS "recapEnd",
+        c.credits_start AS "creditsStart", c.credits_end AS "creditsEnd",
+        c.preview_start AS "previewStart", c.preview_end AS "previewEnd"
+       FROM skip_timestamp_cuts c
+       WHERE c.tmdb_id=$1 AND c.media_type='tv' AND ${pairFilter("c")}
+       ORDER BY c.updated_at DESC`,
+      [tmdbId, seasons, episodes],
+    ),
+    readIntroDbStatusBatch(tmdbId, list),
+    skipdbPromise,
+  ]);
+
+  const timestampByPair = new Map<string, SkipTimestampRow>();
+  for (const row of timestampRows.rows) {
+    const key = skipPairKey(row.season_number, row.episode_number);
+    if (!timestampByPair.has(key)) {
+      const mapped = skipTimestampFromRow(row);
+      if (mapped) timestampByPair.set(key, mapped);
+    }
+  }
+  const providersByPair = new Map<string, SkipProviderRow[]>();
+  for (const row of providerRows.rows) {
+    const key = skipPairKey(row.season_number, row.episode_number);
+    const bucket = providersByPair.get(key) ?? [];
+    bucket.push(row);
+    providersByPair.set(key, bucket);
+  }
+  const cutsByPair = new Map<string, SkipCutRow[]>();
+  for (const row of cutRows.rows) {
+    const key = skipPairKey(row.season_number, row.episode_number);
+    const bucket = cutsByPair.get(key) ?? [];
+    bucket.push(row);
+    cutsByPair.set(key, bucket);
+  }
+  const skipdbByPair = new Map<string, SkipDbStateRow>();
+  for (const row of skipdbRows.rows) {
+    const key = skipPairKey(row.season_number, row.episode_number);
+    if (!skipdbByPair.has(key)) skipdbByPair.set(key, row);
+  }
+
+  for (const [key] of unique) {
+    const entries = buildSkipProviderEntries(
+      providersByPair.get(key) ?? [],
+      skipCutsFromRows(cutsByPair.get(key) ?? []),
+      skipdbByPair.get(key),
+      durationMs,
+    );
+    states.set(key, {
+      row: timestampByPair.get(key) ?? null,
+      entries,
+      meta: metaByPair.get(key) ?? null,
+    });
+  }
+  return states;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!items.length) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(items.length, Math.max(1, limit));
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      results[index] = await fn(items[index], index);
+    }
+  }));
+  return results;
+}
+
+const SEASON_REFRESH_CONCURRENCY = 4;
+const SEASON_SKIP_DEFAULT_LIMIT = 100;
+const SEASON_SKIP_MAX_LIMIT = 500;
+
 export async function getSeasonSkipMarkers(
   tmdbId: number,
   season: number,
@@ -2321,25 +2708,41 @@ export async function getSeasonSkipMarkers(
   const requested = options.episodes && options.episodes.length > 0
     ? allEpisodes.filter((episode) => options.episodes!.includes(episode))
     : allEpisodes;
-  const limit = Math.min(500, Math.max(1, options.limit ?? 500));
+  const limit = Math.min(SEASON_SKIP_MAX_LIMIT, Math.max(1, options.limit ?? SEASON_SKIP_DEFAULT_LIMIT));
   const selected = requested.slice(0, limit);
   const requestedProviders = options.mode.mode === "auto" ? DEFAULT_SKIP_PROVIDERS : options.mode.providers;
   const refresh = options.refresh === true;
-
-  const processEpisode = async (episodeNumber: number): Promise<SeasonSkipMarkersItem> => {
-    const resolved = virtual
-      ? await resolveSkipEpisode(tmdbId, season, episodeNumber)
-      : { season, episode: episodeNumber, virtual: false };
+  const durationMs = options.durationMs ?? null;
+  const resolvedByEpisode = await resolveSkipEpisodesBatch(tmdbId, season, selected, virtual);
+  const episodeInputs = selected.map((episodeNumber) => {
+    const resolved = resolvedByEpisode.get(episodeNumber) ?? { season, episode: episodeNumber, virtual: false };
     const input: IntroDbInput = {
       tmdbId,
       type: "tv",
       season: resolved.season,
       episode: resolved.episode,
       imdbId,
-      durationMs: options.durationMs ?? null,
+      durationMs,
     };
-    if (refresh) await getOrFetchSkipMarkers(input, options.mode);
-    const { result, entries } = await readCachedSkipMarkers(input, options.mode);
+    return { episodeNumber, resolved, input };
+  });
+
+  if (refresh) {
+    await mapWithConcurrency(episodeInputs, SEASON_REFRESH_CONCURRENCY, async ({ input }) => {
+      await getOrFetchSkipMarkers(input, options.mode);
+    });
+  }
+
+  const states = await readSeasonSkipStates(
+    tmdbId,
+    episodeInputs.map(({ resolved }) => ({ season: resolved.season, episode: resolved.episode })),
+    durationMs,
+    imdbId,
+  );
+  const items: SeasonSkipMarkersItem[] = episodeInputs.map(({ episodeNumber, resolved, input }) => {
+    const state = states.get(skipPairKey(resolved.season, resolved.episode))
+      ?? { row: null, entries: {}, meta: null };
+    const { result, entries } = buildCachedSkipResult(state, input, options.mode);
     return {
       episodeNumber,
       markers: result.markers,
@@ -2350,24 +2753,18 @@ export async function getSeasonSkipMarkers(
       updatedAt: result.updatedAt,
       stale: result.stale,
       resolved: resolved.virtual ? { season: resolved.season, episode: resolved.episode } : null,
-      providerData: providerDataFromEntries(entries, requestedProviders, options.durationMs),
+      providerData: providerDataFromEntries(entries, requestedProviders, durationMs),
       status: result.status,
       retryAfter: result.retryAfter,
     };
-  };
-
-  const items: SeasonSkipMarkersItem[] = [];
-  for (let index = 0; index < selected.length; index += 4) {
-    const chunk = selected.slice(index, index + 4);
-    items.push(...await Promise.all(chunk.map(processEpisode)));
-  }
+  });
 
   return {
     items,
     meta: {
       count: items.length,
       requested: requested.length,
-      durationMs: options.durationMs ?? null,
+      durationMs,
       refreshed: refresh,
     },
   };
@@ -2389,65 +2786,81 @@ interface OmdbResponse {
 export function omdbRateLimitExpired(updatedAt: string | Date | null | undefined, now = Date.now()): boolean {
   if (!updatedAt) return true;
   const timestamp = updatedAt instanceof Date ? updatedAt.getTime() : Date.parse(updatedAt);
-  return !Number.isFinite(timestamp) || now - timestamp >= omdbRateLimitCooldownMs;
+  return !Number.isFinite(timestamp) || now - timestamp >= omdbRateLimitCooldownMs();
 }
 
-export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
+export async function enrichTitleOmdbDetailed(row: TitleRow): Promise<TitleEnrichmentResult> {
   const key = process.env.OMDB_API_KEY?.trim();
   const imdbId = row.imdb_id;
-  if (!enabled || !key || !imdbId || !imdbId.startsWith("tt")) return row;
-  if (row.omdb_ratings && row.omdb_ratings.length > 0) return row;
-  if (["done", "not_found", "ignored", "processing"].includes(row.omdb_status ?? "")) return row;
-  if (row.omdb_status === "rate_limited" && !omdbRateLimitExpired(row.updated_at)) return row;
-  if (Date.now() < omdbLazyBudgetExhaustedUntil) return row;
-  if (!(await getAvailableProviderKey("omdb", [key]))) return row;
+  if (!lazyCacheEnabled() || !key || !imdbId || !imdbId.startsWith("tt")) return { row, status: "skipped" };
+  if (row.omdb_ratings && row.omdb_ratings.length > 0) return { row, status: "skipped" };
+  if (["done", "not_found", "ignored", "processing"].includes(row.omdb_status ?? "")) return { row, status: "skipped" };
+  if (row.omdb_status === "rate_limited" && !omdbRateLimitExpired(row.updated_at)) {
+    const availableKey = await getAvailableProviderKey("omdb", [key]).catch(() => null);
+    if (!availableKey) return { row, status: "degraded" };
+  }
+  if (Date.now() < omdbLazyBudgetExhaustedUntil) return { row, status: "degraded" };
+  const availableKey = await getAvailableProviderKey("omdb", [key]).catch(() => key);
+  if (!availableKey) return { row, status: "degraded" };
 
   const lockKey = `omdb:details:${imdbId}`;
-  const ratings = await runLocked<OmdbRating[]>(lockKey, async (client) => {
+  const outcome = await runLocked<{ status: EnrichmentStatus; ratings?: OmdbRating[] }>(lockKey, async (client) => {
     try {
       const current = await client.query<{ omdb_ratings: OmdbRating[] | null; omdb_status: string | null; updated_at: string | null }>(
         "SELECT omdb_ratings, omdb_status, updated_at FROM titles WHERE id=$1 AND media_type=$2",
         [row.id, row.media_type],
       );
       const stored = current.rows[0];
-      if (stored?.omdb_ratings && stored.omdb_ratings.length > 0) return stored.omdb_ratings;
-      if (["done", "not_found", "ignored", "processing"].includes(stored?.omdb_status ?? "")) return null;
-      if (stored?.omdb_status === "rate_limited" && !omdbRateLimitExpired(stored.updated_at)) return null;
-      if (Date.now() < omdbLazyBudgetExhaustedUntil) return null;
-      if (!(await getAvailableProviderKey("omdb", [key]))) return null;
+      if (stored?.omdb_ratings && stored.omdb_ratings.length > 0) {
+        return { status: "ok" as const, ratings: stored.omdb_ratings };
+      }
+      if (["done", "not_found", "ignored", "processing"].includes(stored?.omdb_status ?? "")) {
+        return { status: "skipped" as const };
+      }
+      if (stored?.omdb_status === "rate_limited" && !omdbRateLimitExpired(stored.updated_at)) {
+        const availableKey = await getAvailableProviderKey("omdb", [key]).catch(() => null);
+        if (!availableKey) return { status: "degraded" as const };
+      }
+      if (Date.now() < omdbLazyBudgetExhaustedUntil) return { status: "degraded" as const };
+      if (!(await getAvailableProviderKey("omdb", [key]).catch(() => key))) return { status: "degraded" as const };
 
       await omdbLimiter.acquire();
-      const reservation = await reserveProviderRequest("omdb:lazy", { dailyLimit: omdbLazyDailyLimit });
+      const reservation = await reserveProviderRequest("omdb:lazy", { dailyLimit: omdbLazyDailyLimit() });
       if (reservation !== "ok") {
         omdbLazyBudgetExhaustedUntil = Date.now() + secondsUntilUtcMidnight() * 1000;
         if (Date.now() - omdbLazyBudgetWarnedAt > 3_600_000) {
           console.warn("[lazy-enrichment] OMDb daily lazy budget exhausted");
           omdbLazyBudgetWarnedAt = Date.now();
         }
-        return null;
+        return { status: "degraded" as const };
       }
       const apiBaseUrl = apiBase(process.env.OMDB_API_BASE);
       const url = `${apiBaseUrl}/?apikey=${encodeURIComponent(key)}&i=${encodeURIComponent(imdbId)}`;
       const response = await fetch(url, { signal: enrichTimeoutSignal() });
 
-      if (response.status === 401 || response.status === 402 || response.status === 403 || response.status === 429) {
-        console.warn(`[lazy-enrichment] OMDb rate limit or key error: HTTP ${response.status}`);
-        await markProviderKeyCooldown("omdb", key, omdbKeyCooldownSec, "rate_limited");
-        await client.query("UPDATE titles SET omdb_status='rate_limited', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
-        return null;
+      const failure = providerHttpFailure(response.status, response.headers, omdbKeyCooldownSec());
+      if (failure) {
+        console.warn(`[lazy-enrichment] OMDb ${failure.kind}: HTTP ${response.status}, retry after ${failure.cooldownSec}s`);
+        await markProviderKeyCooldown("omdb", key, failure.cooldownSec, failure.kind).catch(() => undefined);
+        if (failure.kind === "rate_limited" || failure.kind === "payment_required") {
+          await client.query("UPDATE titles SET omdb_status='rate_limited', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
+        } else {
+          await client.query("UPDATE titles SET omdb_status='error', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
+        }
+        return { status: "degraded" as const };
       }
       if (response.status !== 200) throw new Error(`OMDb HTTP ${response.status}`);
 
       const data = await response.json() as OmdbResponse;
       if (data.Response === "False") {
         if (data.Error && data.Error.toLowerCase().includes("limit")) {
-          console.warn("[lazy-enrichment] OMDb rate limit reached:", data.Error);
-          await markProviderKeyCooldown("omdb", key, omdbKeyCooldownSec, "rate_limited");
+          console.warn("[lazy-enrichment] OMDb rate limit reached:", sanitizeSensitiveText(String(data.Error)));
+          await markProviderKeyCooldown("omdb", key, omdbKeyCooldownSec(), "rate_limited").catch(() => undefined);
           await client.query("UPDATE titles SET omdb_status='rate_limited', updated_at=NOW() WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
-          return null;
+          return { status: "degraded" as const };
         }
         await client.query("UPDATE titles SET omdb_status='not_found' WHERE id=$1 AND media_type=$2", [row.id, row.media_type]);
-        return null;
+        return { status: "skipped" as const };
       }
 
       const rawRatings = Array.isArray(data.Ratings) ? data.Ratings : [];
@@ -2456,12 +2869,20 @@ export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
         "UPDATE titles SET omdb_ratings=$1::jsonb, omdb_status='done' WHERE id=$2 AND media_type=$3",
         [JSON.stringify(ratingsList), row.id, row.media_type],
       );
-      return ratingsList;
+      return { status: "ok" as const, ratings: ratingsList };
     } catch (cause) {
-      console.warn("[lazy-enrichment] OMDb request failed", cause);
-      return null;
+      console.warn("[lazy-enrichment] OMDb request failed", sanitizeErrorText(cause));
+      return { status: "degraded" as const };
     }
   });
 
-  return ratings ? { ...row, omdb_ratings: ratings, omdb_status: "done" } : row;
+  if (!outcome) return { row, status: "degraded" };
+  if (outcome.ratings) {
+    return { row: { ...row, omdb_ratings: outcome.ratings, omdb_status: "done" }, status: "ok" };
+  }
+  return { row, status: outcome.status };
+}
+
+export async function enrichTitleOmdb(row: TitleRow): Promise<TitleRow> {
+  return (await enrichTitleOmdbDetailed(row)).row;
 }

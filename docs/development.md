@@ -78,7 +78,7 @@ docker build -f Dockerfile.introdb-worker -t kino-api-introdb:local .
 docker build -f Dockerfile.telegram-bot -t kino-api-telegram:local .
 ```
 
-`Dockerfile` собирает приложение с временным `.env` из `.env.example`. В runtime нужен реальный `.env`.
+`Dockerfile.updater` и `Dockerfile.introdb-worker` по умолчанию запускают `scripts/worker_gate.py` (`daily-updater` и `introdb-worker`), поэтому учитывают `config/kino.yml` и расписание. В compose можно переопределить job через `entrypoint`. `Dockerfile` собирает приложение с временным `.env` из `.env.example`. В runtime нужен реальный `.env`.
 
 ## Структура кода
 
@@ -86,6 +86,7 @@ docker build -f Dockerfile.telegram-bot -t kino-api-telegram:local .
 | --- | --- |
 | `app/` | Страницы Next.js и маршруты `/api` |
 | `app/api/v1/[...path]/route.ts` | Основной обработчик публичного API |
+| `app/health/` | Readiness-проверка приложения и базы (`/health`) |
 | `app/docs/` | Интерактивная документация |
 | `app/openapi.json/` | Генерация OpenAPI 3.1 |
 | `components/` | Интерфейс сайта, документации и кабинета |

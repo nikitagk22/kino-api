@@ -24,6 +24,7 @@ import asyncpg
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
 
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.environ["DB_PORT"])
@@ -187,14 +188,12 @@ async def run(args: argparse.Namespace) -> int:
 
 
 async def daemon(args: argparse.Namespace) -> int:
-    while True:
-        next_at = next_run_at(datetime.now(timezone.utc), RUN_AT, TIMEZONE)
-        print(f"next anime ratings refresh: {next_at.isoformat()} ({RUN_AT} {TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - datetime.now(timezone.utc)).total_seconds()))
-        try:
-            await run(args)
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
-            print(f"Anime ratings refresh failed: {error!r}", flush=True)
+    return await run_scheduled_daemon(
+        lambda: run(args),
+        run_at=RUN_AT,
+        timezone_name=TIMEZONE,
+        label="anime ratings refresh",
+    )
 
 
 def main() -> None:

@@ -37,6 +37,6 @@ ENV RUN_MIGRATIONS_ON_START=true
 USER nextjs
 EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=4s --start-period=20s --retries=5 \
-  CMD wget -qO- http://127.0.0.1:3000/openapi.json >/dev/null || exit 1
+  CMD wget -qO- http://127.0.0.1:3000/health >/dev/null || exit 1
 ENTRYPOINT ["sh", "./docker/entrypoint.sh"]
 CMD ["node", "server.js"]

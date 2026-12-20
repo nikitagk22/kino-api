@@ -29,6 +29,16 @@ class WorkerGateTests(unittest.TestCase):
         self.assertEqual(env["KP_AUDIT_LIMIT"], "5")
         self.assertEqual(env["KINO_CONFIG_DISABLE"], "1")
 
+    def test_imdb_dataset_command_respects_env_title_ratings_option(self) -> None:
+        job = JOBS["imdb-dataset-worker"]
+        command = worker_gate.build_command(job)
+        self.assertEqual(command[2:], ["--daemon"])
+        self.assertNotIn("--title-ratings", command)
+        self.assertEqual(
+            job["options"].get("title_ratings"),
+            "IMDB_DATASET_TITLE_RATINGS_ENABLED",
+        )
+
     def test_manifest_names_are_consistent(self) -> None:
         for name, job in JOBS.items():
             self.assertEqual(job["name"], name)

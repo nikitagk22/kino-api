@@ -44,7 +44,15 @@ try {
           // first statement (often ALTER TABLE before CREATE INDEX CONCURRENTLY)
           // is not silently dropped.
           const body = sql.replace(/^\s*--\s*no-transaction\s*/i, "");
-          const statements = body.split(";").map((value) => value.trim()).filter(Boolean);
+          // Split only real statements: full-line SQL comments may contain
+          // semicolons and must not create truncated fragments.
+          const statements = body
+            .split(/\r?\n/)
+            .filter((line) => !line.trimStart().startsWith("--"))
+            .join("\n")
+            .split(";")
+            .map((value) => value.trim())
+            .filter(Boolean);
           for (const statement of statements) {
             if (statement) await client.query(statement);
           }

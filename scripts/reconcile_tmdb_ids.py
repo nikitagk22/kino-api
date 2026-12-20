@@ -28,6 +28,7 @@ import asyncpg
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from imdb_dataset import next_run_at  # noqa: E402
+from worker_runtime import run_scheduled_daemon  # noqa: E402
 from provider_budget import budget_status  # noqa: E402
 from tmdb_reconcile import (  # noqa: E402
     BudgetExhausted,
@@ -326,20 +327,22 @@ async def clear_cache(pool: asyncpg.Pool, media_type: str, tmdb_id: int) -> None
 
 async def daemon(args: argparse.Namespace) -> None:
     """Run once a day at TMDB_RECONCILE_RUN_AT (Europe/Minsk by default)."""
-    while True:
-        now = datetime.now(timezone.utc)
-        next_at = next_run_at(now, RUN_AT, TIMEZONE)
-        print(f"next TMDB reconcile: {next_at.isoformat()} ({TIMEZONE})", flush=True)
-        await asyncio.sleep(max(1.0, (next_at - now).total_seconds()))
+
+    async def run_once():
         run_args = argparse.Namespace(**vars(args))
         if not run_args.report:
             run_args.report = (
                 f"/audit/tmdb_reconcile_{datetime.now(timezone.utc):%Y%m%d}.csv"
             )
-        try:
-            await run(run_args)
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
+        return await run(run_args)
+
+    await run_scheduled_daemon(
+        run_once,
+        run_at=RUN_AT,
+        timezone_name=TIMEZONE,
+        label="TMDB reconcile",
+    )
+    return None
 
 
 def main() -> None:

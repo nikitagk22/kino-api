@@ -10,7 +10,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from cache_invalidation import invalidate_title_caches, title_cache_patterns
+from cache_invalidation import (
+    invalidate_title_caches,
+    invalidate_title_caches_many,
+    title_cache_patterns,
+    title_cache_patterns_many,
+)
 
 
 class FakeConnection:
@@ -47,6 +52,14 @@ class TitleCachePatternTests(unittest.TestCase):
         self.assertEqual([p for p in patterns if p.startswith("person:")], ["person:filmography:7:%"])
 
 
+class TitleCachePatternManyTests(unittest.TestCase):
+    def test_merges_patterns_for_multiple_titles(self) -> None:
+        patterns = title_cache_patterns_many([("movie", 1), ("tv", 2), ("movie", 1)], credits=True)
+        self.assertIn("title:movie:1:%", patterns)
+        self.assertIn("title:tv:2:%", patterns)
+        self.assertEqual(patterns.count("title:movie:1:%"), 1)
+
+
 class InvalidateTitleCachesTests(unittest.IsolatedAsyncioTestCase):
     async def test_executes_one_delete_with_pattern_array(self) -> None:
         conn = FakeConnection()
@@ -64,6 +77,15 @@ class InvalidateTitleCachesTests(unittest.IsolatedAsyncioTestCase):
                 "credits:movie:603",
             ],
         )
+
+    async def test_invalidate_many_executes_single_delete(self) -> None:
+        conn = FakeConnection()
+        await invalidate_title_caches_many(conn, [("movie", 1), ("tv", 2)], tv=True)
+        self.assertEqual(len(conn.calls), 1)
+        sql, args = conn.calls[0]
+        self.assertIn("DELETE FROM api_response_cache", sql)
+        self.assertIn("title:movie:1:%", args[0])
+        self.assertIn("tv:episodes:2:%", args[0])
 
 
 if __name__ == "__main__":
