@@ -19,7 +19,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import {
-  chmod, copyFile, mkdir, readdir, rename, rm, stat, symlink, writeFile,
+  appendFile, chmod, copyFile, mkdir, readdir, rename, rm, stat, symlink, writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -442,6 +442,23 @@ export function resolveCatalogSyncMetadata({ state, applied, snapshotAt }) {
   };
 }
 
+const CATALOG_SYNC_SOURCE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function catalogSyncStateBootstrapSql(catalogSync) {
+  validateCatalogSyncMetadata(catalogSync, null);
+  const sourceId = catalogSync.source_id.trim();
+  if (!CATALOG_SYNC_SOURCE_ID_RE.test(sourceId)) {
+    throw new Error("manifest catalog_sync.source_id must be a UUID");
+  }
+  return `\n-- Authoritative catalog sync metadata for the restored database.\n`
+    + `INSERT INTO public.catalog_sync_state (singleton, source_id, last_export_seq, updated_at)\n`
+    + `VALUES (TRUE, '${sourceId}'::uuid, ${catalogSync.base_seq}, NOW())\n`
+    + `ON CONFLICT (singleton) DO UPDATE SET\n`
+    + `  source_id = EXCLUDED.source_id,\n`
+    + `  last_export_seq = EXCLUDED.last_export_seq,\n`
+    + `  updated_at = NOW();\n`;
+}
+
 export function validateCatalogSyncMetadata(catalogSync, generatedAt) {
   if (catalogSync == null) return catalogSync;
   if (typeof catalogSync !== "object" || Array.isArray(catalogSync)) {
@@ -452,6 +469,9 @@ export function validateCatalogSyncMetadata(catalogSync, generatedAt) {
     : "";
   if (!sourceId) {
     throw new Error("manifest catalog_sync.source_id must be a non-empty string");
+  }
+  if (!CATALOG_SYNC_SOURCE_ID_RE.test(sourceId)) {
+    throw new Error("manifest catalog_sync.source_id must be a UUID");
   }
   if (!Number.isInteger(catalogSync.base_seq) || catalogSync.base_seq < 0) {
     throw new Error("manifest catalog_sync.base_seq must be a non-negative integer");
@@ -845,6 +865,8 @@ async function generateAndUpload(client, settings) {
     fullDump,
   ], { env });
 
+  const bootstrapSql = catalogSyncStateBootstrapSql(info.catalogSync);
+  if (bootstrapSql) await appendFile(sqlFile, bootstrapSql, "utf8");
   await verifyPublicSql(sqlFile, settings.dataTables, info.schemaTables, PUBLIC_TOC_OBJECTS);
   await compressSql(sqlFile, gzFile);
   const [gzStat, sqlStat] = await Promise.all([stat(gzFile), stat(sqlFile)]);

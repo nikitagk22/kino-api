@@ -11,6 +11,7 @@ import {
   PUBLIC_TOC_OBJECTS,
   PUBLIC_TRIGGER_NAMES,
   buildManifest,
+  catalogSyncStateBootstrapSql,
   ensureCatalogSyncState,
   filterToc,
   isDumpDue,
@@ -403,6 +404,25 @@ describe("public dump manifest and schedule", () => {
     });
     expect(manifest.catalog_sync.base_date).toBe("2026-12-10T08:00:00.000Z");
     expect(manifest.catalog_sync.base_date).not.toBe(manifest.generated_at);
+  });
+
+  it("embeds authoritative catalog sync metadata for the restored database", () => {
+    const sql = catalogSyncStateBootstrapSql({
+      source_id: sourceId,
+      base_seq: 42,
+      base_date: "2026-12-10T08:00:00.000Z",
+    });
+    expect(sql).toContain("INSERT INTO public.catalog_sync_state");
+    expect(sql).toContain(`'${sourceId}'::uuid`);
+    expect(sql).toContain(", 42, NOW())");
+    expect(sql).toContain("ON CONFLICT (singleton) DO UPDATE");
+    expect(sql).toContain("source_id = EXCLUDED.source_id");
+    expect(sql).toContain("last_export_seq = EXCLUDED.last_export_seq");
+    expect(() => catalogSyncStateBootstrapSql({
+      source_id: "not-a-uuid",
+      base_seq: 1,
+      base_date: "2026-12-10T08:00:00.000Z",
+    })).toThrow(/UUID/);
   });
 
   it("initializes a missing singleton catalog_sync_state row after restore", async () => {
