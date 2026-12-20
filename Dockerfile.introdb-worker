@@ -15,5 +15,4 @@ COPY scripts/introdb_worker.py ./scripts/introdb_worker.py
 COPY scripts/skip_marker_utils.py ./scripts/skip_marker_utils.py
 COPY scripts/provider_quota.py ./scripts/provider_quota.py
 USER app
-ENTRYPOINT ["python", "scripts/introdb_worker.py"]
-CMD ["--daemon"]
+ENTRYPOINT ["python", "scripts/worker_gate.py", "introdb-worker"]

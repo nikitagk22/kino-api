@@ -287,6 +287,7 @@ docker compose up -d --force-recreate --no-deps SERVICE
 | Что меняется | Действие |
 | --- | --- |
 | `app`: `API_KEYS`, `PUBLIC_BASE_URL`, `TELEGRAM_BOT_USERNAME`, `ADMIN_*`, `COOKIE_SECURE`, `ALLOW_INSECURE_HTTP`, `DISABLE_API_AUTH`, `DB_POOL_MAX`, лимиты, ключи и base URL провайдеров, `LAZY_CACHE_*`, `ENABLE_*`, `SYNC_*`, `CATALOG_SYNC_SERVER_ENABLED`, `CATALOG_SYNC_EXPORT_KEY*`, `RUN_MIGRATIONS_ON_START` | Пересоздать app: `docker compose up -d --force-recreate --no-deps --scale app=2 app` (число реплик — своё) |
+| `migrate`: новые файлы миграций/образ | Одноразовый сервис: `docker compose run --rm migrate`; обычно достаточно перезапуска `app` с новым образом |
 | `telegram-bot`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_BASE`, `DATABASE_URL` | Пересоздать бота: `docker compose --profile telegram up -d --force-recreate --no-deps telegram-bot` |
 | `catalog-sync-import`: `CATALOG_SYNC_SOURCE_URL/KEY`, `CATALOG_SYNC_BASE_*`, `MIRROR_ENABLED`, интервал, batch, политики | Пересоздать импортёр: `docker compose --profile sync-import up -d --force-recreate --no-deps catalog-sync-import` |
 | `catalog-sync-export`: `CATALOG_SYNC_ROLE`, `EXPORT_*`, список таблиц, batch | Пересоздать экспортёр. Экспорт и импорт — разные сервисы и профили; смена роли не выполняется одним env |

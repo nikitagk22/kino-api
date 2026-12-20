@@ -211,7 +211,7 @@ docker compose --profile sync-import logs -f catalog-sync-import
 
 ### 5. Включите нужные профили
 
-По умолчанию запускаются только `db`, `app`, `nginx` и `telegram-bot`. Остальные сервисы включаются профилями:
+Без профиля запускаются `db`, `app`, `nginx`, а также одноразовый `migrate` (применяет миграции при необходимости). `telegram-bot` вынесен в профиль `telegram`; остальные сервисы включаются профилями:
 
 ```bash
 # воркеры пополнения каталога
@@ -226,6 +226,9 @@ docker compose --profile sync-import up -d
 
 # публикация полного дампа
 docker compose --profile public-dump up -d
+
+# Telegram-бот для входа
+# docker compose --profile telegram up -d telegram-bot
 ```
 
 Не включайте `updater` на целевом узле, если каталог пополняется на источнике. Подробнее: [Воркеры](workers.md).

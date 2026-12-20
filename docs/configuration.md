@@ -446,8 +446,9 @@ CATALOG_SYNC_TABLE_POLICIES={"titles":"source_wins"}
 
 | Профиль | Сервисы | Когда включать |
 | --- | --- | --- |
-| без профиля | `db`, `app`, `nginx`, `telegram-bot` | Базовый запуск API |
-| `updater` | `updater`, `catalog-stats`, `metadata-worker`, `people-enrichment`, `imdb-dataset-worker`, `imdb-dataset-resolver`, `imdb-graphql-audit`, `kp-*`, `anime-metadata-worker`, `tmdb-*`, `alloha-*`, `episode-backfill` | Пополнение каталога на источнике |
+| без профиля | `db`, `app`, `nginx`, `migrate` | Базовый запуск API; `migrate` — одноразовый сервис применения миграций |
+| `telegram` | `telegram-bot` | Вход через Telegram |
+| `updater` | `updater`, `catalog-stats`, `metadata-worker`, `people-enrichment`, `imdb-dataset-worker`, `imdb-dataset-resolver`, `imdb-graphql-audit`, `kp-*`, `anime-metadata-worker`, `tmdb-*`, `alloha-*`, `id-mappings-sync`, `anime-mappings-overlay`, `episode-backfill` | Пополнение каталога на источнике |
 | `maintenance` | `maintenance` | Очистка и резервные копии |
 | `public-dump` | `public-dump` | Публикация полного дампа |
 | `introdb-worker` | `introdb-worker` | Отдельный непрерывный воркер IntroDB |

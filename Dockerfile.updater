@@ -39,5 +39,4 @@ COPY scripts/tmdb_reconcile.py ./scripts/tmdb_reconcile.py
 COPY scripts/tmdb_collections_sync.py ./scripts/tmdb_collections_sync.py
 COPY scripts/provider_budget.py ./scripts/provider_budget.py
 USER app
-ENTRYPOINT ["python", "scripts/daily_updater.py"]
-CMD ["--daemon"]
+ENTRYPOINT ["python", "scripts/worker_gate.py", "daily-updater"]
