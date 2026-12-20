@@ -21,6 +21,7 @@ import {
   retryAfterFromHeaders,
   secondsUntilUtcMidnight,
 } from "./provider-quota";
+import { memoizeAsync } from "./memoize";
 import { tryAcquireAdvisoryLock } from "./shared-cache";
 import type { MediaType, TitleRow } from "./types";
 import {
@@ -750,6 +751,25 @@ function providerFromSource(value: string | null | undefined): SkipProvider | nu
   return canonicalSkipProvider(value?.toLowerCase());
 }
 
+function skipTimestampFromRow(row: SkipTimestampRow | undefined): SkipTimestampRow | null {
+  if (!row) return null;
+  const markers = normalizeSkipMarkers(row);
+  if (!markers) return null;
+  return {
+    ...markers,
+    source: row.source,
+    updatedAt: dateOrNull(row.updatedAt),
+    durationMs: positiveNumberOrNull(row.durationMs)
+      ?? (typeof row.runtime === "number" && row.runtime > 0 ? row.runtime * 60_000 : null),
+    runtime: typeof row.runtime === "number" ? row.runtime : null,
+    variants: parseVariants(row.variants),
+    noIntro: row.noIntro,
+    noRecap: row.noRecap,
+    noCredits: row.noCredits,
+    noPreview: row.noPreview,
+  };
+}
+
 async function readSkipTimestamp(client: QueryClient, input: IntroDbInput): Promise<SkipTimestampRow | null> {
   const result = await client.query<SkipTimestampRow>(
     `SELECT st.intro_start AS "introStart", st.intro_end AS "introEnd",
@@ -770,23 +790,7 @@ async function readSkipTimestamp(client: QueryClient, input: IntroDbInput): Prom
        AND st.season_number IS NOT DISTINCT FROM $3 AND st.episode_number IS NOT DISTINCT FROM $4`,
     [input.tmdbId, input.type, input.season ?? null, input.episode ?? null],
   );
-  const row = result.rows[0];
-  if (!row) return null;
-  const markers = normalizeSkipMarkers(row);
-  if (!markers) return null;
-  return {
-    ...markers,
-    source: row.source,
-    updatedAt: dateOrNull(row.updatedAt),
-    durationMs: positiveNumberOrNull(row.durationMs)
-      ?? (typeof row.runtime === "number" && row.runtime > 0 ? row.runtime * 60_000 : null),
-    runtime: typeof row.runtime === "number" ? row.runtime : null,
-    variants: parseVariants(row.variants),
-    noIntro: row.noIntro,
-    noRecap: row.noRecap,
-    noCredits: row.noCredits,
-    noPreview: row.noPreview,
-  };
+  return skipTimestampFromRow(result.rows[0]);
 }
 
 async function readSkipCuts(
@@ -807,8 +811,12 @@ async function readSkipCuts(
      ORDER BY updated_at DESC`,
     [input.tmdbId, input.type, input.season ?? null, input.episode ?? null],
   );
+  return skipCutsFromRows(result.rows);
+}
+
+function skipCutsFromRows(rows: readonly SkipCutRow[]): Partial<Record<SkipProvider, SkipCut[]>> {
   const cuts: Partial<Record<SkipProvider, SkipCut[]>> = {};
-  for (const row of result.rows) {
+  for (const row of rows) {
     const provider = canonicalSkipProvider(row.provider);
     if (!provider) continue;
     const flags = flagsFromRow(row);
@@ -841,6 +849,123 @@ function flagsFromStateJson(value: unknown): SkipFlags {
   return flags;
 }
 
+interface SkipDbStateRow {
+  status: string;
+  flags: unknown;
+  fetched_at: Date | null;
+  next_refresh_at: Date | null;
+}
+
+function applySkipEntriesCuts(
+  entries: Partial<Record<SkipProvider, SkipProviderEntry>>,
+  cuts: Partial<Record<SkipProvider, SkipCut[]>>,
+): void {
+  for (const [provider, list] of Object.entries(cuts)) {
+    const canonical = canonicalSkipProvider(provider);
+    if (!canonical || !list || list.length === 0) continue;
+    const existing = entries[canonical];
+    const updatedAt = maxDate(list.map((cut) => cut.updatedAt));
+    const sourceUpdatedAt = maxDate(list.map((cut) => cut.sourceUpdatedAt));
+    const latest = list[0];
+    entries[canonical] = existing
+      ? { ...existing, cuts: list, sourceUpdatedAt: sourceUpdatedAt ?? existing.sourceUpdatedAt ?? null }
+      : {
+          status: "done",
+          markers: latest.markers,
+          updatedAt,
+          durationMs: latest.durationMs,
+          variants: latest.variants,
+          flags: latest.flags,
+          cuts: list,
+          sourceUpdatedAt,
+        };
+  }
+}
+
+function applySkipDbState(
+  entries: Partial<Record<SkipProvider, SkipProviderEntry>>,
+  state: SkipDbStateRow | null | undefined,
+  durationMs: number | null,
+): void {
+  if (!state?.fetched_at) return;
+  const existing = entries.skipdb;
+  const stateTime = state.fetched_at.getTime();
+  const existingTime = existing?.updatedAt?.getTime() ?? 0;
+  // The provider row is persisted milliseconds after skipdb_sync_state's
+  // fetched_at, so an exact timestamp comparison would discard the state
+  // written by the same live request. A small tolerance keeps that state
+  // (and its partial flag) authoritative without overriding a later success.
+  const stateIsCurrent = stateTime >= existingTime - 5_000;
+  const stateFlags = flagsFromStateJson(state.flags);
+  const nextRefreshAt = state.next_refresh_at ?? null;
+  const retryAfter = state.next_refresh_at
+    ? Math.max(1, Math.ceil((state.next_refresh_at.getTime() - Date.now()) / 1000))
+    : null;
+  if (!existing) {
+    if (state.status === "not_found" || state.status === "error" || state.status === "rate_limited") {
+      entries.skipdb = {
+        status: state.status === "not_found" ? "not_found" : state.status === "error" ? "error" : "rate_limited",
+        markers: null,
+        updatedAt: state.fetched_at,
+        variants: [],
+        flags: stateFlags,
+        durationMs,
+        retryAfter,
+        nextRefreshAt,
+        fromApi: true,
+      };
+    }
+  } else if (stateIsCurrent) {
+    existing.fromApi = true;
+    existing.nextRefreshAt = nextRefreshAt;
+    if (state.status === "not_found") {
+      existing.status = "not_found";
+      existing.markers = null;
+      existing.cuts = [];
+      existing.variants = [];
+      existing.flags = stateFlags;
+      existing.updatedAt = state.fetched_at;
+      existing.retryAfter = retryAfter;
+    } else if (state.status === "error" || state.status === "rate_limited") {
+      existing.updatedAt = state.fetched_at;
+      existing.retryAfter = retryAfter;
+      existing.partial = true;
+      if (!existing.markers) {
+        existing.status = state.status === "error" ? "error" : "rate_limited";
+      }
+    }
+  }
+}
+
+function buildSkipProviderEntries(
+  providerRows: readonly SkipProviderRow[],
+  cuts: Partial<Record<SkipProvider, SkipCut[]>>,
+  skipdbState: SkipDbStateRow | null | undefined,
+  durationMs: number | null,
+): Partial<Record<SkipProvider, SkipProviderEntry>> {
+  const entries: Partial<Record<SkipProvider, SkipProviderEntry>> = {};
+  for (const row of providerRows) {
+    const provider = canonicalSkipProvider(row.provider);
+    if (!provider) continue;
+    const status = normalizeProviderStatus(row.status);
+    if (!status) continue;
+    const markers = normalizeSkipMarkers(row);
+    entries[provider] = {
+      status,
+      markers: markers && hasAnyMarker(markers) ? markers : null,
+      updatedAt: dateOrNull(row.updatedAt),
+      durationMs: positiveNumberOrNull(row.durationMs)
+        ?? (typeof row.runtime === "number" && row.runtime > 0 ? row.runtime * 60_000 : null),
+      variants: parseVariants(row.variants),
+      flags: flagsFromRow(row),
+      exact: row.exact === true ? true : undefined,
+    };
+  }
+  applySkipEntriesCuts(entries, cuts);
+  applySkipDbState(entries, skipdbState, durationMs);
+  return entries;
+}
+
 async function readSkipProviderEntries(
   client: QueryClient,
   input: IntroDbInput,
@@ -863,57 +988,13 @@ async function readSkipProviderEntries(
        AND p.season_number IS NOT DISTINCT FROM $3 AND p.episode_number IS NOT DISTINCT FROM $4`,
     [input.tmdbId, input.type, input.season ?? null, input.episode ?? null],
   );
-
-  const entries: Partial<Record<SkipProvider, SkipProviderEntry>> = {};
-  for (const row of result.rows) {
-    const provider = canonicalSkipProvider(row.provider);
-    if (!provider) continue;
-    const status = normalizeProviderStatus(row.status);
-    if (!status) continue;
-    const markers = normalizeSkipMarkers(row);
-    entries[provider] = {
-      status,
-      markers: markers && hasAnyMarker(markers) ? markers : null,
-      updatedAt: dateOrNull(row.updatedAt),
-      durationMs: positiveNumberOrNull(row.durationMs)
-        ?? (typeof row.runtime === "number" && row.runtime > 0 ? row.runtime * 60_000 : null),
-      variants: parseVariants(row.variants),
-      flags: flagsFromRow(row),
-      exact: row.exact === true ? true : undefined,
-    };
-  }
-
   const cuts = await readSkipCuts(client, input);
-  for (const [provider, list] of Object.entries(cuts)) {
-    const canonical = canonicalSkipProvider(provider);
-    if (!canonical || !list || list.length === 0) continue;
-    const existing = entries[canonical];
-    const updatedAt = maxDate(list.map((cut) => cut.updatedAt));
-    const sourceUpdatedAt = maxDate(list.map((cut) => cut.sourceUpdatedAt));
-    const latest = list[0];
-    entries[canonical] = existing
-      ? { ...existing, cuts: list, sourceUpdatedAt: sourceUpdatedAt ?? existing.sourceUpdatedAt ?? null }
-      : {
-          status: "done",
-          markers: latest.markers,
-          updatedAt,
-          durationMs: latest.durationMs,
-          variants: latest.variants,
-          flags: latest.flags,
-          cuts: list,
-          sourceUpdatedAt,
-        };
-  }
+  let skipdbState: SkipDbStateRow | null = null;
   if (skipdbEnabled() && input.imdbId) {
     const mediaType = input.type === "tv" ? "series" : "movie";
     const season = input.type === "tv" ? input.season ?? 0 : 0;
     const episode = input.type === "tv" ? input.episode ?? 0 : 0;
-    const stateResult = await client.query<{
-      status: string;
-      flags: unknown;
-      fetched_at: Date | null;
-      next_refresh_at: Date | null;
-    }>(
+    const stateResult = await client.query<SkipDbStateRow>(
       `SELECT status, flags, fetched_at, next_refresh_at
        FROM skipdb_sync_state
        WHERE imdb_id=$1 AND media_type=$2 AND season_number=$3 AND episode_number=$4
@@ -921,58 +1002,9 @@ async function readSkipProviderEntries(
        LIMIT 1`,
       [input.imdbId, mediaType, season, episode, input.durationMs ?? null],
     );
-    const state = stateResult.rows[0];
-    if (state?.fetched_at) {
-      const existing = entries.skipdb;
-      const stateTime = state.fetched_at.getTime();
-      const existingTime = existing?.updatedAt?.getTime() ?? 0;
-      // The provider row is persisted milliseconds after skipdb_sync_state's
-      // fetched_at, so an exact timestamp comparison would discard the state
-      // written by the same live request. A small tolerance keeps that state
-      // (and its partial flag) authoritative without overriding a later success.
-      const stateIsCurrent = stateTime >= existingTime - 5_000;
-      const stateFlags = flagsFromStateJson(state.flags);
-      const nextRefreshAt = state.next_refresh_at ?? null;
-      const retryAfter = state.next_refresh_at
-        ? Math.max(1, Math.ceil((state.next_refresh_at.getTime() - Date.now()) / 1000))
-        : null;
-      if (!existing) {
-        if (state.status === "not_found" || state.status === "error" || state.status === "rate_limited") {
-          entries.skipdb = {
-            status: state.status === "not_found" ? "not_found" : state.status === "error" ? "error" : "rate_limited",
-            markers: null,
-            updatedAt: state.fetched_at,
-            variants: [],
-            flags: stateFlags,
-            durationMs: input.durationMs ?? null,
-            retryAfter,
-            nextRefreshAt,
-            fromApi: true,
-          };
-        }
-      } else if (stateIsCurrent) {
-        existing.fromApi = true;
-        existing.nextRefreshAt = nextRefreshAt;
-        if (state.status === "not_found") {
-          existing.status = "not_found";
-          existing.markers = null;
-          existing.cuts = [];
-          existing.variants = [];
-          existing.flags = stateFlags;
-          existing.updatedAt = state.fetched_at;
-          existing.retryAfter = retryAfter;
-        } else if (state.status === "error" || state.status === "rate_limited") {
-          existing.updatedAt = state.fetched_at;
-          existing.retryAfter = retryAfter;
-          existing.partial = true;
-          if (!existing.markers) {
-            existing.status = state.status === "error" ? "error" : "rate_limited";
-          }
-        }
-      }
-    }
+    skipdbState = stateResult.rows[0] ?? null;
   }
-  return entries;
+  return buildSkipProviderEntries(result.rows, cuts, skipdbState, input.durationMs ?? null);
 }
 
 async function readSkipState(client: QueryClient, input: IntroDbInput): Promise<SkipState> {
@@ -2265,14 +2297,20 @@ export function providerDataFromEntries(
   });
 }
 
-async function readCachedSkipMarkers(
+interface SkipPair {
+  season: number;
+  episode: number;
+}
+
+function skipPairKey(season: number, episode: number): string {
+  return `${season}:${episode}`;
+}
+
+function buildCachedSkipResult(
+  state: SkipState,
   input: IntroDbInput,
   mode: SkipProvidersMode,
-): Promise<{
-  result: SkipMarkersResult;
-  entries: Partial<Record<SkipProvider, SkipProviderEntry>>;
-}> {
-  const state = await readSkipState(dbQueryable(), input);
+) {
   const entries = legacyEntries(state);
   const requested = mode.mode === "auto" ? DEFAULT_SKIP_PROVIDERS : mode.providers;
   const result = mode.mode === "auto"
@@ -2286,6 +2324,17 @@ async function readCachedSkipMarkers(
     return Boolean(entry) && shouldFetchSkipProvider(entry, state.meta);
   });
   return { result: { ...withStoredFallback, stale }, entries };
+}
+
+async function readCachedSkipMarkers(
+  input: IntroDbInput,
+  mode: SkipProvidersMode,
+): Promise<{
+  result: SkipMarkersResult;
+  entries: Partial<Record<SkipProvider, SkipProviderEntry>>;
+}> {
+  const state = await readSkipState(dbQueryable(), input);
+  return buildCachedSkipResult(state, input, mode);
 }
 
 async function virtualSeasonEpisodeNumbers(tmdbId: number, season: number): Promise<number[]> {
@@ -2331,6 +2380,289 @@ async function virtualSeasonEpisodeNumbers(tmdbId: number, season: number): Prom
   return count > 0 ? Array.from({ length: count }, (_, index) => index + 1) : [];
 }
 
+async function resolveSkipEpisodesBatch(
+  tmdbId: number,
+  season: number,
+  episodes: readonly number[],
+  virtual: boolean,
+): Promise<Map<number, ResolvedSkipEpisode>> {
+  const identity = () => new Map(episodes.map((episode) => [episode, { season, episode, virtual: false }]));
+  if (!virtual || episodes.length === 0) return identity();
+  const cacheKey = `season-skip:resolve:${tmdbId}:${season}:${[...episodes].sort((a, b) => a - b).join(",")}`;
+  return memoizeAsync(cacheKey, 30_000, async () => {
+    const [seasonsResult, tvdbResult, mappingsResult] = await Promise.all([
+      query<{ season_number: number; episode_count: number | null }>(
+        `SELECT season_number, episode_count FROM seasons
+         WHERE tmdb_id=$1 AND media_type='tv' ORDER BY season_number`,
+        [tmdbId],
+      ),
+      query<{ tvdb_id: number }>(
+        `SELECT tvdb_id FROM anime_mappings
+         WHERE tmdb_id=$1 AND media_type='tv' AND tvdb_id IS NOT NULL
+         ORDER BY season_number NULLS LAST LIMIT 1`,
+        [tmdbId],
+      ),
+      query<{ season_number: number; episode_offset: number }>(
+        `SELECT DISTINCT season_number, episode_offset FROM anime_mappings
+         WHERE tmdb_id=$1 AND media_type='tv' AND season_number IS NOT NULL
+         ORDER BY season_number, episode_offset`,
+        [tmdbId],
+      ),
+    ]);
+    const seasons = seasonsResult.rows;
+    const tvdbId = tvdbResult.rows[0]?.tvdb_id;
+    const absoluteByEpisode = new Map<number, number>();
+    if (tvdbId) {
+      const xemResult = await query<{ episode_number: number; absolute_number: number | null }>(
+        `SELECT episode_number, absolute_number FROM xem_episode_mappings
+         WHERE tvdb_id=$1 AND season_number=$2 AND episode_number = ANY($3::int[])`,
+        [tvdbId, season, [...episodes]],
+      );
+      for (const row of xemResult.rows) {
+        if (typeof row.absolute_number === "number" && row.absolute_number > 0) {
+          absoluteByEpisode.set(row.episode_number, row.absolute_number);
+        }
+      }
+    }
+
+    const offsetsBySeason = new Map<number, number[]>();
+    for (const row of mappingsResult.rows) {
+      const offsets = offsetsBySeason.get(row.season_number) ?? [];
+      if (!offsets.includes(row.episode_offset)) offsets.push(row.episode_offset);
+      offsetsBySeason.set(row.season_number, offsets);
+    }
+    const firstSeason = offsetsBySeason.size > 0 ? Math.min(...offsetsBySeason.keys()) : null;
+    const offsets = firstSeason !== null ? offsetsBySeason.get(firstSeason) ?? [] : [];
+    const firstCount = firstSeason !== null
+      ? seasons.find((row) => row.season_number === firstSeason)?.episode_count
+      : undefined;
+
+    const resolved = new Map<number, ResolvedSkipEpisode>();
+    for (const episode of episodes) {
+      const absolute = absoluteByEpisode.get(episode);
+      if (absolute && seasons.length > 0) {
+        let cumulative = 0;
+        let found: ResolvedSkipEpisode | null = null;
+        for (const row of seasons) {
+          const count = row.episode_count ?? 0;
+          if (absolute > cumulative && absolute <= cumulative + count) {
+            found = { season: row.season_number, episode: absolute - cumulative, virtual: true };
+            break;
+          }
+          cumulative += count;
+        }
+        if (found) {
+          resolved.set(episode, found);
+          continue;
+        }
+      }
+      const offset = offsets[season - 1];
+      if (offset !== undefined && firstSeason !== null) {
+        const tmdbEpisode = episode + offset;
+        if (firstCount === null || firstCount === undefined || tmdbEpisode <= firstCount) {
+          resolved.set(episode, { season: firstSeason, episode: tmdbEpisode, virtual: true });
+          continue;
+        }
+      }
+      resolved.set(episode, { season, episode, virtual: false });
+    }
+    return resolved;
+  });
+}
+
+async function readIntroDbStatusBatch(
+  tmdbId: number,
+  pairs: readonly SkipPair[],
+): Promise<Map<string, IntroDbMeta | null>> {
+  const unique = new Map<string, SkipPair>();
+  for (const pair of pairs) unique.set(skipPairKey(pair.season, pair.episode), pair);
+  const result = new Map<string, IntroDbMeta | null>();
+  for (const key of unique.keys()) result.set(key, null);
+  if (!unique.size) return result;
+  const list = [...unique.values()];
+  const rows = await query<{
+    season_number: number;
+    episode_number: number;
+    introdb_status: string | null;
+    introdb_updated_at: Date | null;
+    air_date: string | null;
+    year: number | null;
+  }>(
+    `SELECT s.season_number, e.episode_number, e.introdb_status, e.introdb_updated_at, e.air_date, im.year
+     FROM episodes e
+     JOIN seasons s ON s.id=e.season_id
+     JOIN titles im ON im.id=s.tmdb_id AND im.media_type='tv'
+     WHERE s.tmdb_id=$1 AND s.media_type='tv'
+       AND (s.season_number, e.episode_number) IN (SELECT * FROM unnest($2::int[], $3::int[]))`,
+    [tmdbId, list.map((pair) => pair.season), list.map((pair) => pair.episode)],
+  );
+  for (const row of rows.rows) {
+    result.set(skipPairKey(row.season_number, row.episode_number), {
+      status: row.introdb_status,
+      updatedAt: row.introdb_updated_at,
+      releaseDate: row.air_date,
+      year: row.year,
+    });
+  }
+  return result;
+}
+
+async function readSeasonSkipStates(
+  tmdbId: number,
+  pairs: readonly SkipPair[],
+  durationMs: number | null,
+  imdbId: string | null,
+): Promise<Map<string, SkipState>> {
+  const unique = new Map<string, SkipPair>();
+  for (const pair of pairs) unique.set(skipPairKey(pair.season, pair.episode), pair);
+  const states = new Map<string, SkipState>();
+  for (const key of unique.keys()) states.set(key, { row: null, entries: {}, meta: null });
+  if (!unique.size) return states;
+  const list = [...unique.values()];
+  const seasons = list.map((pair) => pair.season);
+  const episodes = list.map((pair) => pair.episode);
+  const pairFilter = (alias: string) =>
+    `(${alias}.season_number, ${alias}.episode_number) IN (SELECT * FROM unnest($2::int[], $3::int[]))`;
+
+  const skipdbPromise = skipdbEnabled() && imdbId
+    ? query<SkipDbStateRow & { season_number: number; episode_number: number }>(
+        `SELECT season_number, episode_number, status, flags, fetched_at, next_refresh_at
+         FROM skipdb_sync_state
+         WHERE imdb_id=$1 AND media_type='series'
+           AND (season_number, episode_number) IN (SELECT * FROM unnest($2::int[], $3::int[]))
+           AND duration_ms IS NOT DISTINCT FROM $4
+         ORDER BY fetched_at DESC NULLS LAST`,
+        [imdbId, seasons, episodes, durationMs],
+      )
+    : Promise.resolve({ rows: [] as Array<SkipDbStateRow & { season_number: number; episode_number: number }> });
+
+  const [timestampRows, providerRows, cutRows, metaByPair, skipdbRows] = await Promise.all([
+    query<SkipTimestampRow & { season_number: number; episode_number: number }>(
+      `SELECT st.season_number, st.episode_number,
+        st.intro_start AS "introStart", st.intro_end AS "introEnd",
+        st.recap_start AS "recapStart", st.recap_end AS "recapEnd",
+        st.credits_start AS "creditsStart", st.credits_end AS "creditsEnd",
+        st.preview_start AS "previewStart", st.preview_end AS "previewEnd",
+        st.source, st.updated_at AS "updatedAt", st.duration_ms AS "durationMs",
+        COALESCE(
+          (SELECT e.runtime FROM seasons s JOIN episodes e ON e.season_id=s.id
+           WHERE s.tmdb_id=st.tmdb_id AND s.media_type='tv'
+             AND s.season_number=st.season_number AND e.episode_number=st.episode_number),
+          (SELECT i.runtime FROM titles i WHERE i.id=st.tmdb_id AND i.media_type='movie')
+        ) AS runtime,
+        st.variants,
+        st.no_intro AS "noIntro", st.no_recap AS "noRecap",
+        st.no_credits AS "noCredits", st.no_preview AS "noPreview"
+       FROM skip_timestamps st
+       WHERE st.tmdb_id=$1 AND st.media_type='tv' AND ${pairFilter("st")}
+       ORDER BY st.updated_at DESC`,
+      [tmdbId, seasons, episodes],
+    ),
+    query<SkipProviderRow & { season_number: number; episode_number: number }>(
+      `SELECT p.season_number, p.episode_number,
+        p.provider, p.status, p.updated_at AS "updatedAt", p.duration_ms AS "durationMs", p.exact,
+        COALESCE(
+          (SELECT e.runtime FROM seasons s JOIN episodes e ON e.season_id=s.id
+           WHERE s.tmdb_id=p.tmdb_id AND s.media_type='tv'
+             AND s.season_number=p.season_number AND e.episode_number=p.episode_number),
+          (SELECT i.runtime FROM titles i WHERE i.id=p.tmdb_id AND i.media_type='movie')
+        ) AS runtime,
+        p.variants,
+        p.no_intro AS "noIntro", p.no_recap AS "noRecap", p.no_credits AS "noCredits", p.no_preview AS "noPreview",
+        p.intro_start AS "introStart", p.intro_end AS "introEnd",
+        p.recap_start AS "recapStart", p.recap_end AS "recapEnd",
+        p.credits_start AS "creditsStart", p.credits_end AS "creditsEnd",
+        p.preview_start AS "previewStart", p.preview_end AS "previewEnd"
+       FROM skip_timestamp_providers p
+       WHERE p.tmdb_id=$1 AND p.media_type='tv' AND ${pairFilter("p")}`,
+      [tmdbId, seasons, episodes],
+    ),
+    query<SkipCutRow & { season_number: number; episode_number: number }>(
+      `SELECT c.season_number, c.episode_number,
+        c.provider, c.duration_ms AS "durationMs", c.variants, c.confidence, c.exact,
+        c.source_updated_at AS "sourceUpdatedAt", c.updated_at AS "updatedAt",
+        c.no_intro AS "noIntro", c.no_recap AS "noRecap", c.no_credits AS "noCredits", c.no_preview AS "noPreview",
+        c.intro_start AS "introStart", c.intro_end AS "introEnd",
+        c.recap_start AS "recapStart", c.recap_end AS "recapEnd",
+        c.credits_start AS "creditsStart", c.credits_end AS "creditsEnd",
+        c.preview_start AS "previewStart", c.preview_end AS "previewEnd"
+       FROM skip_timestamp_cuts c
+       WHERE c.tmdb_id=$1 AND c.media_type='tv' AND ${pairFilter("c")}
+       ORDER BY c.updated_at DESC`,
+      [tmdbId, seasons, episodes],
+    ),
+    readIntroDbStatusBatch(tmdbId, list),
+    skipdbPromise,
+  ]);
+
+  const timestampByPair = new Map<string, SkipTimestampRow>();
+  for (const row of timestampRows.rows) {
+    const key = skipPairKey(row.season_number, row.episode_number);
+    if (!timestampByPair.has(key)) {
+      const mapped = skipTimestampFromRow(row);
+      if (mapped) timestampByPair.set(key, mapped);
+    }
+  }
+  const providersByPair = new Map<string, SkipProviderRow[]>();
+  for (const row of providerRows.rows) {
+    const key = skipPairKey(row.season_number, row.episode_number);
+    const bucket = providersByPair.get(key) ?? [];
+    bucket.push(row);
+    providersByPair.set(key, bucket);
+  }
+  const cutsByPair = new Map<string, SkipCutRow[]>();
+  for (const row of cutRows.rows) {
+    const key = skipPairKey(row.season_number, row.episode_number);
+    const bucket = cutsByPair.get(key) ?? [];
+    bucket.push(row);
+    cutsByPair.set(key, bucket);
+  }
+  const skipdbByPair = new Map<string, SkipDbStateRow>();
+  for (const row of skipdbRows.rows) {
+    const key = skipPairKey(row.season_number, row.episode_number);
+    if (!skipdbByPair.has(key)) skipdbByPair.set(key, row);
+  }
+
+  for (const [key] of unique) {
+    const entries = buildSkipProviderEntries(
+      providersByPair.get(key) ?? [],
+      skipCutsFromRows(cutsByPair.get(key) ?? []),
+      skipdbByPair.get(key),
+      durationMs,
+    );
+    states.set(key, {
+      row: timestampByPair.get(key) ?? null,
+      entries,
+      meta: metaByPair.get(key) ?? null,
+    });
+  }
+  return states;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!items.length) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(items.length, Math.max(1, limit));
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      results[index] = await fn(items[index], index);
+    }
+  }));
+  return results;
+}
+
+const SEASON_REFRESH_CONCURRENCY = 4;
+const SEASON_SKIP_DEFAULT_LIMIT = 100;
+const SEASON_SKIP_MAX_LIMIT = 500;
+
 export async function getSeasonSkipMarkers(
   tmdbId: number,
   season: number,
@@ -2362,25 +2694,41 @@ export async function getSeasonSkipMarkers(
   const requested = options.episodes && options.episodes.length > 0
     ? allEpisodes.filter((episode) => options.episodes!.includes(episode))
     : allEpisodes;
-  const limit = Math.min(500, Math.max(1, options.limit ?? 500));
+  const limit = Math.min(SEASON_SKIP_MAX_LIMIT, Math.max(1, options.limit ?? SEASON_SKIP_DEFAULT_LIMIT));
   const selected = requested.slice(0, limit);
   const requestedProviders = options.mode.mode === "auto" ? DEFAULT_SKIP_PROVIDERS : options.mode.providers;
   const refresh = options.refresh === true;
-
-  const processEpisode = async (episodeNumber: number): Promise<SeasonSkipMarkersItem> => {
-    const resolved = virtual
-      ? await resolveSkipEpisode(tmdbId, season, episodeNumber)
-      : { season, episode: episodeNumber, virtual: false };
+  const durationMs = options.durationMs ?? null;
+  const resolvedByEpisode = await resolveSkipEpisodesBatch(tmdbId, season, selected, virtual);
+  const episodeInputs = selected.map((episodeNumber) => {
+    const resolved = resolvedByEpisode.get(episodeNumber) ?? { season, episode: episodeNumber, virtual: false };
     const input: IntroDbInput = {
       tmdbId,
       type: "tv",
       season: resolved.season,
       episode: resolved.episode,
       imdbId,
-      durationMs: options.durationMs ?? null,
+      durationMs,
     };
-    if (refresh) await getOrFetchSkipMarkers(input, options.mode);
-    const { result, entries } = await readCachedSkipMarkers(input, options.mode);
+    return { episodeNumber, resolved, input };
+  });
+
+  if (refresh) {
+    await mapWithConcurrency(episodeInputs, SEASON_REFRESH_CONCURRENCY, async ({ input }) => {
+      await getOrFetchSkipMarkers(input, options.mode);
+    });
+  }
+
+  const states = await readSeasonSkipStates(
+    tmdbId,
+    episodeInputs.map(({ resolved }) => ({ season: resolved.season, episode: resolved.episode })),
+    durationMs,
+    imdbId,
+  );
+  const items: SeasonSkipMarkersItem[] = episodeInputs.map(({ episodeNumber, resolved, input }) => {
+    const state = states.get(skipPairKey(resolved.season, resolved.episode))
+      ?? { row: null, entries: {}, meta: null };
+    const { result, entries } = buildCachedSkipResult(state, input, options.mode);
     return {
       episodeNumber,
       markers: result.markers,
@@ -2391,24 +2739,18 @@ export async function getSeasonSkipMarkers(
       updatedAt: result.updatedAt,
       stale: result.stale,
       resolved: resolved.virtual ? { season: resolved.season, episode: resolved.episode } : null,
-      providerData: providerDataFromEntries(entries, requestedProviders, options.durationMs),
+      providerData: providerDataFromEntries(entries, requestedProviders, durationMs),
       status: result.status,
       retryAfter: result.retryAfter,
     };
-  };
-
-  const items: SeasonSkipMarkersItem[] = [];
-  for (let index = 0; index < selected.length; index += 4) {
-    const chunk = selected.slice(index, index + 4);
-    items.push(...await Promise.all(chunk.map(processEpisode)));
-  }
+  });
 
   return {
     items,
     meta: {
       count: items.length,
       requested: requested.length,
-      durationMs: options.durationMs ?? null,
+      durationMs,
       refreshed: refresh,
     },
   };
