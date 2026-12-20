@@ -149,7 +149,7 @@ class IntroDbWorker:
         }
 
     async def init_session(self):
-        connector = aiohttp.TCPConnector(ssl=False, limit=10)
+        connector = aiohttp.TCPConnector(limit=10)
         timeout = aiohttp.ClientTimeout(total=20)
         self.session = aiohttp.ClientSession(connector=connector, timeout=timeout)
 
