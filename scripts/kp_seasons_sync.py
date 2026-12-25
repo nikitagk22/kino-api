@@ -520,43 +520,43 @@ async def run(
     cards = await load_season_cards(pool, [int(row["id"]) for row in rows])
     print(f"rows: {len(rows)} (limit={args.limit}, dry_run={dry_run})", flush=True)
 
-    async def request_card(kp_id: int) -> tuple[Optional[Dict[str, Any]], bool]:
-        """Fetch one card; return (payload, stop_all)."""
+    async def request_card(kp_id: int) -> tuple[Optional[Dict[str, Any]], bool, bool]:
+        """Fetch one card; return (payload, stop_all, transient)."""
         if kp_id >= KP_ID_15M:
             stats["skipped_15m"] += 1
-            return None, False
+            return None, False, False
         try:
             await reserve_kp(pool)
         except KpBudgetExhausted as error:
             stats["budget_exhausted"] = 1
             print(f"KP budget exhausted: {error}", flush=True)
-            return None, True
+            return None, True, False
         await limiter.wait()
         try:
             payload, status = await fetch_seasons(session, kp_id, key)
         except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             stats["errors"] += 1
             print(f"kp={kp_id}: request failed: {error!r}", flush=True)
-            return None, False
+            return None, False, True
         if status in (401, 403):
             stats["key_rejected"] = 1
             print(f"KP key rejected (HTTP {status}); stopping", flush=True)
-            return None, True
+            return None, True, False
         if status == 400:
             stats["http_400"] += 1
-            return None, False
+            return None, False, False
         if status == 404:
             stats["http_404"] += 1
-            return None, False
+            return None, False, False
         if status == 429:
             stats["http_429"] += 1
             await asyncio.sleep(1.0)
-            return None, False
+            return None, False, True
         if status != 200 or payload is None:
             stats["errors"] += 1
             print(f"kp={kp_id} HTTP {status}", flush=True)
-            return None, False
-        return payload, False
+            return None, False, True
+        return payload, False, False
 
     for position, row in enumerate(rows, 1):
         tmdb_id = int(row["id"])
@@ -575,9 +575,11 @@ async def run(
             continue
 
         stop = False
+        transient = False
         touched = kp_id is not None and 0 < kp_id < KP_ID_15M
         if kp_id is not None and kp_id > 0:
-            payload, stop = await request_card(kp_id)
+            payload, stop, failed = await request_card(kp_id)
+            transient = transient or failed
             if payload is not None:
                 counts = await sync_show(
                     pool, tmdb_id, payload, dry_run=dry_run,
@@ -592,7 +594,8 @@ async def run(
         for season_number, card in sorted(mapped.items()):
             if card["kp_id"] < KP_ID_15M:
                 touched = True
-            payload, stop = await request_card(card["kp_id"])
+            payload, stop, failed = await request_card(card["kp_id"])
+            transient = transient or failed
             if payload is not None:
                 stats["mapped_requests"] += 1
                 counts = await sync_season_card(
@@ -608,7 +611,7 @@ async def run(
                 break
         if stop:
             break
-        if touched and not dry_run:
+        if touched and not transient and not dry_run:
             await pool.execute(MARK_CHECKED_SQL, tmdb_id, row["media_type"])
 
         if position % 100 == 0:

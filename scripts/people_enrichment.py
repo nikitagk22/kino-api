@@ -50,6 +50,7 @@ LIMIT = env_limit("PEOPLE_LIMIT", 200000)
 CONCURRENCY = max(1, int(os.environ["PEOPLE_CONCURRENCY"]))
 RPS = max(0.5, float(os.environ["PEOPLE_RPS"]))
 RECHECK_DAYS = max(1, int(os.environ["PEOPLE_RECHECK_DAYS"]))
+ERROR_RECHECK_DAYS = max(1, int(os.environ.get("PEOPLE_ERROR_RECHECK_DAYS", "1")))
 RUN_AT = os.environ["PEOPLE_RUN_AT"]
 TIMEZONE = os.environ["PEOPLE_TIMEZONE"]
 MAX_RUNTIME_MINUTES = max(10, int(os.environ["PEOPLE_MAX_RUNTIME_MINUTES"]))
@@ -71,7 +72,10 @@ SELECT c.id, c.name_ru, c.name_en, c.birth_date, c.imdb_id,
 FROM cast_crew c
 LEFT JOIN credit_counts cc ON cc.person_id = c.id
 WHERE c.tmdb_person_checked_at IS NULL
-   OR c.tmdb_person_checked_at < NOW() - ($2::int * INTERVAL '1 day')
+   OR c.tmdb_person_checked_at < NOW() - CASE
+        WHEN c.tmdb_person_status = 'error' THEN ($3::int * INTERVAL '1 day')
+        ELSE ($2::int * INTERVAL '1 day')
+      END
 ORDER BY (c.tmdb_person_checked_at IS NOT NULL),
          COALESCE(cc.credit_count, 0) DESC,
          c.id
@@ -344,7 +348,9 @@ async def run_batch(limit: int, dry_run: bool) -> int:
             await mark_stale_running_failed(pool, JOB_NAME)
             await record_job_run(pool, "running")
         async with pool.acquire() as connection:
-            rows = await connection.fetch(QUEUE_SQL, limit, RECHECK_DAYS)
+            rows = await connection.fetch(
+                QUEUE_SQL, limit, RECHECK_DAYS, ERROR_RECHECK_DAYS,
+            )
         logger.info(
             "People enrichment: %s queued (limit %s, rps %s, concurrency %s, dry_run=%s)",
             len(rows), limit, RPS, CONCURRENCY, dry_run,

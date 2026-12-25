@@ -112,9 +112,13 @@ WHERE i.id > 0
           WHEN i.metadata_status = 'not_found' THEN ($3::int * INTERVAL '1 day')
           ELSE ($4::int * INTERVAL '1 day')
       END
-      OR NOT EXISTS (
-        SELECT 1 FROM title_tmdb_links l
-        WHERE l.item_id = i.id AND l.media_type = i.media_type
+      OR (
+        i.metadata_status IS DISTINCT FROM 'not_found'
+        AND i.metadata_status IS DISTINCT FROM 'error'
+        AND NOT EXISTS (
+          SELECT 1 FROM title_tmdb_links l
+          WHERE l.item_id = i.id AND l.media_type = i.media_type
+        )
       )
   )
 ORDER BY

@@ -388,6 +388,17 @@ class RunTests(unittest.TestCase):
         self.assertEqual(stats["seasons"], 0)
         self.assertEqual(stats["episodes"], 0)
         self.assertEqual(pool.connection.calls, [])
+        self.assertTrue(any("kp_seasons_checked_at = NOW()" in call[0] for call in pool.fetch_calls))
+
+    def test_transient_errors_do_not_mark_the_show_checked(self):
+        for status in (429, 500):
+            pool = FakePool(rows=[{"id": 100, "media_type": "tv", "kp_id": 123}])
+            session = FakeSession([(status, None)])
+            stats = asyncio.run(
+                seasons_sync.run(run_args(limit=1), pool, session, key="test-key")
+            )
+            self.assertFalse(any("kp_seasons_checked_at = NOW()" in call[0] for call in pool.fetch_calls))
+            self.assertEqual(stats["seasons"], 0)
 
     def test_dry_run_run_writes_nothing(self):
         pool = FakePool(rows=[{"id": 100, "media_type": "tv", "kp_id": 123}])

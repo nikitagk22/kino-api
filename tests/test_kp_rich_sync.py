@@ -300,6 +300,36 @@ class SchedulingTests(unittest.TestCase):
         changed = {**row, "kp_id": 2, "rich_kp_id": 1}
         self.assertEqual(rich.due_families(changed, now=now), list(rich.FAMILIES))
 
+    def test_empty_and_recent_releases_get_short_rechecks(self):
+        now = datetime.now(timezone.utc)
+        recent = {
+            "media_type": "movie",
+            "kp_details_checked_at": now,
+            "facts_checked_at": now,
+            "awards_checked_at": now,
+            "box_office_checked_at": now - timedelta(days=8),
+            "box_office_empty": False,
+            "distributions_checked_at": now - timedelta(days=8),
+            "distributions_empty": False,
+            "relations_checked_at": now,
+            "videos_checked_at": now,
+            "staff_checked_at": now,
+            "release_date": (now.date() - timedelta(days=30)).isoformat(),
+        }
+        self.assertEqual(rich.due_families(recent, now=now), ["box_office", "distributions"])
+        old = {**recent, "release_date": "2001-01-01"}
+        self.assertEqual(rich.due_families(old, now=now), [])
+
+        empty = {
+            **recent,
+            "release_date": "2001-01-01",
+            "box_office_checked_at": now - timedelta(days=15),
+            "box_office_empty": True,
+            "distributions_checked_at": now - timedelta(days=15),
+            "distributions_empty": True,
+        }
+        self.assertEqual(rich.due_families(empty, now=now), ["box_office", "distributions"])
+
     def test_sql_guards(self):
         targets = " ".join(rich.TARGETS_SQL.split())
         self.assertIn("kp_id < 15000000", targets)
@@ -309,6 +339,11 @@ class SchedulingTests(unittest.TestCase):
         self.assertIn("r.kp_id IS DISTINCT FROM i.kp_id", targets)
         self.assertIn("ORDER BY (i.id < 0) DESC, i.popularity DESC NULLS LAST", targets)
         self.assertIn("i.media_type = 'movie'", targets)
+        self.assertIn("$12::int", targets)
+        self.assertIn("$13::int", targets)
+        self.assertIn("$14::int", targets)
+        self.assertIn("jsonb_array_length(r.box_office)", targets)
+        self.assertIn("jsonb_array_length(r.distributions)", targets)
         upsert = " ".join(rich.UPSERT_RICH_SQL.split())
         self.assertIn("ON CONFLICT (item_id, media_type)", upsert)
         for family in ("facts", "awards", "box_office", "distributions", "relations", "videos", "staff"):

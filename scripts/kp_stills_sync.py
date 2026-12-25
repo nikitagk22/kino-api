@@ -89,6 +89,12 @@ SET kp_stills = $2::jsonb,
 WHERE id = $1 AND media_type = $3
 """
 
+MARK_CHECKED_SQL = """
+UPDATE titles
+SET kp_stills_checked_at = NOW()
+WHERE id = $1 AND media_type = $2
+"""
+
 
 class RateLimiter:
     def __init__(self, rps: float) -> None:
@@ -232,11 +238,14 @@ async def run(args: argparse.Namespace, pool: asyncpg.Pool, session: aiohttp.Cli
             print("kp: budget exhausted; stopping", flush=True)
             break
         counts["checked"] += 1
-        if status == 400:
-            counts["http_400"] += 1
-            continue
-        if status == 404:
-            counts["http_404"] += 1
+        if status in (400, 404):
+            counts[f"http_{status}"] += 1
+            if not args.dry_run:
+                try:
+                    await pool.execute(MARK_CHECKED_SQL, row["id"], row["media_type"])
+                except Exception as error:  # noqa: BLE001
+                    counts["errors"] += 1
+                    print(f"{row['id']}/{row['media_type']}: {error!r}", flush=True)
             continue
         if status != 200:
             counts["http_error"] += 1
