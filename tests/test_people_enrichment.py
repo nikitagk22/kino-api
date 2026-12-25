@@ -71,6 +71,8 @@ class PersonParseTests(unittest.TestCase):
         sql = " ".join(people.QUEUE_SQL.split())
         self.assertIn("tmdb_person_checked_at IS NULL", sql)
         self.assertIn("tmdb_person_checked_at < NOW()", sql)
+        self.assertIn("tmdb_person_status = 'error'", sql)
+        self.assertIn("$3::int * INTERVAL '1 day'", sql)
         self.assertIn("ORDER BY (c.tmdb_person_checked_at IS NOT NULL)", sql)
 
     def test_next_run_at_uses_the_configured_timezone(self):

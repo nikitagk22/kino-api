@@ -75,6 +75,10 @@ STAFF_LIMIT = max(1, int(os.environ["KP_RICH_STAFF_LIMIT"]))
 ACTOR_LIMIT = max(1, int(os.environ["KP_RICH_ACTOR_LIMIT"]))
 VIDEO_LIMIT = max(1, int(os.environ["KP_RICH_VIDEO_LIMIT"]))
 RELATION_LIMIT = max(1, int(os.environ["KP_RICH_RELATION_LIMIT"]))
+EMPTY_RECHECK_DAYS = max(1, int(os.environ.get("KP_RICH_EMPTY_RECHECK_DAYS", "14")))
+RECENT_RECHECK_DAYS = max(1, int(os.environ.get("KP_RICH_RECENT_RECHECK_DAYS", "7")))
+RECENT_RELEASE_WINDOW_DAYS = max(0, int(os.environ.get("KP_RICH_RECENT_WINDOW_DAYS", "365")))
+SHORT_RECHECK_FAMILIES = frozenset({"box_office", "distributions"})
 RUN_AT = os.environ["KP_RICH_RUN_AT"]
 TIMEZONE = os.environ["KP_RICH_TIMEZONE"]
 KP_ID_15M = 15_000_000
@@ -112,11 +116,14 @@ MPAA_RATINGS = {
 
 TARGETS_SQL = """
 SELECT i.id, i.media_type, i.kp_id, i.title_ru, i.popularity,
+       i.release_date,
        i.kp_details_checked_at,
        r.kp_id AS rich_kp_id,
        r.facts_checked_at, r.awards_checked_at, r.box_office_checked_at,
        r.distributions_checked_at, r.relations_checked_at,
-       r.videos_checked_at, r.staff_checked_at
+       r.videos_checked_at, r.staff_checked_at,
+       COALESCE(jsonb_array_length(r.box_office), 0) = 0 AS box_office_empty,
+       COALESCE(jsonb_array_length(r.distributions), 0) = 0 AS distributions_empty
 FROM titles i
 LEFT JOIN title_kp_rich r
   ON r.item_id = i.id AND r.media_type = i.media_type
@@ -136,11 +143,37 @@ WHERE i.tmdb_status IN ('done', 'ignored')
     OR r.awards_checked_at < NOW() - make_interval(days => $5::int)
     OR (
       i.media_type = 'movie'
-      AND (r.box_office_checked_at IS NULL
-           OR r.box_office_checked_at < NOW() - make_interval(days => $6::int))
+      AND (
+        r.box_office_checked_at IS NULL
+        OR r.box_office_checked_at < NOW() - make_interval(days => $6::int)
+        OR (
+          COALESCE(jsonb_array_length(r.box_office), 0) = 0
+          AND r.box_office_checked_at < NOW() - make_interval(days => $13::int)
+        )
+        OR (
+          r.box_office_checked_at < NOW() - make_interval(days => $12::int)
+          AND CASE
+            WHEN i.release_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+              THEN i.release_date::date BETWEEN CURRENT_DATE - $14::int AND CURRENT_DATE + $14::int
+            ELSE FALSE
+          END
+        )
+      )
     )
     OR r.distributions_checked_at IS NULL
     OR r.distributions_checked_at < NOW() - make_interval(days => $7::int)
+    OR (
+      COALESCE(jsonb_array_length(r.distributions), 0) = 0
+      AND r.distributions_checked_at < NOW() - make_interval(days => $13::int)
+    )
+    OR (
+      r.distributions_checked_at < NOW() - make_interval(days => $12::int)
+      AND CASE
+        WHEN i.release_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+          THEN i.release_date::date BETWEEN CURRENT_DATE - $14::int AND CURRENT_DATE + $14::int
+        ELSE FALSE
+      END
+    )
     OR r.relations_checked_at IS NULL
     OR r.relations_checked_at < NOW() - make_interval(days => $8::int)
     OR r.videos_checked_at IS NULL
@@ -864,6 +897,34 @@ def family_timestamp(row: Dict[str, Any], family: str) -> Optional[datetime]:
     return value if isinstance(value, datetime) else None
 
 
+def is_recent_release(row: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    if RECENT_RELEASE_WINDOW_DAYS <= 0:
+        return False
+    raw = row.get("release_date")
+    if not isinstance(raw, str):
+        return False
+    text = raw.strip()[:10]
+    if len(text) != 10:
+        return False
+    try:
+        release = date.fromisoformat(text)
+    except ValueError:
+        return False
+    today = (now or datetime.now(timezone.utc)).date()
+    delta = timedelta(days=RECENT_RELEASE_WINDOW_DAYS)
+    return today - delta <= release <= today + delta
+
+
+def family_recheck_days(row: Dict[str, Any], family: str, now: datetime) -> int:
+    days = RECHECK_DAYS[family]
+    if family in SHORT_RECHECK_FAMILIES:
+        if is_recent_release(row, now):
+            days = min(days, RECENT_RECHECK_DAYS)
+        if row.get(f"{family}_empty"):
+            days = min(days, EMPTY_RECHECK_DAYS)
+    return days
+
+
 def due_families(
     row: Dict[str, Any],
     *,
@@ -882,7 +943,8 @@ def due_families(
         if only is not None and family not in only:
             continue
         checked_at = family_timestamp(row, family)
-        if force or kp_changed or checked_at is None or checked_at < now - timedelta(days=RECHECK_DAYS[family]):
+        days = family_recheck_days(row, family, now)
+        if force or kp_changed or checked_at is None or checked_at < now - timedelta(days=days):
             due.append(family)
     return due
 
@@ -971,6 +1033,9 @@ async def run(
         RECHECK_DAYS["videos"],
         RECHECK_DAYS["staff"],
         bool(args.force),
+        RECENT_RECHECK_DAYS,
+        EMPTY_RECHECK_DAYS,
+        RECENT_RELEASE_WINDOW_DAYS,
     )
     print(f"rows: {len(rows)} (limit={args.limit}, dry_run={args.dry_run})", flush=True)
     counts: Dict[str, int] = {

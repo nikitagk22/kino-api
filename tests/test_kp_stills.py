@@ -246,6 +246,42 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(counts["http_400"], 1)
         self.assertEqual(pool.execute_calls, [])
 
+    async def test_missing_stills_are_marked_checked_without_clearing_values(self):
+        for status in (400, 404):
+            pool = FakePool(rows=[{"id": 603, "media_type": "movie", "kp_id": 301, "title_ru": "Матрица", "popularity": 10}])
+
+            async def fake_fetch(session, pool, kp_id, key, status=status):
+                return status, []
+
+            original = stills.fetch_stills
+            stills.fetch_stills = fake_fetch
+            try:
+                counts = await stills.run(run_args(ids=[603], limit=1), pool, FakeSession([]), "key")
+            finally:
+                stills.fetch_stills = original
+            self.assertEqual(counts[f"http_{status}"], 1)
+            self.assertEqual(len(pool.execute_calls), 1)
+            sql, args = pool.execute_calls[0]
+            self.assertIn("kp_stills_checked_at = NOW()", sql)
+            self.assertNotIn("kp_stills = $2::jsonb", sql)
+            self.assertEqual(args, (603, "movie"))
+
+    async def test_transient_stills_errors_stay_in_the_queue(self):
+        for status in (429, 500):
+            pool = FakePool(rows=[{"id": 603, "media_type": "movie", "kp_id": 301, "title_ru": "Матрица", "popularity": 10}])
+
+            async def fake_fetch(session, pool, kp_id, key, status=status):
+                return status, []
+
+            original = stills.fetch_stills
+            stills.fetch_stills = fake_fetch
+            try:
+                counts = await stills.run(run_args(ids=[603], limit=1), pool, FakeSession([]), "key")
+            finally:
+                stills.fetch_stills = original
+            self.assertEqual(counts["http_error"], 1)
+            self.assertEqual(pool.execute_calls, [])
+
     async def test_empty_stills_still_clear_the_array(self):
         pool = FakePool(rows=[{"id": 603, "media_type": "movie", "kp_id": 301, "title_ru": "Матрица", "popularity": 10}])
 
