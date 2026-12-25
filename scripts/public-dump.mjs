@@ -296,7 +296,13 @@ function allowedInternalObject(line, allowedFunctions, allowedTriggers) {
   return false;
 }
 
-/** Report allowlisted objects that did not survive the TOC filter. */
+/**
+ * Report allowlisted runtime objects that did not survive the TOC filter.
+ *
+ * CHECK constraints are intentionally verified later against the generated
+ * SQL: pg_dump 17+ folds them into CREATE TABLE, so they have no standalone
+ * CHECK CONSTRAINT entries in pg_restore --list output.
+ */
 export function missingPublicObjects(toc, allowedObjects = {}) {
   const text = String(toc);
   const missing = [];
@@ -308,11 +314,6 @@ export function missingPublicObjects(toc, allowedObjects = {}) {
   for (const name of allowedObjects.triggers ?? []) {
     if (!new RegExp(`\\bTRIGGER\\s+public\\s+\\S+\\s+${name}(?:\\s|$)`).test(text)) {
       missing.push(`trigger ${name}`);
-    }
-  }
-  for (const name of allowedObjects.constraints ?? []) {
-    if (!new RegExp(`\\bCHECK CONSTRAINT\\s+public\\s+(?:\\S+\\s+)?${name}(?:\\s|$)`).test(text)) {
-      missing.push(`constraint ${name}`);
     }
   }
   return missing;

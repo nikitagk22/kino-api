@@ -173,19 +173,24 @@ describe("public dump TOC filter", () => {
     expect(filtered).not.toContain("trg_unknown");
   });
 
-  it("fails closed when required objects are absent", () => {
+  it("fails closed when required runtime objects are absent", () => {
     expect(() => verifyPublicTocObjects("", PUBLIC_TOC_OBJECTS)).toThrow(/missing required objects/);
     const filtered = filterToc(toc);
     const missing = missingPublicObjects(filtered, PUBLIC_TOC_OBJECTS);
     expect(missing).toContain("function refresh_recommendation_features");
     expect(missing).toContain("function acquire_provider_token");
     expect(missing).toContain("trigger trg_normalize_imdb_rating");
-    const withoutConstraint = filterToc(
-      toc.replace(/^.*chk_imdb_id_format.*$/m, ""),
+  });
+
+  it("accepts pg_dump 17 TOC where CHECK constraints are inline in CREATE TABLE", () => {
+    const withoutConstraintEntries = completeToc()
+      .split("\n")
+      .filter((line) => !line.includes("CHECK CONSTRAINT"))
+      .join("\n");
+    expect(() => verifyPublicTocObjects(
+      filterToc(withoutConstraintEntries, PUBLIC_TOC_OBJECTS),
       PUBLIC_TOC_OBJECTS,
-    );
-    expect(missingPublicObjects(withoutConstraint, PUBLIC_TOC_OBJECTS))
-      .toContain("constraint chk_imdb_id_format");
+    )).not.toThrow();
   });
 
   it("fails when quota or catalog-sync functions are removed from a dump", () => {
@@ -195,9 +200,6 @@ describe("public dump TOC filter", () => {
     const withoutCapture = completeToc().replace(/^.*capture_catalog_sync_change.*$/m, "");
     expect(() => verifyPublicTocObjects(withoutCapture, PUBLIC_TOC_OBJECTS))
       .toThrow(/capture_catalog_sync_change/);
-    const withoutConstraint = completeToc().replace(/^.*chk_imdb_id_format.*$/m, "");
-    expect(() => verifyPublicTocObjects(withoutConstraint, PUBLIC_TOC_OBJECTS))
-      .toThrow(/chk_imdb_id_format/);
   });
 });
 
@@ -268,6 +270,40 @@ describe("public dump SQL guard", () => {
       await writeFile(missingConstraint, lines.filter((line) => !line.includes("chk_imdb_id_format")).join("\n"));
       await expect(
         verifyPublicSql(missingConstraint, ["titles"], ["titles"], PUBLIC_TOC_OBJECTS),
+      ).rejects.toThrow(/chk_imdb_id_format/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts inline CHECK constraints from pg_dump 17 and rejects missing ones", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "public-dump-test-"));
+    try {
+      const lines = [
+        "CREATE TABLE public.titles (",
+        "  id integer,",
+        ...PUBLIC_CHECK_CONSTRAINT_NAMES.map(
+          (name) => `  CONSTRAINT ${name} CHECK (id > 0),`,
+        ),
+        "  PRIMARY KEY (id)",
+        ");",
+        ...PUBLIC_FUNCTION_NAMES.map(
+          (name) => `CREATE FUNCTION public.${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;`,
+        ),
+        ...PUBLIC_TRIGGER_NAMES.map(
+          (name) => `CREATE TRIGGER ${name} AFTER INSERT ON public.titles FOR EACH ROW EXECUTE FUNCTION public.${PUBLIC_FUNCTION_NAMES[0]}();`,
+        ),
+      ];
+      const inlineSql = join(dir, "inline.sql");
+      await writeFile(inlineSql, lines.join("\n"));
+      await expect(
+        verifyPublicSql(inlineSql, ["titles"], ["titles"], PUBLIC_TOC_OBJECTS),
+      ).resolves.toBeUndefined();
+
+      const missingInline = join(dir, "inline-missing.sql");
+      await writeFile(missingInline, lines.filter((line) => !line.includes("chk_imdb_id_format")).join("\n"));
+      await expect(
+        verifyPublicSql(missingInline, ["titles"], ["titles"], PUBLIC_TOC_OBJECTS),
       ).rejects.toThrow(/chk_imdb_id_format/);
     } finally {
       await rm(dir, { recursive: true, force: true });
