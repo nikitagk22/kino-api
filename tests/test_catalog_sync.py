@@ -1178,6 +1178,59 @@ class ScratchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "scratch values"):
             asyncio.run(worker.validate_no_scratch_values(Conn()))
 
+class ApplyUpsertConflictTests(unittest.IsolatedAsyncioTestCase):
+    async def test_conflict_retry_accepts_excluded_frozenset(self) -> None:
+        class UniqueViolation(Exception):
+            sqlstate = "23505"
+
+        class Tx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class Conn:
+            def __init__(self):
+                self.calls = 0
+                self.sqls = []
+
+            def transaction(self):
+                return Tx()
+
+            async def execute(self, sql, payload=None):
+                self.calls += 1
+                self.sqls.append(sql)
+                if self.calls == 1:
+                    raise UniqueViolation("duplicate key")
+                return "UPDATE 1"
+
+        meta = {
+            "titles": meta_for(
+                [
+                    {"name": "id", "data_type": "integer", "identity": False, "generated": False},
+                    {"name": "media_type", "data_type": "text", "identity": False, "generated": False},
+                    {"name": "kp_id", "data_type": "integer", "identity": False, "generated": False},
+                    {"name": "rating_kp", "data_type": "real", "identity": False, "generated": False},
+                    {"name": "votes_kp", "data_type": "integer", "identity": False, "generated": False},
+                    {"name": "imdb_id", "data_type": "text", "identity": False, "generated": False},
+                    {"name": "rating_imdb", "data_type": "real", "identity": False, "generated": False},
+                    {"name": "votes_imdb", "data_type": "integer", "identity": False, "generated": False},
+                    {"name": "omdb_ratings", "data_type": "jsonb", "identity": False, "generated": False},
+                ],
+                ["id", "media_type"],
+            )
+        }
+        conn = Conn()
+        await worker.apply_upsert(
+            conn, meta, "titles",
+            [{"id": 1, "media_type": "movie", "kp_id": 42, "imdb_id": "tt0000042"}],
+            frozenset(), "source_wins",
+        )
+        self.assertEqual(conn.calls, 5)
+        self.assertTrue(any('"kp_id" = NULL' in sql for sql in conn.sqls))
+        self.assertTrue(any('"imdb_id" = NULL' in sql for sql in conn.sqls))
+
 class MixedOptionalBatchTests(unittest.TestCase):
     def test_mixed_optional_distinguishes_missing_key_from_explicit_null(self) -> None:
         meta = {
