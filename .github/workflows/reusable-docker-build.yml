@@ -51,7 +51,7 @@ jobs:
           PLATFORMS: ${{ inputs.platforms }}
         run: |
           set -euo pipefail
-          json='['
+          json='{"include":['
           sep=''
           IFS=',' read -ra items <<< "$PLATFORMS"
           for raw in "${items[@]}"; do
@@ -65,8 +65,8 @@ jobs:
             json+="${sep}{\"platform\":\"${platform}\",\"runner\":\"${runner}\",\"suffix\":\"${suffix}\"}"
             sep=','
           done
-          json+=']'
-          if [ "$json" = "[]" ]; then
+          json+=']}'
+          if [ "$json" = "{\"include\":[]}" ]; then
             echo "::error::No platforms requested" >&2
             exit 1
           fi
