@@ -237,7 +237,7 @@ jobs:
           set -euo pipefail
           args=()
           for file in /tmp/digests/*; do
-            digest="$(cat "$file")"
+            digest="$(basename "$file")"
             args+=("${REGISTRY}/${IMAGE}@sha256:${digest}")
           done
           if [ "${#args[@]}" -eq 0 ]; then
