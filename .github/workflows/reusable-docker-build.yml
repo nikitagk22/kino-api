@@ -22,7 +22,7 @@ on:
         type: string
         default: "https://example.com"
       platforms:
-        description: "Target platforms"
+        description: "Docker platforms (linux/amd64 and/or linux/arm64)"
         required: false
         type: string
         default: "linux/amd64,linux/arm64"
@@ -33,15 +33,53 @@ on:
         default: false
     outputs:
       tags:
-        value: ${{ jobs.build.outputs.tags }}
+        value: ${{ jobs.merge.outputs.tags }}
       digest:
-        value: ${{ jobs.build.outputs.digest }}
+        value: ${{ jobs.merge.outputs.digest }}
 
 jobs:
-  build:
-    name: Build and push
+  prepare:
+    name: Prepare build matrix
     if: github.repository_owner == 'nikitagk22'
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Build platform matrix
+        id: matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          json='['
+          sep=''
+          IFS=',' read -ra items <<< "$PLATFORMS"
+          for raw in "${items[@]}"; do
+            platform="$(echo "$raw" | xargs)"
+            [ -z "$platform" ] && continue
+            case "$platform" in
+              linux/amd64) runner="ubuntu-latest"; suffix="amd64" ;;
+              linux/arm64) runner="ubuntu-24.04-arm"; suffix="arm64" ;;
+              *) echo "::error::Unsupported platform: ${platform}" >&2; exit 1 ;;
+            esac
+            json+="${sep}{\"platform\":\"${platform}\",\"runner\":\"${runner}\",\"suffix\":\"${suffix}\"}"
+            sep=','
+          done
+          json+=']'
+          if [ "$json" = "[]" ]; then
+            echo "::error::No platforms requested" >&2
+            exit 1
+          fi
+          echo "matrix=${json}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: prepare
+    if: github.repository_owner == 'nikitagk22'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -50,9 +88,6 @@ jobs:
     env:
       REGISTRY: ghcr.io
       IMAGE: ${{ github.repository_owner }}/${{ inputs.image }}
-    outputs:
-      tags: ${{ steps.meta.outputs.tags }}
-      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -81,8 +116,95 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4.4.0
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.title=${{ inputs.image }}
+            org.opencontainers.image.description=Kino API catalog service
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.documentation=https://github.com/nikitagk22/kino-api/tree/main/docs
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ inputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          annotations: |
+            org.opencontainers.image.title=${{ inputs.image }}
+            org.opencontainers.image.description=Kino API catalog service
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.documentation=https://github.com/nikitagk22/kino-api/tree/main/docs
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ inputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Build image by digest
+        id: build
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          build-args: |
+            PUBLIC_BASE_URL=${{ inputs.public_base_url }}
+          cache-from: type=gha,scope=${{ inputs.image }}-${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.image }}-${{ matrix.suffix }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          if [ -z "$digest" ]; then
+            echo "::error::No image digest returned for ${{ matrix.platform }}" >&2
+            exit 1
+          fi
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ inputs.version }}-${{ matrix.suffix }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge multi-arch manifest
+    needs: [prepare, build]
+    if: github.repository_owner == 'nikitagk22'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ghcr.io
+      IMAGE: ${{ github.repository_owner }}/${{ inputs.image }}
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+      digest: ${{ steps.create.outputs.digest }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-${{ inputs.version }}-*
+          merge-multiple: true
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v4.4.1
@@ -108,44 +230,33 @@ jobs:
             type=raw,value=${{ inputs.version }}
             type=raw,value=v${{ inputs.version }}
             type=raw,value=latest,enable=${{ inputs.tag_latest }}
-          labels: |
-            org.opencontainers.image.title=${{ inputs.image }}
-            org.opencontainers.image.description=Kino API catalog service
-            org.opencontainers.image.licenses=AGPL-3.0-only
-            org.opencontainers.image.documentation=https://github.com/nikitagk22/kino-api/tree/main/docs
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ inputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          annotations: |
-            org.opencontainers.image.title=${{ inputs.image }}
-            org.opencontainers.image.description=Kino API catalog service
-            org.opencontainers.image.licenses=AGPL-3.0-only
-            org.opencontainers.image.documentation=https://github.com/nikitagk22/kino-api/tree/main/docs
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ inputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Build and push
-        id: build
-        uses: docker/build-push-action@v7.4.0
-        with:
-          context: .
-          file: ./Dockerfile
-          push: true
-          platforms: ${{ inputs.platforms }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          annotations: ${{ steps.meta.outputs.annotations }}
-          build-args: |
-            PUBLIC_BASE_URL=${{ inputs.public_base_url }}
-          cache-from: type=gha,scope=${{ inputs.image }}
-          cache-to: type=gha,mode=max,scope=${{ inputs.image }}
-          provenance: mode=max
-          sbom: true
+      - name: Create multi-arch manifest
+        id: create
+        run: |
+          set -euo pipefail
+          args=()
+          for file in /tmp/digests/*; do
+            digest="$(cat "$file")"
+            args+=("${REGISTRY}/${IMAGE}@sha256:${digest}")
+          done
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error::No platform digests found" >&2
+            exit 1
+          fi
+          tags="${{ steps.meta.outputs.tags }}"
+          tag_args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && tag_args+=(-t "$tag")
+          done <<< "$tags"
+          docker buildx imagetools create "${tag_args[@]}" "${args[@]}"
+          first_tag="$(echo "$tags" | head -n1)"
+          manifest_digest="$(docker buildx imagetools inspect "$first_tag" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "digest=${manifest_digest}" >> "$GITHUB_OUTPUT"
 
       - name: Summary
         run: |
           echo "Image: ${{ env.REGISTRY }}/${{ env.IMAGE }}" >> "$GITHUB_STEP_SUMMARY"
           echo "Tags: ${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "Digest: ${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Digest: ${{ steps.create.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
           echo "Note: the application applies bundled database migrations at startup." >> "$GITHUB_STEP_SUMMARY"
