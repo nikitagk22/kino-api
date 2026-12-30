@@ -67,13 +67,13 @@ DEFAULT_TABLES: tuple[str, ...] = (
 # A target may lag behind local migrations that do not affect synced data.
 # Everything else can change synced-table behaviour (trigger, unique index,
 # default, NOT NULL) and must be applied before importing catalog changes.
-DATA_UNRELATED_MIGRATIONS = frozenset({"124", "127"})
+DATA_UNRELATED_MIGRATIONS = frozenset({"124", "127", "132", "133"})
 
 # Additive columns and their migration are omitted from the legacy manifest
 # schema.  Targets that have not applied the migration keep validating and
 # importing the old table shape; newer targets accept payloads both with and
 # without the optional keys and never null out local values from old files.
-OPTIONAL_MIGRATIONS = frozenset({"128", "129", "130", "131"})
+OPTIONAL_MIGRATIONS = frozenset({"128", "129", "130", "131", "132", "133"})
 OPTIONAL_SYNC_COLUMNS: dict[str, frozenset[str]] = {
     "titles": frozenset({
         "tmdb_collection",
@@ -93,6 +93,7 @@ OPTIONAL_SYNC_COLUMNS: dict[str, frozenset[str]] = {
 # operator supplies an explicit CATALOG_SYNC_TABLES list.
 TECHNICAL_SYNC_TABLES = frozenset({
     "users", "user_api_keys", "user_sessions", "telegram_login_challenges",
+    "telegram_oidc_states",
     "auth_rate_limits", "api_key_rate_limits", "ip_rate_limits",
     "api_response_cache", "api_metrics_hourly", "provider_usage",
     "provider_usage_media", "provider_request_budget", "provider_token_buckets",

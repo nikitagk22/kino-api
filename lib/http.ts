@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { query } from "./db";
-import { hashToken } from "./auth";
+import { hashToken, isDatabaseApiKey } from "./auth";
 import { isPlaceholderSecret } from "./secret-validation";
 
 export type ApiErrorCode =
@@ -67,11 +67,11 @@ export async function authorize(request: NextRequest) {
   if (isMasterApiKey(request)) return true;
   const candidate = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") || request.headers.get("x-api-key");
   if (!candidate) return false;
-  if (!candidate.startsWith("kino_live_")) return false;
+  if (!isDatabaseApiKey(candidate)) return false;
   const result = await query<{ id: number }>(
     `WITH candidate AS MATERIALIZED (
        SELECT k.id,k.last_used_at FROM user_api_keys k JOIN users u ON k.user_id=u.id
-       WHERE k.key_hash=$1 AND k.revoked_at IS NULL AND u.telegram_id IS NOT NULL
+       WHERE k.key_hash=$1 AND k.revoked_at IS NULL AND (u.telegram_id IS NOT NULL OR u.is_service)
      ), touched AS (
        UPDATE user_api_keys k SET last_used_at=NOW() FROM candidate c
        WHERE k.id=c.id AND (c.last_used_at IS NULL OR c.last_used_at < NOW()-INTERVAL '5 minutes')

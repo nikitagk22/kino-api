@@ -299,6 +299,7 @@ export async function resetOmdbRateLimited(client) {
 export const CLEANUP_STATEMENTS = Object.freeze([
   "DELETE FROM user_sessions WHERE expires_at < NOW()",
   "DELETE FROM telegram_login_challenges WHERE expires_at < NOW() - INTERVAL '1 day' OR used_at < NOW() - INTERVAL '1 day'",
+  "DELETE FROM telegram_oidc_states WHERE expires_at < NOW() - INTERVAL '1 day' OR used_at < NOW() - INTERVAL '1 day'",
   "DELETE FROM auth_rate_limits WHERE window_started_at < NOW() - INTERVAL '1 day'",
   "DELETE FROM api_key_rate_limits WHERE updated_at < NOW() - INTERVAL '1 day'",
   "DELETE FROM ip_rate_limits WHERE last_seen_at < NOW() - INTERVAL '30 days' AND (banned_until IS NULL OR banned_until < NOW())",

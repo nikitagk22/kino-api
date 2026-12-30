@@ -1,4 +1,5 @@
 import { isPlaceholderSecret, isPlaceholderUrl } from "./secret-validation";
+import { isTelegramAuthEnabled } from "./telegram-oidc";
 
 export interface RuntimeConfigCheck {
   valid: boolean;
@@ -25,9 +26,12 @@ export function checkRuntimeConfig(env: ConfigEnv = process.env): RuntimeConfigC
         issues.push("PUBLIC_BASE_URL is invalid");
       }
     }
-    const botUsername = env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, "") ?? "";
-    if (!botUsername) issues.push("TELEGRAM_BOT_USERNAME is missing");
-    else if (isPlaceholderSecret(botUsername)) issues.push("TELEGRAM_BOT_USERNAME is a placeholder");
+    if (isTelegramAuthEnabled(env)) {
+      if (!env.TELEGRAM_OIDC_CLIENT_ID?.trim()) issues.push("TELEGRAM_OIDC_CLIENT_ID is missing");
+      else if (isPlaceholderSecret(env.TELEGRAM_OIDC_CLIENT_ID)) issues.push("TELEGRAM_OIDC_CLIENT_ID is a placeholder");
+      if (!env.TELEGRAM_OIDC_CLIENT_SECRET?.trim()) issues.push("TELEGRAM_OIDC_CLIENT_SECRET is missing");
+      else if (isPlaceholderSecret(env.TELEGRAM_OIDC_CLIENT_SECRET)) issues.push("TELEGRAM_OIDC_CLIENT_SECRET is a placeholder");
+    }
     if (env.LAZY_CACHE_ENABLED !== "false") {
       if (!env.KP_API_KEY) issues.push("KP_API_KEY is missing while lazy cache is enabled");
       if (!env.INTRODB_API_KEYS) issues.push("INTRODB_API_KEYS is missing while lazy cache is enabled");

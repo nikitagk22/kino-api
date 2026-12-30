@@ -79,7 +79,7 @@ version: 1
 app:
   public_url: "${PUBLIC_URL}"
 telegram:
-  bot_token: "${MISSING_TOKEN}"
+  oidc_client_secret: "${MISSING_TOKEN}"
   admin_usernames: "${MISSING_USER:-fallback-user}"
   admin_telegram_ids:
     - "1"
@@ -93,7 +93,7 @@ env:
             assert config is not None
             applied = config.service_env()
             self.assertEqual(applied["PUBLIC_BASE_URL"], "https://env.example")
-            self.assertEqual(applied["TELEGRAM_BOT_TOKEN"], "")
+            self.assertEqual(applied["TELEGRAM_OIDC_CLIENT_SECRET"], "")
             self.assertEqual(applied["ADMIN_USERNAMES"], "fallback-user")
             self.assertEqual(applied["ADMIN_TELEGRAM_IDS"], "1,2")
             self.assertEqual(applied["CUSTOM_SETTING"], "42")
@@ -325,7 +325,7 @@ version: 1
 app:
   public_url: https://one.example
 telegram:
-  bot_token: token-one
+  oidc_client_secret: token-one
 providers:
   tmdb:
     api_key: tmdb-one

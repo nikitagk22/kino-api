@@ -106,6 +106,7 @@ describe("public dump table selection", () => {
     ]);
     expect(() => parsePublicTables("titles,users")).toThrow(/technical or sensitive/);
     expect(() => parsePublicTables("titles,user_api_keys")).toThrow(/technical or sensitive/);
+    expect(() => parsePublicTables("titles,telegram_oidc_states")).toThrow(/technical or sensitive/);
     expect(() => parsePublicTables("titles,provider_token_buckets")).toThrow(/technical or sensitive/);
     expect(() => parsePublicTables("titles,stg_imdb_ratings")).toThrow(/technical or sensitive/);
     expect(() => parsePublicTables("titles;drop table users")).toThrow(/invalid/);

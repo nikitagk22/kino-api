@@ -12,7 +12,7 @@ sudo chgrp "${WORKER_GID:-1000}" config/kino.yml
 `config/kino.yml` не коммитится и исключён из Docker-контекста. В Git
 попадает только `kino.example.yml`.
 
-Файл читают API, Python-воркеры, telegram-bot, maintenance и public-dump.
+Файл читают API, Python-воркеры, maintenance и public-dump.
 Значения из YAML имеют приоритет над `.env`; если ключа в YAML нет,
 используется переменная окружения, затем `config/defaults.env`. Поэтому
 `.env` можно оставить для постепенной миграции и для `POSTGRES_*` при
@@ -31,5 +31,7 @@ python3 scripts/kino_config.py --check
 ```
 
 Подробности и матрица «что требует пересоздания» — в
-[docs/configuration.md](../docs/configuration.md) и
-[docs/operations.md](../docs/operations.md).
+[docs/configuration.md](../docs/configuration.md),
+[docs/operations.md](../docs/operations.md) и
+[docs/telegram-auth.md](../docs/telegram-auth.md) (настройка входа через Telegram
+и режима со статическим API-ключом).

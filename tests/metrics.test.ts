@@ -31,6 +31,7 @@ describe("metrics key prefix extraction", () => {
   it("extracts kino_live prefix", () => {
     expect(extractKeyPrefix("kino_live_Xr2y6Wlq_AbCdEf1234567890")).toBe("kino_live_Xr2y6Wlq");
     expect(extractKeyPrefix("kino_live_E4E0qH3N1OsU_yEa35n3sAyX")).toBe("kino_live_E4E0qH3N");
+    expect(extractKeyPrefix("KinoAPIabcdefghijklmnopqrstuvwxyz")).toBe("KinoAPIabcdefghijk");
   });
 
   it("falls back to system or anonymous", () => {

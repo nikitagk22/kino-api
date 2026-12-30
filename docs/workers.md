@@ -1,6 +1,6 @@
 # Воркеры
 
-Все Python-воркеры и их общие модули находятся в `scripts/`; Telegram-бот — в `telegram_bot/`. Воркеры запускаются как `python scripts/<name>.py`, поэтому импорты общих модулей работают по имени файла.
+Все Python-воркеры и их общие модули находятся в `scripts/`. Воркеры запускаются как `python scripts/<name>.py`, поэтому импорты общих модулей работают по имени файла. Вход через Telegram выполняет `app` по OpenID Connect и отдельный процесс-бот не требуется.
 
 ## Управление через config/kino.yml
 
@@ -364,7 +364,7 @@ docker compose --profile updater logs -f kp-audit-worker
 docker compose --profile maintenance logs -f maintenance
 ```
 
-В примере Compose блоки `logging` с `max-size` и `max-file` заданы не для всех сервисов. У `db`, `telegram-bot`, `updater`, `maintenance` и `introdb-worker` их нет. Проверьте `docker-compose.yml` и добавьте ограничения или внешний logging driver.
+В примере Compose блоки `logging` с `max-size` и `max-file` заданы не для всех сервисов. У `db`, `updater`, `maintenance` и `introdb-worker` их нет. Проверьте `docker-compose.yml` и добавьте ограничения или внешний logging driver.
 
 ## Ограничения
 

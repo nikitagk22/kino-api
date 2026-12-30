@@ -20,7 +20,7 @@ docker compose config >/dev/null
 | `password authentication failed` | Пароль не совпадает | Проверьте `DB_PASSWORD` и том базы |
 | `relation "..." does not exist` | Дамп не восстановлен | Восстановите полный дамп |
 | `port is already allocated` | Порт занят | Измените `NGINX_HTTP_PORT` или `DB_PORT` |
-| `Runtime configuration is invalid: ... placeholder` | В `.env` остались значения `replace-with-*` / `change-me` | Сгенерируйте реальные `API_KEYS`, `SYNC_API_KEY`, `CATALOG_SYNC_EXPORT_KEY` и `CATALOG_SYNC_SOURCE_KEY` |
+| `Runtime configuration is invalid: ... placeholder` | В `.env` остались значения `replace-with-*` / `change-me` или не заполнены OIDC-переменные при `TELEGRAM_AUTH_ENABLED=true` | Сгенерируйте `API_KEYS` (`npm run key:generate`), заполните OIDC-переменные или включите `TELEGRAM_AUTH_ENABLED=false`; проверьте остальные обязательные секреты |
 
 После изменения `.env` перезапустите сервисы:
 
@@ -68,8 +68,9 @@ docker system df
 
 - заголовок `Authorization: Bearer <key>` или `X-API-Key: <key>`;
 - ключ не содержит пробелов и переносов строк;
-- пользовательский ключ не отозван;
-- мастер-ключ входит в `API_KEYS`;
+- пользовательский ключ (`kino_live_...`) или CLI-ключ (`KinoAPI...`) не отозван и существует в `user_api_keys`;
+- мастер-ключ/статический ключ входит в `API_KEYS` или сгенерирован с помощью `npm run key:generate`;
+- при `TELEGRAM_AUTH_ENABLED=false` используется статический ключ из `API_KEYS`;
 - `DISABLE_API_AUTH=false` в production.
 
 ```bash
@@ -187,19 +188,24 @@ PUBLIC_BASE_URL=https://example.com
 
 ## Telegram-вход не работает
 
-Проверьте:
+Вход использует Telegram OpenID Connect (`https://oauth.telegram.org`), отдельный контейнер бота не нужен. Проверьте:
 
-- `TELEGRAM_BOT_TOKEN` действителен;
-- `TELEGRAM_BOT_USERNAME` совпадает с именем бота без `@`;
-- контейнер `telegram-bot` запущен;
-- бот не используется другим процессом;
-- время на сервере синхронизировано.
+- `TELEGRAM_AUTH_ENABLED=true` (если нужен вход через Telegram);
+- в `@BotFather` → Login Widget бот переключён кнопкой **Switch to OpenID Connect Login** (иначе не будет Client ID/Secret и Redirect URIs);
+- `TELEGRAM_OIDC_CLIENT_ID` и `TELEGRAM_OIDC_CLIENT_SECRET` заполнены реальными значениями из `@BotFather` → Login Widget;
+- в **Login Widget → Advanced** выбран `RS256` или `ES256` (не `EdDSA`/`ES256K`, иначе Telegram отклоняет scope `profile`);
+- `PUBLIC_BASE_URL` совпадает с origin сайта и использует HTTPS в production;
+- в `@BotFather` → Login Widget добавлены origin сайта в **Trusted Origins** и точный callback `https://<domain>/api/auth/telegram/callback` в **Redirect URIs**;
+- миграции `132_telegram_oidc.sql` и `133_service_api_keys.sql` применены (таблица `telegram_oidc_states` и колонка `users.is_service` существуют);
+- время на сервере синхронизировано (проверяются `iat`/`exp` ID token);
+- в логах `app` нет ошибок `Telegram OIDC start failed` / `Telegram OIDC callback failed`.
 
 ```bash
-docker compose logs --tail=200 telegram-bot
+docker compose logs --tail=200 app
+docker compose exec db psql -U "$DB_USER" -d "$DB_NAME" -c '\d telegram_oidc_states'
 ```
 
-Код действует ограниченное время. Если заявка истекла, начните вход заново. Бот работает через long polling; отдельный webhook не требуется.
+Если Telegram вернул `Bot domain invalid` или `redirect_uri` отклонён, проверьте Trusted Origins, Redirect URIs и точное совпадение схемы, домена, порта и пути callback. Если вход отменён или `state` истёк, начните заново с `/auth/login`. Локальный `localhost`/`127.0.0.1` официально не поддерживается новым Telegram OIDC — используйте HTTPS-туннель или режим `TELEGRAM_AUTH_ENABLED=false` со статическим ключом. Подробнее: [Авторизация Telegram](telegram-auth.md).
 
 ## Воркер не выполняется
 

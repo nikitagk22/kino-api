@@ -253,9 +253,9 @@ ENV_MAP: dict[str, str] = {
     "database.name": "DB_NAME",
     "database.pool_max": "DB_POOL_MAX",
     # telegram
-    "telegram.bot_token": "TELEGRAM_BOT_TOKEN",
-    "telegram.bot_username": "TELEGRAM_BOT_USERNAME",
-    "telegram.api_base": "TELEGRAM_API_BASE",
+    "telegram.auth_enabled": "TELEGRAM_AUTH_ENABLED",
+    "telegram.oidc_client_id": "TELEGRAM_OIDC_CLIENT_ID",
+    "telegram.oidc_client_secret": "TELEGRAM_OIDC_CLIENT_SECRET",
     "telegram.admin_telegram_ids": "ADMIN_TELEGRAM_IDS",
     "telegram.admin_usernames": "ADMIN_USERNAMES",
     # TMDB
@@ -410,7 +410,7 @@ class KinoConfig:
         for path, key in ENV_MAP.items():
             _put(env, key, _get(self.data, path))
 
-        # DATABASE_URL — основной формат для app и telegram-bot.
+        # DATABASE_URL — основной формат для app и воркеров.
         host = env.get("DB_HOST")
         name = env.get("DB_NAME")
         user = env.get("DB_USER")

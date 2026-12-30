@@ -68,6 +68,20 @@ npm run check
 
 `next build` читает `.env` и требует полный набор переменных, который используется в `lib/lazy-cache.ts` и других модулях. Если локальный `.env` сокращён, для проверки сборки можно временно использовать `.env.example`. Не коммитьте временный `.env`.
 
+Для локальной разработки без настройки Telegram и домена включите `TELEGRAM_AUTH_ENABLED=false` и сгенерируйте статический ключ:
+
+```bash
+npm run key:generate
+```
+
+Для проверки Telegram-авторизации используйте HTTPS-туннель с реальным доменом, добавьте его origin в Trusted Origins и `/api/auth/telegram/callback` в Redirect URIs в `@BotFather` → Login Widget и укажите этот домен в `PUBLIC_BASE_URL`. Подробности: [Авторизация Telegram](telegram-auth.md).
+
+Создать ключ с префиксом `KinoAPI` сразу в базе:
+
+```bash
+npm run key:create -- --name "Local dev" --limit 8
+```
+
 ## Docker
 
 ```bash
@@ -75,7 +89,6 @@ docker build -t kino-api:local .
 docker build -f Dockerfile.updater -t kino-api-workers:local .
 docker build -f Dockerfile.maintenance -t kino-api-maintenance:local .
 docker build -f Dockerfile.introdb-worker -t kino-api-introdb:local .
-docker build -f Dockerfile.telegram-bot -t kino-api-telegram:local .
 ```
 
 `Dockerfile.updater` и `Dockerfile.introdb-worker` по умолчанию запускают `scripts/worker_gate.py` (`daily-updater` и `introdb-worker`), поэтому учитывают `config/kino.yml` и расписание. В compose можно переопределить job через `entrypoint`. `Dockerfile` собирает приложение с временным `.env` из `.env.example`. В runtime нужен реальный `.env`.
@@ -99,7 +112,6 @@ docker build -f Dockerfile.telegram-bot -t kino-api-telegram:local .
 | `lib/resource-views.ts` | Проекции `view=full` и `view=compact` |
 | `scripts/` | Воркеры, общие модули, обслуживание, экспорт и публикация дампа |
 | `docs/` | Документация |
-| `telegram_bot/` | Бот авторизации |
 | `nginx/` | Конфигурация reverse proxy |
 | `tests/` | Поведенческие и контрактные тесты |
 

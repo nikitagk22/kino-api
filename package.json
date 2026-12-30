@@ -1,6 +1,6 @@
 {
   "name": "kino-api",
-  "version": "1.0.9",
+  "version": "1.1.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "scripts": {
@@ -12,7 +12,9 @@
     "test": "vitest run",
     "check": "npm run lint && npm run typecheck && npm run test && npm run build",
     "migrate": "node scripts/migrate.mjs",
-    "metrics": "node scripts/export-metrics.mjs"
+    "metrics": "node scripts/export-metrics.mjs",
+    "key:generate": "node scripts/api-key.mjs generate",
+    "key:create": "node scripts/api-key.mjs create"
   },
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",

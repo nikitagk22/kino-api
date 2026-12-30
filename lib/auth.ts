@@ -2,10 +2,17 @@ import { createHash, randomBytes } from "node:crypto";
 import { isIP } from "node:net";
 import { cookies, headers } from "next/headers";
 import { query, withClient } from "./db";
+import type { TelegramProfile } from "./telegram-oidc";
 
 export const SESSION_COOKIE = "kino_session";
 export const API_KEY_PREFIX = "kino_live_";
+export const CLI_API_KEY_PREFIX = "KinoAPI";
+export const DATABASE_API_KEY_PREFIXES = [API_KEY_PREFIX, CLI_API_KEY_PREFIX] as const;
 const SESSION_DAYS = 30;
+
+export function isDatabaseApiKey(token: string | null | undefined): token is string {
+  return Boolean(token && DATABASE_API_KEY_PREFIXES.some((prefix) => token.startsWith(prefix)));
+}
 
 export interface AccountUser {
   id: number;
@@ -39,8 +46,8 @@ export function randomToken(bytes = 32) {
   return randomBytes(bytes).toString("base64url");
 }
 
-export function generateApiKey() {
-  return `${API_KEY_PREFIX}${randomToken(32)}`;
+export function generateApiKey(prefix = API_KEY_PREFIX) {
+  return `${prefix}${randomToken(32)}`;
 }
 
 export async function createSession(userId: number, meta?: { userAgent?: string | null; ip?: string | null }) {
@@ -51,6 +58,89 @@ export async function createSession(userId: number, meta?: { userAgent?: string 
     [userId, hashToken(token), SESSION_DAYS, meta?.userAgent ?? null, meta?.ip ?? null],
   );
   return token;
+}
+
+function telegramDisplayName(profile: TelegramProfile) {
+  const name = [profile.firstName, profile.lastName].filter(Boolean).join(" ").trim();
+  const candidate = profile.username ? `@${profile.username}` : name;
+  return candidate.length >= 2 && candidate.length <= 40 ? candidate : `tg_${profile.telegramId}`;
+}
+
+/**
+ * Telegram OIDC login. Existing accounts created by the old bot flow are
+ * matched by telegram_id (and, as before, by a unique legacy username for
+ * accounts that never got a telegram_id), so user IDs, sessions and API keys
+ * stay intact.
+ */
+export async function createTelegramSession(
+  profile: TelegramProfile,
+  meta?: { userAgent?: string | null; ip?: string | null },
+) {
+  const token = randomToken();
+  const userId = await withClient(async (client) => {
+    await client.query("BEGIN");
+    try {
+      const existing = await client.query<{ id: number }>(
+        "SELECT id FROM users WHERE telegram_id = $1 FOR UPDATE",
+        [profile.telegramId],
+      );
+      if (!existing.rows[0] && profile.username) {
+        await client.query(
+          `UPDATE users
+              SET telegram_id = $1, telegram_username = $2, updated_at = NOW()
+            WHERE id = (
+              SELECT id FROM users
+               WHERE telegram_id IS NULL
+                 AND (lower(telegram_username) = lower($2)
+                      OR lower(username) = lower($2)
+                      OR lower(username) = lower($3))
+               ORDER BY (lower(username) = lower($2) OR lower(username) = lower($3)) DESC, id
+               LIMIT 1
+            )
+            AND NOT EXISTS (SELECT 1 FROM users WHERE telegram_id = $1)`,
+          [profile.telegramId, profile.username, `@${profile.username}`],
+        );
+      }
+
+      let username = telegramDisplayName(profile);
+      const collision = await client.query(
+        "SELECT 1 FROM users WHERE lower(username) = lower($1) AND telegram_id IS DISTINCT FROM $2 LIMIT 1",
+        [username, profile.telegramId],
+      );
+      if (collision.rows[0]) username = `${username.slice(0, 27)}_${profile.telegramId.slice(-10)}`;
+
+      const user = await client.query<{ id: number }>(
+        `INSERT INTO users
+           (username, telegram_id, telegram_username, telegram_first_name, telegram_last_name)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (telegram_id) WHERE telegram_id IS NOT NULL DO UPDATE SET
+           username = EXCLUDED.username,
+           telegram_username = EXCLUDED.telegram_username,
+           telegram_first_name = EXCLUDED.telegram_first_name,
+           telegram_last_name = EXCLUDED.telegram_last_name,
+           updated_at = NOW()
+         RETURNING id`,
+        [
+          username,
+          profile.telegramId,
+          profile.username,
+          profile.firstName,
+          profile.lastName,
+        ],
+      );
+      await client.query(
+        `INSERT INTO user_sessions (user_id, token_hash, expires_at, user_agent, ip_address)
+         VALUES ($1, $2, NOW() + ($3 || ' days')::interval, $4, NULLIF($5, '')::inet)`,
+        [user.rows[0].id, hashToken(token), SESSION_DAYS, meta?.userAgent ?? null, meta?.ip ?? null],
+      );
+      await client.query("COMMIT");
+      return user.rows[0].id;
+    } catch (cause) {
+      await client.query("ROLLBACK");
+      throw cause;
+    }
+  });
+  return { sessionToken: token, userId };
 }
 
 export async function getCurrentUser(): Promise<AccountUser | null> {

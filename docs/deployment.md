@@ -67,7 +67,7 @@ services:
     image: ghcr.io/nikitagk22/kino-api:latest
 ```
 
-`latest` указывает на последний стабильный релиз. Для воспроизводимой установки используйте точную версию, например `:1.2.3`. Готовый образ использует нейтральный `PUBLIC_BASE_URL=https://example.com`; укажите свой адрес в runtime `.env` — `https://domain` или `http://IP:PORT` (+ `ALLOW_INSECURE_HTTP=true` для HTTP). `robots.txt`, `sitemap.xml` и основные metadata читаются в runtime; пересборка не требуется.
+`latest` указывает на последний стабильный релиз. Для воспроизводимой установки используйте точную версию, например `:1.2.3`. Готовый образ использует нейтральный `PUBLIC_BASE_URL=https://example.com`; укажите свой адрес в runtime `.env` — `https://domain` для Telegram OIDC или `http://IP:PORT` (+ `ALLOW_INSECURE_HTTP=true` для HTTP) в режиме без Telegram (`TELEGRAM_AUTH_ENABLED=false`). `robots.txt`, `sitemap.xml` и основные metadata читаются в runtime; пересборка не требуется.
 
 База данных и каталог всё равно нужны отдельно: сначала восстановите публичный дамп. Миграции не создают базовую схему с нуля. Релизный образ должен содержать каталог `migrations`: при старте он применяет недостающие миграции до запуска Next.js (`RUN_MIGRATIONS_ON_START=true`). Если вы собираете образ вручную без каталога `migrations`, entrypoint пропускает шаг; тогда используйте свежий публичный дамп. Release workflow проверяет наличие `migrations/*.sql` и не публикует образ без них. Перед сборкой также проверяются `package.json`, отсутствие существующего git-тега, GitHub Release и тегов образа; если сборка/публикация образа не удалась, job `rollback-release` удаляет созданный git-тег и GitHub Release, чтобы релиз можно было повторить.
 
@@ -119,17 +119,23 @@ docker compose config >/dev/null && echo OK
 | `NGINX_HTTP_PORT` | Порт nginx, по умолчанию `3000` |
 | `APP_REPLICAS` | Количество реплик API |
 | `DB_POOL_MAX` | Размер пула подключений на реплику |
-| `TELEGRAM_BOT_USERNAME` | Имя бота без `@` |
-| `TELEGRAM_BOT_TOKEN` | Токен бота |
+| `TELEGRAM_AUTH_ENABLED` | `true` — вход через Telegram; `false` — только статический API-ключ |
+| `TELEGRAM_OIDC_CLIENT_ID` | Client ID из `@BotFather` → Login Widget (при `TELEGRAM_AUTH_ENABLED=true`) |
+| `TELEGRAM_OIDC_CLIENT_SECRET` | Client Secret из `@BotFather` → Login Widget (при `TELEGRAM_AUTH_ENABLED=true`) |
 | `TMDB_API_KEY`, `KP_API_KEY`, `OMDB_API_KEY`, `INTRODB_API_KEYS` | Ключи провайдеров |
 
-Для новых воркеров `id-mappings-sync` и `anime-mappings-overlay` нужен доступ к GitHub raw/release URL (или прокси через ваш HTTP-слой/сеть); ключи провайдеров им не требуются. Миграция `129` добавляет `titles.tvdb_id`, `titles.tvmaze_id`, `titles.tmdb_artwork` и `scheduled_job_runs.details`. Она additive и, как `128`, скрыта из legacy-манифеста catalog-sync: старые цели без неё продолжают импортировать известные колонки, но перед запуском нового API/воркеров на узле применяйте миграцию (релизный образ делает это при старте). После включения новых воркеров проверьте `scheduled_job_runs.details` и `GET /api/v1/stats`/`/openapi.json`.
+Для входа через Telegram откройте `@BotFather` → Mini App → выберите бота → **Login Widget** и при необходимости нажмите **Switch to OpenID Connect Login** (переключение необратимое и отключает старый виджет для этого бота). Затем добавьте `<PUBLIC_BASE_URL>` в **Trusted Origins** и `<PUBLIC_BASE_URL>/api/auth/telegram/callback` в **Redirect URIs**, оставьте алгоритм `RS256`/`ES256` и скопируйте Client ID и Client Secret. Отдельный контейнер бота не нужен. Если Telegram-авторизация не нужна, установите `TELEGRAM_AUTH_ENABLED=false` и используйте один ключ из `npm run key:generate` в `API_KEYS`. Подробная инструкция для обоих режимов и локальной разработки: [Авторизация Telegram](telegram-auth.md).
 
-Сгенерируйте мастер-ключ и пароль:
+Для новых воркеров `id-mappings-sync` и `anime-mappings-overlay` нужен доступ к GitHub raw/release URL (или прокси через ваш HTTP-слой/сеть); ключи провайдеров им не требуются. Миграция `129` добавляет `titles.tvdb_id`, `titles.tvmaze_id`, `titles.tmdb_artwork` и `scheduled_job_runs.details`. Она additive и, как `128`, скрыта из legacy-манифеста catalog-sync: старые цели без неё продолжают импортировать известные колонки, но перед запуском нового API/воркеров на узле применяйте миграции (релизный образ делает это при старте). Миграция `132_telegram_oidc.sql` добавляет только служебную таблицу `telegram_oidc_states`, миграция `133_service_api_keys.sql` — флаг `users.is_service` для локальных CLI-ключей; обе скрыты из legacy-манифеста catalog-sync и не влияют на импорт старых целей. После включения новых воркеров проверьте `scheduled_job_runs.details` и `GET /api/v1/stats`/`/openapi.json`.
+
+Сгенерируйте статический API-ключ и пароль:
 
 ```bash
-openssl rand -hex 32
+npm run key:generate
+openssl rand -hex 32   # пароль PostgreSQL и другие секреты
 ```
+
+Для Telegram OIDC нужен HTTPS-домен; для режима без Telegram (`TELEGRAM_AUTH_ENABLED=false`) можно использовать `http://IP:PORT` с `ALLOW_INSECURE_HTTP=true`.
 
 Не используйте значения из `.env.example` в production.
 
@@ -446,7 +452,7 @@ PUBLIC_DUMP_UPDATES_URL=https://api.example.com/downloads/catalog/updates
 1. Сохраните резервную копию базы.
 2. Получите новую версию кода.
 3. Проверьте изменения в `.env.example`, `config/kino.example.yml` и при необходимости обновите `.env`/`config/kino.yml`. После изменения env пересоздайте затронутые сервисы с `--force-recreate --no-deps`: `docker restart` новые значения не применяет. Изменения `config/kino.yml` для воркеров и динамических настроек app применяются без пересоздания; матрица — в [operations.md](operations.md).
-4. Если в обновлении есть миграции схемы, используйте релизный образ: он применит недостающие миграции при старте. Если вы собираете образ вручную без каталога `migrations`, пересоздайте базу из свежего публичного дампа. `catalog-sync` переносит только данные и не меняет схему. Для миграции `128` (новые поля TMDB) сначала примените миграцию на базе источника, затем обновляйте app и воркеры: новый API и `metadata_worker` читают новые колонки сразу. Старые target-базы без `128` при этом продолжают принимать catalog-sync: миграция и optional-колонки скрыты из legacy manifest, а новые файлы с дополнительными ключами совместимы со старым импортёром. Добавьте `tmdb-collections` в `config/kino.yml` на источнике и пересоздайте этот воркер (или используйте профиль `updater` в `docker-compose.example.yml`).
+4. Если в обновлении есть миграции схемы, используйте релизный образ: он применит недостающие миграции при старте. Если вы собираете образ вручную без каталога `migrations`, пересоздайте базу из свежего публичного дампа. `catalog-sync` переносит только данные и не меняет схему. Для миграции `128` (новые поля TMDB) сначала примените миграцию на базе источника, затем обновляйте app и воркеры: новый API и `metadata_worker` читают новые колонки сразу. Старые target-базы без `128` при этом продолжают принимать catalog-sync: миграция и optional-колонки скрыты из legacy manifest, а новые файлы с дополнительными ключами совместимы со старым импортёром. Добавьте `tmdb-collections` в `config/kino.yml` на источнике и пересоздайте этот воркер (или используйте профиль `updater` в `docker-compose.example.yml`). Миграции `132`/`133` тоже скрыты из legacy manifest и не затрагивают синкаемые таблицы; для перехода на OIDC добавьте `TELEGRAM_AUTH_ENABLED=true`, `TELEGRAM_OIDC_CLIENT_ID`/`TELEGRAM_OIDC_CLIENT_SECRET`, Redirect URIs и Trusted Origins в `@BotFather` → Login Widget. Для режима без Telegram установите `TELEGRAM_AUTH_ENABLED=false` и сгенерируйте статический ключ `npm run key:generate`. Подробнее: [Авторизация Telegram](telegram-auth.md).
 5. Соберите образы.
 6. Перезапустите сервисы.
 7. Проверьте `/health`, `/openapi.json` и основные методы.
@@ -459,7 +465,6 @@ docker compose build app
 docker compose --profile updater build
 docker compose up -d --remove-orphans
 docker compose --profile updater up -d
-docker compose --profile telegram up -d   # только если нужен Telegram-бот
 ```
 
 Если `app` использует готовый образ:

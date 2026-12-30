@@ -27,6 +27,7 @@ COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/migrate.mjs ./scripts/migrate.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/api-key.mjs ./scripts/api-key.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/kino-config.mjs ./scripts/kino-config.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/config/defaults.env ./defaults.env
 COPY --from=builder --chown=nextjs:nodejs /app/node_modules/yaml ./node_modules/yaml

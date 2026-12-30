@@ -102,7 +102,9 @@ services:
       ALLOW_INSECURE_HTTP: ${ALLOW_INSECURE_HTTP}
       API_RATE_LIMIT_PER_SECOND: ${API_RATE_LIMIT_PER_SECOND}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
-      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME}
+      TELEGRAM_AUTH_ENABLED: ${TELEGRAM_AUTH_ENABLED}
+      TELEGRAM_OIDC_CLIENT_ID: ${TELEGRAM_OIDC_CLIENT_ID}
+      TELEGRAM_OIDC_CLIENT_SECRET: ${TELEGRAM_OIDC_CLIENT_SECRET}
       TMDB_API_KEY: ${TMDB_API_KEY}
       TMDB_API_BASE: ${TMDB_API_BASE}
       TMDB_PROXY: ${TMDB_PROXY}
@@ -343,32 +345,6 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
-
-  telegram-bot:
-    env_file:
-      - .env
-    build:
-      context: .
-      dockerfile: Dockerfile.telegram-bot
-    container_name: kino_api_telegram_bot
-    profiles:
-      - telegram
-    restart: unless-stopped
-    init: true
-    environment:
-      DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
-    group_add:
-      - "${WORKER_GID:-1000}"
-    volumes:
-      - ./config:/app/config:ro
-    read_only: true
-    tmpfs:
-      - /tmp:size=16m,mode=1777
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
 
   updater:
     env_file:

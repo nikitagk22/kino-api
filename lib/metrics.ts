@@ -54,7 +54,7 @@ export function normalizeEndpoint(pathSegments: string[]): string {
 export function extractKeyPrefix(tokenOrKey: string | null | undefined): string {
   if (!tokenOrKey) return "anonymous";
   const clean = tokenOrKey.trim();
-  if (clean.startsWith("kino_live_")) {
+  if (clean.startsWith("kino_live_") || clean.startsWith("KinoAPI")) {
     return clean.slice(0, 18);
   }
   return "system";

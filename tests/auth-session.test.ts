@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { generateApiKey, hashToken, isAdminUser, sessionCookie } from "../lib/auth";
+import { generateApiKey, hashToken, isAdminUser, isDatabaseApiKey, sessionCookie } from "../lib/auth";
 
 const originalSecure = process.env.COOKIE_SECURE;
 afterEach(() => {
@@ -30,6 +30,9 @@ describe("Telegram account session", () => {
     const key = generateApiKey();
     expect(key).toMatch(/^kino_live_[A-Za-z0-9_-]{43}$/);
     expect(generateApiKey()).not.toBe(key);
+    expect(isDatabaseApiKey(key)).toBe(true);
+    expect(isDatabaseApiKey(`KinoAPI${key.slice("kino_live_".length)}`)).toBe(true);
+    expect(isDatabaseApiKey("master-key-with-other-prefix")).toBe(false);
   });
 
   it("identifies admin users correctly", () => {

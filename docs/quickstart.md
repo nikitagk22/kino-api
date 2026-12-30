@@ -7,13 +7,13 @@
 Откройте сайт вашего экземпляра и войдите через Telegram:
 
 1. `/auth/login` — вход.
-2. Бот пришлёт шестизначный код.
-3. Введите код на сайте.
+2. Нажмите «Войти через Telegram»: откроется страница Telegram OIDC.
+3. Подтвердите вход в Telegram — сайт получит только Telegram ID и публичные данные профиля.
 4. В `/account` выпустите API-ключ.
 
-Ключ показывается один раз. Сохраните его в менеджере секретов. Пользовательский ключ имеет префикс `kino_live_`.
+Ключ показывается один раз. Сохраните его в менеджере секретов. Пользовательский ключ имеет префикс `kino_live_`; ключи, созданные CLI, — префикс `KinoAPI`.
 
-Бот используется только для авторизации. Он не создаёт, не показывает и не отзывает API-ключи; выпуск и отзыв выполняются в `/account`.
+Авторизация используется только для входа. Она не создаёт, не показывает и не отзывает API-ключи; выпуск и отзыв выполняются в `/account`. Ранее созданные аккаунты сохраняются: вход привязывается по тому же Telegram ID. Если Telegram-авторизация не нужна, установите `TELEGRAM_AUTH_ENABLED=false` и используйте один статический ключ из `API_KEYS` (см. [Авторизация Telegram](telegram-auth.md)).
 
 Если экземпляр работает с `DISABLE_API_AUTH=true`, ключ не требуется. Этот режим предназначен только для локальной среды.
 
@@ -93,9 +93,9 @@ chmod 600 .env
 Минимально нужно изменить:
 
 - `DB_PASSWORD` — надёжный пароль;
-- `API_KEYS` — мастер-ключ (сгенерируйте `openssl rand -hex 32`);
-- `PUBLIC_BASE_URL` — адрес, по которому доступен API; `https://example.com` — placeholder. Для доступа по IP используйте `http://IP:PORT` и `ALLOW_INSECURE_HTTP=true`. Пересборка для своего домена не требуется;
-- `TELEGRAM_BOT_USERNAME` и `TELEGRAM_BOT_TOKEN`, если нужен вход через Telegram;
+- `API_KEYS` — статический API-ключ (сгенерируйте `npm run key:generate` и вставьте ключ в конфиг; в режиме Telegram-авторизации он также используется как мастер-ключ);
+- `PUBLIC_BASE_URL` — адрес, по которому доступен API; `https://example.com` — placeholder. Для доступа по IP используйте `http://IP:PORT` и `ALLOW_INSECURE_HTTP=true`. Для Telegram-авторизации нужен HTTPS-домен;
+- `TELEGRAM_AUTH_ENABLED=true` и `TELEGRAM_OIDC_CLIENT_ID`, `TELEGRAM_OIDC_CLIENT_SECRET` (credentials из `@BotFather` → Login Widget), если нужен вход через Telegram; для режима без Telegram установите `TELEGRAM_AUTH_ENABLED=false`;
 - ключи провайдеров: `TMDB_API_KEY`, `KP_API_KEY`, `OMDB_API_KEY`, `INTRODB_API_KEYS` и другие; если ключей нет, оставьте `LAZY_CACHE_ENABLED=false`;
 - `APP_BIND_ADDRESS`, `DB_BIND_ADDRESS` и `NGINX_HTTP_PORT` при необходимости;
 - в `config/kino.yml` — `providers.*.enabled` и `workers.*.enabled` для вашего сценария.
@@ -211,7 +211,7 @@ docker compose --profile sync-import logs -f catalog-sync-import
 
 ### 5. Включите нужные профили
 
-Без профиля запускаются `db`, `app`, `nginx`, а также одноразовый `migrate` (применяет миграции при необходимости). `telegram-bot` вынесен в профиль `telegram`; остальные сервисы включаются профилями:
+Без профиля запускаются `db`, `app`, `nginx`, а также одноразовый `migrate` (применяет миграции при необходимости). Остальные сервисы включаются профилями:
 
 ```bash
 # воркеры пополнения каталога
@@ -226,41 +226,46 @@ docker compose --profile sync-import up -d
 
 # публикация полного дампа
 docker compose --profile public-dump up -d
-
-# Telegram-бот для входа
-# docker compose --profile telegram up -d telegram-bot
 ```
 
 Не включайте `updater` на целевом узле, если каталог пополняется на источнике. Подробнее: [Воркеры](workers.md).
 
-### 6. Настройте Telegram
+### 6. Настройте авторизацию
 
-1. Создайте бота через `@BotFather`.
-2. Укажите `TELEGRAM_BOT_TOKEN` и `TELEGRAM_BOT_USERNAME` в `.env`.
-3. Запустите `telegram-bot`:
+Полная пошаговая инструкция с двумя режимами (Telegram OIDC и статический ключ без Telegram) находится в [docs/telegram-auth.md](telegram-auth.md).
+
+Коротко:
+
+**Telegram OIDC (`TELEGRAM_AUTH_ENABLED=true`)** — нужен HTTPS-домен и бот в `@BotFather`:
+
+1. В `@BotFather` → Mini App выберите бота (или создайте через `/newbot`) и откройте **Login Widget** (в некоторых версиях **Bot Settings → Web Login**). Если виден старый виджет, нажмите **Switch to OpenID Connect Login** и подтвердите — переключение необратимое.
+2. После появления полей OIDC: в **Redirect URIs** нажмите `+ Add a Redirect URI` и добавьте `https://example.com/api/auth/telegram/callback`; в **Trusted Origins** нажмите `+ Add a Trusted Origin` и добавьте `https://example.com`.
+3. Скопируйте **Client ID** и **Client Secret** в `config/kino.yml` или `.env` (`TELEGRAM_OIDC_CLIENT_ID`, `TELEGRAM_OIDC_CLIENT_SECRET`). В **Login Widget → Advanced** оставьте `RS256` или `ES256` (не `EdDSA`/`ES256K`).
+4. Убедитесь, что `PUBLIC_BASE_URL` совпадает с Trusted Origin и использует HTTPS, а `COOKIE_SECURE=true`.
+5. При необходимости укажите `ADMIN_TELEGRAM_IDS` / `ADMIN_USERNAMES`.
+6. Проверьте вход на `/auth/login`; после подтверждения в Telegram откроется `/account`.
+
+**Без Telegram (`TELEGRAM_AUTH_ENABLED=false`)** — домен и бот не нужны:
 
 ```bash
-docker compose --profile telegram up -d telegram-bot
+npm run key:generate
 ```
 
-4. Укажите администраторов через `ADMIN_TELEGRAM_IDS` или `ADMIN_USERNAMES`.
-5. Проверьте вход на `/auth/login`.
+Вставьте выведенный ключ `KinoAPI...` в `config/kino.yml` (`app.api.keys`) или `.env` (`API_KEYS`), установите `TELEGRAM_AUTH_ENABLED=false`. API будет работать по этому ключу с лимитом из `API_RATE_LIMIT_PER_SECOND`.
 
-`TELEGRAM_BOT_TOKEN` обязателен для бота. `TELEGRAM_BOT_USERNAME` указывается без `@` и нужен приложению для кнопки входа. Списки администраторов необязательны, но без них не будет доступа к `/account` и `/admin/ips`.
-
-После изменения `.env` пересоздайте контейнеры — `docker restart` не подхватывает `env_file`:
+После изменения `.env` пересоздайте `app` — `docker restart` не подхватывает `env_file`:
 
 ```bash
-# если менялся только токен бота
-docker compose --profile telegram up -d --force-recreate --no-deps telegram-bot
-
-# если менялись TELEGRAM_BOT_USERNAME, ADMIN_TELEGRAM_IDS или ADMIN_USERNAMES
 docker compose up -d --force-recreate --no-deps --scale app=2 app
 ```
 
-Пересобирать образ не нужно: Telegram-переменные читаются в runtime. Токен должен использоваться только одним экземпляром бота, иначе Telegram будет конфликтовать за `getUpdates`.
+Пересобирать образ не нужно: параметры авторизации читаются в runtime. Если используется `config/kino.yml`, app перечитывает его автоматически примерно каждые 10 секунд.
 
-Если Telegram-авторизация не нужна, не запускайте `telegram-bot` и не используйте массовый `docker compose up -d` без проверки состава сервисов.
+Дополнительно можно создать ключ сразу в базе (с префиксом `KinoAPI`, он не записывается в `.env`):
+
+```bash
+npm run key:create -- --name "Parser" --limit 8
+```
 
 ### Админ-панель
 
@@ -269,7 +274,7 @@ docker compose up -d --force-recreate --no-deps --scale app=2 app
 - `/account` — управление API-ключами, включая ключи других пользователей;
 - `/admin/ips` — просмотр и разблокировка IP.
 
-Мастер-ключ `API_KEYS` даёт доступ к API-маршрутам `/api/admin/*`, но для веб-панели нужны env-списки.
+Мастер-ключ `API_KEYS` даёт доступ к API-маршрутам `/api/admin/*`, но для веб-панели нужны env-списки. В режиме `TELEGRAM_AUTH_ENABLED=false` веб-панель по сессии недоступна; используйте ключ из `API_KEYS`.
 
 ## Что дальше
 

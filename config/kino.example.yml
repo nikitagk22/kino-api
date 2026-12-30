@@ -49,14 +49,17 @@ app:
     cache_epoch: 1
 
 telegram:
-  bot_username: "${TELEGRAM_BOT_USERNAME:-}"
-  bot_token: "${TELEGRAM_BOT_TOKEN:-}"
-  api_base: https://api.telegram.org
+  # true — вход в личный кабинет через Telegram OIDC.
+  # false — вход через Telegram отключён, API работает со статическим ключом из app.api.keys.
+  auth_enabled: "${TELEGRAM_AUTH_ENABLED:-true}"
+  # OpenID Connect credentials from @BotFather -> Login Widget.
+  oidc_client_id: "${TELEGRAM_OIDC_CLIENT_ID:-}"
+  oidc_client_secret: "${TELEGRAM_OIDC_CLIENT_SECRET:-}"
   admin_telegram_ids: "${ADMIN_TELEGRAM_IDS:-}"
   admin_usernames: "${ADMIN_USERNAMES:-}"
 
 database:
-  # Эти значения нужны app, воркерам, telegram-bot и maintenance.
+  # Эти значения нужны app, воркерам и maintenance.
   # Для контейнера db первоначальные POSTGRES_* всё равно берутся из .env:
   # официальный образ postgres читает их только при создании тома.
   # host — имя сервиса Compose (db), а не DB_HOST из .env: там может быть

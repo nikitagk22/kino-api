@@ -54,7 +54,7 @@ providers:
 | Секция | Что настраивает |
 | --- | --- |
 | `app` | публичный URL, мастер-ключи, лимиты, cookie, lazy cache |
-| `telegram` | бот, username, администраторы |
+| `telegram` | режим Telegram-авторизации, OIDC Client ID/Secret, администраторы |
 | `database` | host, port, user, password, name, pool |
 | `providers` | TMDB, Kinopoisk, OMDb, Alloha, IntroDB, IMDb, anime, skip |
 | `sources` | catalog sync, legacy sync |
@@ -211,8 +211,9 @@ python3 scripts/kino_config.py --check
 
 | Переменная | Значение по умолчанию | Назначение |
 | --- | --- | --- |
-| `API_KEYS` | — | Мастер-ключи через запятую |
+| `API_KEYS` | — | Статические мастер-ключи через запятую; в режиме без Telegram обычно один ключ из `npm run key:generate` |
 | `DISABLE_API_AUTH` | `false` | Отключение проверки ключей для обычных API и админ-маршрутов; только для локальной среды |
+| `TELEGRAM_AUTH_ENABLED` | `true` | Вход в личный кабинет через Telegram OIDC; `false` — вход отключён, используется статический ключ из `API_KEYS` |
 | `COOKIE_SECURE` | `true` | Cookie сессии только по HTTPS |
 | `ALLOW_INSECURE_HTTP` | `false` | Разрешить HTTP в production |
 | `API_RATE_LIMIT_PER_SECOND` | `8` | Базовый лимит запросов на IP в секунду |
@@ -220,16 +221,18 @@ python3 scripts/kino_config.py --check
 | `IP_AUTO_BAN_AFTER` | `200` | Число превышений лимита до блокировки IP |
 | `IP_AUTO_BAN_WINDOW_MINUTES` | `10` | Окно подсчёта превышений |
 | `IP_AUTO_BAN_MINUTES` | `30` | Длительность блокировки IP |
-| `TELEGRAM_BOT_USERNAME` | `your_bot_username` | Имя бота без `@` |
-| `TELEGRAM_BOT_TOKEN` | — | Токен бота |
+| `TELEGRAM_OIDC_CLIENT_ID` | — | Client ID из `@BotFather` → Login Widget (OpenID Connect) |
+| `TELEGRAM_OIDC_CLIENT_SECRET` | — | Client Secret для серверного обмена OIDC-кода |
 | `ADMIN_TELEGRAM_IDS` | — | Telegram ID администраторов через запятую |
 | `ADMIN_USERNAMES` | — | Имена администраторов через запятую |
 
-Мастер-ключи дают полный доступ к обычным методам API и административным маршрутам. Пользовательские ключи выпускаются в личном кабинете и хранятся в базе в виде хеша.
+Мастер-ключи дают полный доступ к обычным методам API и административным маршрутам; к ним применяется IP-лимит из `API_RATE_LIMIT_PER_SECOND`. Пользовательские ключи (`kino_live_...`) выпускаются в личном кабинете, CLI-ключи (`KinoAPI...`, команда `npm run key:create`) создаются сразу в базе; оба типа хранятся в виде хеша и могут иметь индивидуальный лимит.
 
 `ADMIN_TELEGRAM_IDS` и `ADMIN_USERNAMES` — единственный источник веб-админки (`/account`, `/admin/ips`).
 
-`TELEGRAM_BOT_TOKEN` и `TELEGRAM_BOT_USERNAME` читаются в runtime. После изменения `.env` пересоздайте `telegram-bot` (и `app`, если менялся username или списки админов): `docker restart` не применяет новый `env_file`. Пересборка образа не требуется.
+Вход через Telegram использует OpenID Connect (`https://oauth.telegram.org`) с Authorization Code Flow + PKCE. В `@BotFather` → Login Widget при необходимости нажмите **Switch to OpenID Connect Login** (необратимо отключает старый Login Widget этого бота), затем добавьте `<PUBLIC_BASE_URL>` в **Trusted Origins** и точный callback `<PUBLIC_BASE_URL>/api/auth/telegram/callback` в **Redirect URIs**. `TELEGRAM_AUTH_ENABLED`, `TELEGRAM_OIDC_CLIENT_ID`, `TELEGRAM_OIDC_CLIENT_SECRET` и списки администраторов читаются в runtime. При `TELEGRAM_AUTH_ENABLED=false` OIDC-переменные не требуются, а API работает по статическому ключу из `API_KEYS`. Подробная настройка обоих режимов — в [Авторизация Telegram](telegram-auth.md).
+
+После изменения `.env` пересоздайте `app`: `docker restart` не применяет новый `env_file`. Пересборка образа не требуется; при использовании `config/kino.yml` значения применяются без пересоздания.
 
 В production используйте:
 
@@ -460,7 +463,6 @@ CATALOG_SYNC_TABLE_POLICIES={"titles":"source_wins"}
 | Профиль | Сервисы | Когда включать |
 | --- | --- | --- |
 | без профиля | `db`, `app`, `nginx`, `migrate` | Базовый запуск API; `migrate` — одноразовый сервис применения миграций |
-| `telegram` | `telegram-bot` | Вход через Telegram |
 | `updater` | `updater`, `catalog-stats`, `metadata-worker`, `people-enrichment`, `imdb-dataset-worker`, `imdb-dataset-resolver`, `imdb-graphql-audit`, `kp-*`, `anime-metadata-worker`, `tmdb-*`, `alloha-*`, `id-mappings-sync`, `anime-mappings-overlay`, `episode-backfill` | Пополнение каталога на источнике |
 | `maintenance` | `maintenance` | Очистка и резервные копии |
 | `public-dump` | `public-dump` | Публикация полного дампа |
@@ -484,4 +486,6 @@ docker compose --profile updater --profile maintenance up -d
 - `APP_REPLICAS` увеличено без изменения `DB_POOL_MAX` и `max_connections`.
 - Профиль `updater` запущен на цели — возможны конфликты каталога.
 - `CATALOG_SYNC_BASE_*` не заполнены после восстановления дампа — импорт откажется применять файлы.
-- `TELEGRAM_BOT_TOKEN` оставлен заполнителем — бот не запустится.
+- `TELEGRAM_AUTH_ENABLED=true`, но `TELEGRAM_OIDC_CLIENT_ID` или `TELEGRAM_OIDC_CLIENT_SECRET` отсутствуют/оставлены заполнителями — вход через Telegram не запустится. Для режима без Telegram установите `TELEGRAM_AUTH_ENABLED=false`.
+- Redirect URI не добавлен в Redirect URIs или origin не добавлен в Trusted Origins в `@BotFather` → Login Widget — Telegram вернёт ошибку авторизации.
+- `TELEGRAM_AUTH_ENABLED=false`, но `API_KEYS` пуст/содержит placeholder — API не запустится; сгенерируйте ключ `npm run key:generate`.
