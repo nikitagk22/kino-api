@@ -6,7 +6,7 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 
-Проект состоит из API на Next.js, схемы PostgreSQL, набора Python-воркеров для пополнения каталога, Telegram-бота для авторизации, а также механизмов публикации полного дампа и обновлений каталога два раза в день.
+Проект состоит из API на Next.js, схемы PostgreSQL, набора Python-воркеров для пополнения каталога, входа через Telegram (OpenID Connect), а также механизмов публикации полного дампа и обновлений каталога два раза в день.
 
 ## Публичный экземпляр
 
@@ -29,7 +29,7 @@
 - фоновые воркеры TMDB, Кинопоиска, IMDb, OMDb, IntroDB, SkipDB, AniSkip и Alloha;
 - расширенный ID-маппинг: TVDB/TVmaze из TMDB/DINS/Wikidata и аниме-оверлеи animeApi/Kitsu/Trakt с проверкой конфликтов;
 - устойчивый общий HTTP-слой и многоуровневая политика кеша (TTL ±10%, stale-if-error/stale-while-revalidate, refresh-ahead, отрицательный кеш, общий single-flight и версия namespace);
-- Telegram-авторизация; API-ключи в личном кабинете; админ-панель `/account` и `/admin/ips`.
+- Telegram-авторизация через OpenID Connect (или режим со статическим API-ключом без Telegram); API-ключи в личном кабинете и через CLI; админ-панель `/account` и `/admin/ips`.
 
 ## Документация
 
@@ -40,6 +40,7 @@
 | [Развертывание](docs/deployment.md) | Подготовка сервера, восстановление дампа, запуск и обновление |
 | [Конфигурация](docs/configuration.md) | `config/kino.yml`, переменные окружения и профили Docker Compose |
 | [API](docs/api.md) | Авторизация, лимиты, локализация и список методов |
+| [Авторизация Telegram](docs/telegram-auth.md) | Полная настройка Telegram OIDC, локальная разработка, режим без Telegram и генерация ключей |
 | [Данные и обновления](docs/data.md) | Дамп, манифест, инкрементальная синхронизация |
 | [Воркеры](docs/workers.md) | Назначение, расписание и запуск фоновых задач |
 | [Эксплуатация](docs/operations.md) | Проверка состояния, логи, резервные копии, обновление |
@@ -55,7 +56,7 @@
 
 ### Для пользователя API
 
-1. Получите API-ключ в личном кабинете после входа через Telegram. Бот используется только для авторизации и не управляет ключами.
+1. Получите API-ключ в личном кабинете после входа через Telegram (OpenID Connect) или сгенерируйте статический ключ командой `npm run key:generate`, если Telegram-авторизация отключена. Почта и пароль не нужны.
 2. Передайте ключ в заголовке `Authorization: Bearer <key>` или `X-API-Key: <key>`.
 3. Выполните запрос:
 
@@ -111,7 +112,7 @@ curl -fsS http://127.0.0.1:3000/health >/dev/null && echo OK
 5. Для узла-источника включите воркеры и экспорт каталога.
 6. Для целевого узла настройте импорт изменений каталога.
 
-Не запускайте `docker compose up -d` без проверки `.env`: пример содержит заполнители. Сервис `telegram-bot` вынесен в профиль `telegram`; для входа через Telegram запускайте `docker compose --profile telegram up -d telegram-bot`. Для запуска только API используйте `docker compose up -d db app nginx`.
+Не запускайте `docker compose up -d` без проверки `.env`: пример содержит заполнители. Для запуска API используйте `docker compose up -d db app nginx`; вход через Telegram работает внутри `app` и отдельный контейнер бота не нужен. Полная настройка авторизации, включая режим без Telegram и генерацию API-ключей, описана в [docs/telegram-auth.md](docs/telegram-auth.md).
 
 Подробности: [docs/deployment.md](docs/deployment.md), [docs/configuration.md](docs/configuration.md).
 
@@ -122,7 +123,6 @@ docker build -t kino-api:local .
 docker build -f Dockerfile.updater -t kino-api-workers:local .
 docker build -f Dockerfile.maintenance -t kino-api-maintenance:local .
 docker build -f Dockerfile.introdb-worker -t kino-api-introdb:local .
-docker build -f Dockerfile.telegram-bot -t kino-api-telegram:local .
 ```
 
 `docker-compose.example.yml` собирает сервисы из этих Dockerfile. Для `app`, `catalog-sync-*` и `maintenance`/`public-dump` заданы теги `:current`. В runtime нужны `config/kino.yml` (рекомендуется) и `.env` как fallback; оба примера — только шаблоны.
@@ -135,7 +135,7 @@ docker pull ghcr.io/nikitagk22/kino-api:latest
 
 Тег `latest` указывает на последний стабильный релиз; для воспроизводимой установки используйте точную версию. В `docker-compose.yml` замените `build` у `app` на `image: ghcr.io/nikitagk22/kino-api:latest`.
 
-Готовый образ использует нейтральный `PUBLIC_BASE_URL=https://example.com`. Укажите в `.env` адрес, по которому доступен API: `https://domain` или `http://IP:PORT` (для HTTP включите `ALLOW_INSECURE_HTTP=true`). `robots.txt`, `sitemap.xml` и основные metadata читаются в runtime, пересборка не требуется.
+Готовый образ использует нейтральный `PUBLIC_BASE_URL=https://example.com`. Укажите в `.env` адрес, по которому доступен API: `https://domain` (обязательно для Telegram OIDC) или `http://IP:PORT` (для HTTP включите `ALLOW_INSECURE_HTTP=true`; подходит для режима без Telegram). `robots.txt`, `sitemap.xml` и основные metadata читаются в runtime, пересборка не требуется.
 
 Если нужно запечь другой адрес в служебные статические metadata, можно пересобрать:
 
@@ -175,7 +175,6 @@ docker build --build-arg PUBLIC_BASE_URL=https://example.com -t kino-api:local .
 - `catalog-sync-export` / `catalog-sync-import` — обмен изменениями между узлами.
 - `maintenance` — очистка, резервные копии и метрики.
 - `public-dump` — сборка и публикация полного дампа.
-- `telegram-bot` — вход в личный кабинет.
 
 Подробнее: [docs/architecture.md](docs/architecture.md).
 
@@ -210,7 +209,6 @@ Dockerfile собирает приложение с временным `.env` и
 | `lib/` | Серверная логика: БД, авторизация, кеш, API, синхронизация |
 | `scripts/` | Воркеры, общие модули, обслуживание, экспорт и публикация дампа |
 | `docs/` | Документация |
-| `telegram_bot/` | Telegram-бот авторизации |
 | `nginx/` | Конфигурация reverse proxy |
 | `tests/` | Поведенческие и контрактные тесты |
 | `migrations/` | Схема базы и миграции |

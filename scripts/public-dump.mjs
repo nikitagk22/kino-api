@@ -145,6 +145,7 @@ export const FORBIDDEN_PUBLIC_TABLES = Object.freeze([
   "user_api_keys",
   "user_sessions",
   "telegram_login_challenges",
+  "telegram_oidc_states",
   "auth_rate_limits",
   "api_key_rate_limits",
   "ip_rate_limits",

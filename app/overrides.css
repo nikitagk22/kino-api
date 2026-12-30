@@ -460,15 +460,10 @@
 
 .telegram-start { display: grid; gap: 14px; margin-top: 34px; }
 .telegram-start > p { margin: 0; color: #69726d; font-size: 10px; line-height: 1.6; text-align: center; }
-.telegram-button { background: #2aabee; color: white; }
+.telegram-login-form { display: contents; }
+.telegram-button { background: #2aabee; color: white; text-decoration: none; }
 .telegram-button svg:first-child { margin-right: 2px; }
 .telegram-error { margin-top: 18px; }
-.telegram-code-form { gap: 16px; }
-.telegram-status { display: flex; align-items: center; gap: 9px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 8px; background: #151818; color: #8a938e; font-size: 11px; }
-.telegram-status.ready { border-color: #2a4e41; background: #13211c; color: #99d3bf; }
-.telegram-code-input { text-align: center; font: 600 24px "JetBrains Mono", "SFMono-Regular", monospace !important; letter-spacing: .28em; padding-left: calc(13px + .28em) !important; }
-.telegram-reopen { justify-self: start; display: flex; align-items: center; gap: 7px; color: #64b9dd; text-decoration: none; font-size: 10px; }
-.telegram-restart { justify-self: center; border: 0; background: transparent; color: #737c77; font-size: 10px; cursor: pointer; }
 .telegram-account { display: flex; align-items: center; gap: 12px; padding: 22px 0 !important; color: #55b9e3; }
 .telegram-account > div { display: flex; flex-direction: column; gap: 5px; }
 .telegram-account strong { color: var(--text); font-size: 12px; }

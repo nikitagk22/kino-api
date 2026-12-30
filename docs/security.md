@@ -8,7 +8,7 @@
 - реальный `config/kino.yml` (в Git хранится только `config/kino.example.yml`);
 - API-ключи провайдеров;
 - пароли PostgreSQL;
-- токены Telegram;
+- секреты Telegram OIDC (`TELEGRAM_OIDC_CLIENT_SECRET`);
 - SSH-ключи и `known_hosts`;
 - ключи синхронизации;
 - приватные URL и внутренние имена хостов.
@@ -26,7 +26,7 @@ git status --short
 
 ### Мастер-ключи
 
-Мастер-ключи задаются в `API_KEYS` через запятую. Они дают доступ ко всем обычным методам API и административным маршрутам. Для служебных маршрутов `/api/v1/catalog-sync/*` используется отдельный `X-Sync-Key`.
+Мастер-ключи задаются в `API_KEYS` через запятую. Они дают доступ ко всем обычным методам API и административным маршрутам и подчиняются IP-лимитам (`API_RATE_LIMIT_PER_SECOND`, `IP_AUTO_BAN_*`). В режиме без Telegram (`TELEGRAM_AUTH_ENABLED=false`) используйте один статический ключ, сгенерированный `npm run key:generate`. Для служебных маршрутов `/api/v1/catalog-sync/*` используется отдельный `X-Sync-Key`.
 
 Требования:
 
@@ -35,32 +35,38 @@ git status --short
 - хранение в менеджере секретов;
 - ротация при увольнении сотрудника или подозрении на утечку.
 
-Значения из `.env.example` (`replace-with-*`, `change-me`, `your_bot_username`) — только заполнители. Production-приложение проверяет `API_KEYS` всегда, `SYNC_API_KEY` — при `SYNC_SERVER_ENABLED=true`, `CATALOG_SYNC_EXPORT_KEY` — при `CATALOG_SYNC_SERVER_ENABLED=true`. `CATALOG_SYNC_SOURCE_KEY` нужен только для приватного keyed-источника; для публичного статического зеркала ключ может быть пустым. При `LAZY_CACHE_ENABLED=true` также обязательны `KP_API_KEY` и `INTRODB_API_KEYS`; если ключей нет, установите `LAZY_CACHE_ENABLED=false`.
+Значения из `.env.example` (`replace-with-*`, `change-me`) — только заполнители. Production-приложение всегда проверяет `API_KEYS`, а при `TELEGRAM_AUTH_ENABLED=true` — также `TELEGRAM_OIDC_CLIENT_ID` и `TELEGRAM_OIDC_CLIENT_SECRET`; `SYNC_API_KEY` проверяется при `SYNC_SERVER_ENABLED=true`, `CATALOG_SYNC_EXPORT_KEY` — при `CATALOG_SYNC_SERVER_ENABLED=true`. `CATALOG_SYNC_SOURCE_KEY` нужен только для приватного keyed-источника; для публичного статического зеркала ключ может быть пустым. При `LAZY_CACHE_ENABLED=true` также обязательны `KP_API_KEY` и `INTRODB_API_KEYS`; если ключей нет, установите `LAZY_CACHE_ENABLED=false`.
 
-Генерация:
+Генерация статического ключа:
 
 ```bash
-openssl rand -hex 32
+npm run key:generate
+```
+
+Ключи с префиксом `KinoAPI` можно создавать сразу в базе (хранится только SHA-256-хеш):
+
+```bash
+npm run key:create -- --name "Parser" --limit 8
 ```
 
 Не используйте мастер-ключ в браузере, мобильном приложении или публичном репозитории.
 
-### Пользовательские ключи
+### Пользовательские и CLI-ключи
 
-Пользовательские ключи:
+Пользовательские ключи выпускаются в личном кабинете и имеют префикс `kino_live_`. Ключи, созданные CLI-командой `npm run key:create`, имеют префикс `KinoAPI` и привязываются к существующему пользователю или локальному сервисному аккаунту (`users.is_service=true`). Оба типа:
 
-- имеют префикс `kino_live_`;
-- выпускаются в личном кабинете;
 - показываются один раз;
-- хранятся в базе в виде хеша;
+- хранятся в базе в виде SHA-256-хеша;
 - могут быть отозваны;
 - могут иметь индивидуальный лимит запросов.
 
-Telegram-бот используется только для входа. Выпуск и отзыв ключей выполняются в личном кабинете.
+Вход через Telegram использует OpenID Connect (Authorization Code + PKCE). Сервер проверяет подпись `id_token` по JWKS Telegram и сверяет `iss`, `aud`, `exp`; `state` одноразовый, привязан к HttpOnly-cookie и хранится в БД в виде хеша. Запрашиваются только scopes `openid profile` (без телефона и доступа к сообщениям). Выпуск и отзыв ключей выполняются в личном кабинете. При `TELEGRAM_AUTH_ENABLED=false` OIDC-вход отключён, а доступ выдаётся по статическому ключу из `API_KEYS` или по CLI-ключу из базы.
 
 При компрометации ключ отзывается в кабинете. Если ключ использовался в production, проверьте логи и при необходимости ограничьте доступ по IP.
 
 ### Отключение авторизации
+
+`TELEGRAM_AUTH_ENABLED=false` отключает только вход в личный кабинет через Telegram; API продолжает требовать статический ключ из `API_KEYS` или CLI-ключ из базы и применять лимиты.
 
 `DISABLE_API_AUTH=true` отключает проверку ключей для обычных методов API и административных маршрутов. Он не отключает `SYNC_API_KEY` для `/api/v1/sync` и `CATALOG_SYNC_EXPORT_KEY` для `/api/v1/catalog-sync/*`. Этот режим допустим только на локальной машине без внешнего доступа.
 
@@ -223,7 +229,7 @@ PUBLIC_DUMP_KNOWN_HOSTS_HOST=/path/on/host/known_hosts
 ## Реакция на инцидент
 
 1. Отзовите скомпрометированные пользовательские ключи.
-2. Замените мастер-ключи в `API_KEYS`.
+2. Замените мастер-ключи в `API_KEYS` и отзовите скомпрометированные CLI-ключи в `user_api_keys`.
 3. Замените ключ синхронизации.
 4. Смените пароль PostgreSQL.
 5. Проверьте активные сессии и при необходимости очистите `user_sessions`.

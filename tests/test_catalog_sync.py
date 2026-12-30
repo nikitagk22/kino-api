@@ -47,10 +47,10 @@ class TableListTests(unittest.TestCase):
     def test_default_tables_exclude_technical_data(self) -> None:
         tables = set(worker.parse_tables(None))
         for technical in (
-            "users", "user_api_keys", "user_sessions", "api_response_cache",
-            "api_metrics_hourly", "provider_usage", "provider_usage_media",
-            "auth_rate_limits", "ip_rate_limits", "scheduled_job_runs",
-            "database_sync_changes", "catalog_sync_outbox",
+            "users", "user_api_keys", "user_sessions", "telegram_oidc_states",
+            "api_response_cache", "api_metrics_hourly", "provider_usage",
+            "provider_usage_media", "auth_rate_limits", "ip_rate_limits",
+            "scheduled_job_runs", "database_sync_changes", "catalog_sync_outbox",
         ):
             self.assertNotIn(technical, tables)
         self.assertIn("titles", tables)
@@ -69,6 +69,8 @@ class TableListTests(unittest.TestCase):
     def test_technical_tables_cannot_be_synced(self) -> None:
         with self.assertRaisesRegex(ValueError, "technical tables"):
             worker.parse_tables("titles,users")
+        with self.assertRaisesRegex(ValueError, "technical tables"):
+            worker.parse_tables("titles,telegram_oidc_states")
         with self.assertRaisesRegex(ValueError, "technical tables"):
             worker.parse_tables("provider_token_buckets,stg_imdb_ratings")
 
@@ -493,8 +495,12 @@ class VersionTests(unittest.TestCase):
         meta = self._meta()
         version = {"schema_hash": worker.schema_digest(meta), "migrations": ["121"]}
         self.assertEqual(worker.version_schema_matches(version, meta, ["121"]), (True, ""))
-        # Migration 124 only touches users; a target behind it may still import.
-        version["migrations"] = ["121", "124_remove_hardcoded_admin.sql", "127_drop_users_is_admin.sql"]
+        # Migrations 124/127/133 only touch auth/users and 132 only Telegram OIDC
+        # state; a target behind them may still import catalog data.
+        version["migrations"] = [
+            "121", "124_remove_hardcoded_admin.sql", "127_drop_users_is_admin.sql",
+            "132_telegram_oidc.sql", "133_service_api_keys.sql",
+        ]
         self.assertEqual(worker.version_schema_matches(version, meta, ["121"]), (True, ""))
         # Migration 125 changes synced-table trigger behaviour and must block.
         version["migrations"] = ["121", "125_recommendation_sync_guard.sql"]
@@ -1449,6 +1455,46 @@ class ImportCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("namespace LIKE ANY", sql)
         self.assertEqual(tuple(args), ("title", "title@e%", "catalog", "catalog@e%", "tmdb-collection", "tmdb-collection@e%"))
         self.assertTrue(any("INSERT INTO catalog_sync_applied" in sql for sql, _ in conn.execute_calls))
+
+class LegacyAuthMigrationsTests(unittest.TestCase):
+    def test_auth_migrations_are_optional_for_legacy_manifest(self) -> None:
+        self.assertIn("132", worker.OPTIONAL_MIGRATIONS)
+        self.assertIn("133", worker.OPTIONAL_MIGRATIONS)
+        self.assertIn("132", worker.DATA_UNRELATED_MIGRATIONS)
+        self.assertIn("133", worker.DATA_UNRELATED_MIGRATIONS)
+        self.assertEqual(
+            worker.manifest_migrations([
+                "131_audit_performance_indexes.sql",
+                "132_telegram_oidc.sql",
+                "133_service_api_keys.sql",
+            ]),
+            [],
+        )
+
+    def test_old_target_can_import_new_auth_migrations(self) -> None:
+        meta = {
+            "titles": meta_for(
+                [
+                    {"name": "id", "data_type": "integer", "identity": False, "generated": False},
+                    {"name": "media_type", "data_type": "text", "identity": False, "generated": False},
+                ],
+                ["id", "media_type"],
+            )
+        }
+        old = worker.schema_snapshot(meta, ["130_cache_namespace_primary_key.sql"])
+        new = worker.schema_snapshot(meta, [
+            "130_cache_namespace_primary_key.sql",
+            "131_audit_performance_indexes.sql",
+            "132_telegram_oidc.sql",
+            "133_service_api_keys.sql",
+        ])
+        self.assertEqual(new, old)
+        worker.validate_manifest_schema(
+            {"schema": new},
+            meta,
+            ["130_cache_namespace_primary_key.sql"],
+            ["titles"],
+        )
 
 class Legacy131Tests(unittest.TestCase):
     def test_migration_131_is_optional_for_legacy_manifest(self) -> None:

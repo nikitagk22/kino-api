@@ -1,8 +1,7 @@
 import { isIP } from "node:net";
 import { NextRequest } from "next/server";
-import { hashToken } from "./auth";
+import { hashToken, isDatabaseApiKey } from "./auth";
 import { query } from "./db";
-import { isMasterApiKey } from "./http";
 
 
 export interface IpRateLimitResult {
@@ -95,7 +94,7 @@ export function extractClientIp(headers: { get(name: string): string | null }): 
 }
 
 async function resolveKeyLimit(token: string | null, fallbackLimit: number): Promise<number> {
-  if (!token || !token.startsWith("kino_live_")) return fallbackLimit;
+  if (!token || !isDatabaseApiKey(token)) return fallbackLimit;
   const tokenHash = hashToken(token);
   const now = Date.now();
   const cached = customKeyLimits.get(tokenHash);
@@ -145,18 +144,6 @@ export async function checkIpRateLimit(
   const fallbackLimit = ipRateLimitPerSecond();
   const defaultBurst = ipRateLimitBurst();
   const ip = extractClientIp(request.headers);
-  if (isMasterApiKey(request)) {
-    return {
-      allowed: true,
-      limit: fallbackLimit,
-      remaining: fallbackLimit,
-      retryAfter: 0,
-      banned: false,
-      banReason: null,
-      ip,
-    };
-  }
-
   const token = rawToken(request);
   const baseLimit = await resolveKeyLimit(token, fallbackLimit);
   // The short burst is a system allowance for the default 8 rps. An explicit

@@ -115,6 +115,9 @@ describe("kino config", () => {
     expect(applied.DB_NAME).toBe("movies");
     expect(applied.API_KEYS).toBe("test-key");
     expect(applied.KP_API_KEY).toBeDefined();
+    expect(applied.TELEGRAM_AUTH_ENABLED).toBeDefined();
+    expect(applied.TELEGRAM_OIDC_CLIENT_ID).toBeDefined();
+    expect(applied.TELEGRAM_OIDC_CLIENT_SECRET).toBeDefined();
     expect(applied.CATALOG_SYNC_SERVER_ENABLED).toBe("false");
     expect(applied.CACHE_EPOCH).toBe("1");
   });
@@ -186,7 +189,8 @@ describe("kino config", () => {
       COOKIE_SECURE: "true",
       ALLOW_INSECURE_HTTP: "false",
       PUBLIC_BASE_URL: "https://api.example.com",
-      TELEGRAM_BOT_USERNAME: "kinoapi_robot",
+      TELEGRAM_OIDC_CLIENT_ID: "123456789",
+      TELEGRAM_OIDC_CLIENT_SECRET: "configured-oidc-secret",
       KP_API_KEY: "configured",
       INTRODB_API_KEYS: "configured",
       API_KEYS: "configured-master-key",
