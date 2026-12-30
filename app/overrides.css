@@ -460,7 +460,6 @@
 
 .telegram-start { display: grid; gap: 14px; margin-top: 34px; }
 .telegram-start > p { margin: 0; color: #69726d; font-size: 10px; line-height: 1.6; text-align: center; }
-.telegram-login-form { display: contents; }
 .telegram-button { background: #2aabee; color: white; text-decoration: none; }
 .telegram-button svg:first-child { margin-right: 2px; }
 .telegram-error { margin-top: 18px; }

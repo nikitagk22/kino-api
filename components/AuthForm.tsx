@@ -44,13 +44,12 @@ export function AuthForm({
       <p>Откроется Telegram. Подтвердите вход, и мы вернём вас в личный кабинет.</p>
     </div>
     <div className="telegram-start">
-      <form className="telegram-login-form" action="/api/auth/telegram/start" method="get">
-        <button className="auth-submit telegram-button" type="submit">
-          <TelegramLogo size={19} weight="fill" />
-          <span>Войти через Telegram</span>
-          <ArrowRight size={17} />
-        </button>
-      </form>
+      {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+      <a className="auth-submit telegram-button" href="/api/auth/telegram/start">
+        <TelegramLogo size={19} weight="fill" />
+        <span>Войти через Telegram</span>
+        <ArrowRight size={17} />
+      </a>
       <p>При первом входе аккаунт создастся автоматически. Старые аккаунты и API-ключи сохранятся. Почта и пароль не нужны.</p>
     </div>
     {error && <div className="form-message error telegram-error"><WarningCircle size={17} />{error}</div>}
